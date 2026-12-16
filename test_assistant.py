@@ -1,3 +1,7 @@
+import asyncio
+import sqlite3
+import threading
+from agent import AgentRequest, CLI, MessageSource
 import io
 import json
 import os
@@ -6,6 +10,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import assistant as app
+
+
+def run_loop(question, history, workspace, model, trace=lambda _: None, limits=app.Limits()):
+    context = [dict(role='system', content=app.SYSTEM), *history,
+               dict(role='user', content=question)]
+    return app.AgentLoop(model, workspace.call, app.TOOLS, limits, trace).run(context).text
 
 
 class Checks(unittest.TestCase):
@@ -18,10 +28,13 @@ class Checks(unittest.TestCase):
         (self.data / 'log.md').write_text('一\n二')
         self.ws = app.Workspace(self.data)
 
-    def session(self, name='main', ws=None):
-        s = app.Sessions(self.root / 'db', ws or self.ws, name)
+    def session(self, ws=None):
+        s = app.SessionManager(self.root / 'db', ws or self.ws)
         self.addCleanup(s.db.close)
         return s
+
+    def agent(self, session, model=app.chat, **limits):
+        return app.make_agent(session, self.ws, model, app.Limits(**limits), lambda _: None)
 
     def test_range(self):
         self.assertEqual(self.ws.find_files('log'), 'log.md')
@@ -56,12 +69,19 @@ class Checks(unittest.TestCase):
                          arguments=json.dumps(dict(path='log.md'))))]))
             else:
                 choice = dict(finish_reason='stop', message=dict(content='二 [log.md:2]'))
-            return io.BytesIO(json.dumps(dict(choices=[choice])).encode())
+            return io.BytesIO(json.dumps(dict(choices=[choice], usage=dict(prompt_tokens=10, completion_tokens=3))).encode())
         with patch.dict(os.environ, ASSISTANT_MODEL='fake', ASSISTANT_API_KEY='fake',
                         ASSISTANT_BASE_URL='https://example.invalid/v1'), \
              patch('urllib.request.build_opener') as build:
             build.return_value.open.side_effect = send
-            self.session().ask('看第二行', self.ws, trace=lambda _: None)
+            agent = self.agent(self.session())
+            result = asyncio.run(agent.process(AgentRequest('看第二行', CLI)))
+        self.assertEqual(result.stop_reason, 'completed')
+        self.assertEqual(result.session_id, 'main')
+        self.assertEqual(result.usage.model_calls, 2)
+        self.assertEqual(result.usage.tool_calls, 1)
+        self.assertEqual(result.usage.input_tokens, 20)
+        self.assertEqual(result.usage.output_tokens, 6)
         self.assertEqual(len(captured), 2)
         self.assertEqual(len(captured[0]['tools']), 2)
         observation = captured[1]['messages'][-1]
@@ -70,25 +90,193 @@ class Checks(unittest.TestCase):
 
     def test_sessions(self):
         session = self.session()
+        name = session.resolve(CLI)
         for i in range(8):
-            session.ask(str(i), self.ws, lambda _: dict(finish_reason='stop', message=dict(content='ok')))
-        saved = self.session().recent()
+            session.save(CLI, name, str(i), 'ok')
+        saved = self.session().recent(CLI)
         self.assertEqual(len(saved), 12)
         self.assertEqual(saved[0]['content'], '2')
-        self.assertEqual(self.session('other').recent(), [])
-        self.assertEqual(self.session(ws=app.Workspace(self.root)).recent(), [])
+        session.create(CLI, 'other')
+        self.assertEqual(self.session().recent(CLI), [])
+        self.assertEqual(self.session(app.Workspace(self.root)).recent(CLI), [])
+
+    def test_legacy_and_reset(self):
+        db = sqlite3.connect(self.root / 'db')
+        with db:
+            db.execute('CREATE TABLE turns(root TEXT, name TEXT, q TEXT, a TEXT)')
+            db.execute('INSERT INTO turns VALUES(?,?,?,?)', (str(self.ws.root), 'study', 'old', 'a'))
+        db.close()
+        s = self.session()
+        self.assertIn('study', s.list_sessions(CLI))
+        s.switch(CLI, 'study')
+        self.assertEqual(self.session().recent(CLI)[0]['content'], 'old')
+        s.reset(CLI)
+        self.assertEqual(self.session().recent(CLI), [])
+        s.save(CLI, 'study', 'new', 'a')
+        self.assertEqual(self.session().recent(CLI)[0]['content'], 'new')
+        self.assertEqual(s.db.execute('SELECT COUNT(*) FROM turns').fetchone()[0], 2)
+
+    def test_source_isolation(self):
+        s = self.session()
+        source = MessageSource('feishu', 'a', 'b')
+        s.create(source, 'notes')
+        s.save(source, 'notes', 'private', 'a')
+        for other in (MessageSource('wechat', 'a', 'b'), MessageSource('feishu', 'c', 'b'),
+                      MessageSource('feishu', 'a', 'c'), MessageSource('feishu', 'a', 'b', 'group')):
+            self.assertEqual(s.recent(other), [])
+            result = asyncio.run(self.agent(s).process(AgentRequest('q', other, 'notes')))
+            self.assertEqual(result.stop_reason, 'error')
+            self.assertEqual(result.usage.model_calls, 0)
+            s.create(other, 'notes')
+            self.assertEqual(s.recent(other), [])
+
+    def test_explicit_session(self):
+        s = self.session()
+        s.create(CLI, 'first')
+        s.save(CLI, 'first', 'old', 'a')
+        s.create(CLI, 'second')
+        def model(messages, **kwargs):
+            self.assertEqual([m['content'] for m in messages[1:]], ['old', 'a', 'q'])
+            return dict(finish_reason='stop', message=dict(content='answer'))
+        result = asyncio.run(self.agent(s, model).process(AgentRequest('q', CLI, 'first')))
+        self.assertEqual(result.session_id, 'first')
+        self.assertEqual(s.recent(CLI, 'first')[-1]['content'], 'answer')
+        self.assertEqual(s.resolve(CLI), 'second')
+        self.assertEqual(s.recent(CLI), [])
+        self.assertIsNone(result.usage.input_tokens)
+        with self.assertRaises(ValueError):
+            s.switch(CLI, 'missing')
+        with self.assertRaises(ValueError):
+            s.create(CLI, 'first')
+        self.assertEqual(s.resolve(CLI), 'second')
 
     def test_refused(self):
-        session = self.session()
+        s = self.session()
         with patch.object(self.ws, 'call') as call:
-            with self.assertRaises(ValueError):
-                session.ask('q', self.ws, lambda m: dict(app.demo(m), finish_reason='refusal'))
+            agent = self.agent(s, lambda m, **opts: dict(app.demo(m), finish_reason='refusal'))
+            result = asyncio.run(agent.process(AgentRequest('q', CLI)))
+            self.assertEqual(result.stop_reason, 'error')
             call.assert_not_called()
-        self.assertEqual(session.recent(), [])
+        self.assertEqual(s.recent(CLI), [])
 
-    def test_stop(self):
-        with self.assertRaisesRegex(ValueError, '上限'):
-            app.run_turn('q', [], self.ws, lambda m: app.demo([]), lambda _: None, budget=2)
+    def test_budget_response(self):
+        s = self.session()
+        agent = self.agent(s, app.demo, tools=1)
+        result = asyncio.run(agent.process(AgentRequest('q', CLI)))
+        self.assertEqual(result.stop_reason, 'budget_exhausted')
+        self.assertEqual(result.usage.model_calls, 2)
+        self.assertEqual(result.usage.tool_calls, 1)
+        self.assertEqual(s.recent(CLI)[-1]['content'], result.content)
+
+    def test_cancel(self):
+        s = self.session()
+        started, release = threading.Event(), threading.Event()
+        def model(messages, **options):
+            started.set()
+            release.wait(3)
+            return self.batch()
+        async def check():
+            task = asyncio.create_task(self.agent(s, model).process(AgentRequest('q', CLI)))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                task.cancel()
+                self.assertEqual((await task).stop_reason, 'cancelled')
+            finally:
+                release.set()
+        with patch.object(self.ws, 'call') as call:
+            asyncio.run(check())
+            call.assert_not_called()
+        self.assertEqual(s.recent(CLI), [])
+
+    def test_ordered_history(self):
+        s = self.session()
+        def model(messages, **options):
+            return dict(finish_reason='stop', message=dict(content=str(len(messages))))
+        async def check():
+            agent = self.agent(s, model)
+            results = await asyncio.gather(*(agent.process(AgentRequest(q, CLI)) for q in 'ab'))
+            self.assertEqual([r.content for r in results], ['2', '4'])
+        asyncio.run(check())
+
+    def batch(self):
+        paths = ['log.md', 'missing.md', 'log.md']
+        calls = [dict(id=str(i), type='function', function=dict(
+            name='read_file', arguments=json.dumps(dict(path=path))))
+            for i, path in enumerate(paths)]
+        return dict(finish_reason='tool_calls', message=dict(tool_calls=calls))
+
+    def run_batch(self, **limits):
+        requests = []
+        def model(messages, **options):
+            requests.append((messages.copy(), options))
+            if len(requests) == 1:
+                return self.batch()
+            return dict(finish_reason='stop', message=dict(content='总结'))
+        result = run_loop('q', [], self.ws, model, lambda _: None, app.Limits(**limits))
+        self.assertEqual(len(requests), 2)
+        messages, options = requests[-1]
+        results = [m for m in messages if m['role'] == 'tool']
+        self.assertEqual([m['tool_call_id'] for m in results], ['0', '1', '2'])
+        self.assertIn('2| 二', results[0]['content'])
+        self.assertIn('工具失败', results[1]['content'])
+        return result, results[2]['content'], options
+
+    def test_continue_after_failure(self):
+        text, last, options = self.run_batch()
+        self.assertEqual(text, '总结')
+        self.assertIn('2| 二', last)
+        self.assertTrue(options['tools'])
+
+    def test_partial_batch(self):
+        with patch.object(self.ws, 'call', wraps=self.ws.call) as call:
+            text, last, options = self.run_batch(tools=2)
+            self.assertEqual(call.call_count, 2)
+        self.assertIn('未执行', last)
+        self.assertIn('1 次失败', text)
+        self.assertIn('总结', text)
+        self.assertEqual(options['tools'], [])
+
+    def test_last_model_call_reserved(self):
+        text, last, options = self.run_batch(models=2)
+        self.assertIn('模型调用次数上限', text)
+        self.assertIn('2| 二', last)
+        self.assertEqual(options['tools'], [])
+
+    def test_final_request_cannot_execute_tools(self):
+        with patch.object(self.ws, 'call', wraps=self.ws.call) as call:
+            text = run_loop('q', [], self.ws, lambda m, **opts: app.demo([]),
+                                lambda _: None, app.Limits(models=2))
+            self.assertEqual(call.call_count, 1)
+            self.assertIn('未能生成总结', text)
+
+    def test_token_limit(self):
+        with patch.object(app, 'chat') as model:
+            text = run_loop('q', [], self.ws, model, limits=app.Limits(tokens=10))
+            model.assert_not_called()
+            self.assertIn('Token', text)
+
+    def test_usage_and_summary_timeout(self):
+        requests = []
+        def model(messages, **options):
+            requests.append(options)
+            if len(requests) == 1:
+                return dict(self.batch(), total_tokens=96000)
+            raise TimeoutError()
+        text = run_loop('q', [], self.ws, model, lambda _: None)
+        self.assertIn('Token', text)
+        self.assertIn('未能生成总结', text)
+        self.assertEqual(requests[-1]['tools'], [])
+
+    def test_time_limit(self):
+        with patch('loop.time.monotonic', return_value=0) as clock:
+            def model(messages, **options):
+                self.assertAlmostEqual(options['timeout'], 8)
+                clock.return_value = 11
+                return self.batch()
+            with patch.object(self.ws, 'call') as call:
+                text = run_loop('q', [], self.ws, model, limits=app.Limits(seconds=10))
+                call.assert_not_called()
+                self.assertIn('时间上限', text)
 
 
 if __name__ == '__main__':
