@@ -1,5 +1,7 @@
 """One request's model/tool loop. No session or channel dependencies."""
+import asyncio
 from dataclasses import dataclass, field
+import inspect
 import json
 import time
 
@@ -79,6 +81,30 @@ class Result:
     stop_reason: str = 'completed'
 
 
+async def invoke(callback, *args, **kwargs):
+    """Await async providers directly. Only blocking adapters need a worker."""
+    if (inspect.iscoroutinefunction(callback)
+            or inspect.iscoroutinefunction(getattr(callback, '__call__', None))):
+        return await callback(*args, **kwargs)
+
+    # A running thread cannot be cancelled. Keep the session locked until it
+    # exits, discard its result, and propagate cancellation even on worker error.
+    worker = asyncio.create_task(asyncio.to_thread(callback, *args, **kwargs))
+    try:
+        await asyncio.wait({worker})
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.wait({worker})
+            except asyncio.CancelledError:
+                continue
+        if not worker.cancelled():
+            worker.exception()
+        raise
+    result = worker.result()
+    return await result if inspect.isawaitable(result) else result
+
+
 class AgentLoop:
     def __init__(self, model, execute, tools, limits=Limits(), trace=print):
         self.model = model
@@ -87,7 +113,7 @@ class AgentLoop:
         self.limits = limits
         self.trace = trace
 
-    def request(self, messages, budget, final=False):
+    async def request(self, messages, budget, final=False):
         tools = [] if final else self.tools
         cap, estimate = budget.allowance(messages, tools, final)
         if cap <= 0:
@@ -97,7 +123,8 @@ class AgentLoop:
             raise TimeoutError()
         budget.models += 1
         try:
-            choice = self.model(messages, tools=tools, timeout=min(60, timeout), max_tokens=cap)
+            choice = await invoke(self.model, messages, tools=tools,
+                                  timeout=min(60, timeout), max_tokens=cap)
         except Exception:
             budget.input_tokens = budget.output_tokens = None
             raise
@@ -113,31 +140,29 @@ class AgentLoop:
             raise ValueError('模型没有返回有效答案')
         return text
 
-    def finish(self, messages, budget, reason, failures):
+    async def finish(self, messages, budget, reason, failures):
         progress = (f'已达{reason}上限，执行了 {budget.tools} 次工具调用，'
                     f'其中 {failures} 次失败。')
         prompt = progress + '工具已停用。只根据已有证据总结进展，明确未完成事项。'
         if budget.remaining(True) > 0:
             try:
-                choice = self.request([*messages, dict(role='user', content=prompt)], budget, True)
+                choice = await self.request([*messages, dict(role='user', content=prompt)], budget, True)
                 if choice and budget.remaining(True) > 0:
                     return Result(progress + '\n' + self.answer(choice), 'budget_exhausted')
             except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
                 pass
         return Result(progress + '未能生成总结。', 'budget_exhausted')
 
-    def run(self, context, budget=None, cancelled=None):
+    async def run(self, context, budget=None):
         messages = list(context)
         budget = budget or ExecutionBudget(self.limits)
         failures = 0
         while True:
-            if cancelled is not None and cancelled.is_set():
-                return Result('已取消', 'cancelled')
             reason = budget.reason(before_model=True)
             if reason:
                 break
             try:
-                choice = self.request(messages, budget)
+                choice = await self.request(messages, budget)
             except TimeoutError:
                 if budget.remaining() > 0:
                     raise
@@ -160,8 +185,6 @@ class AgentLoop:
             messages.append(dict(role='assistant', content=msg.get('content'), tool_calls=calls))
             # Even a skipped call needs a matching tool message before finalization.
             for call in calls:
-                if cancelled is not None and cancelled.is_set():
-                    return Result('已取消', 'cancelled')
                 reason = budget.reason()
                 if reason:
                     observation = f'未执行：已达{reason}上限'
@@ -169,7 +192,7 @@ class AgentLoop:
                     fn = call['function']
                     name, args = fn['name'], fn['arguments']
                     budget.tools += 1
-                    observation = self.execute(name, args)
+                    observation = await invoke(self.execute, name, args)
                     failed = observation.startswith('工具失败')
                     failures += int(failed)
                     state = '失败' if failed else '返回'
@@ -177,6 +200,4 @@ class AgentLoop:
                 messages.append(dict(role='tool', tool_call_id=call['id'], content=observation))
             if reason:
                 break
-        if cancelled is not None and cancelled.is_set():
-            return Result('已取消', 'cancelled')
-        return self.finish(messages, budget, reason, failures)
+        return await self.finish(messages, budget, reason, failures)

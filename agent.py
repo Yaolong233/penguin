@@ -3,7 +3,6 @@ import asyncio
 from dataclasses import dataclass
 import json
 import sqlite3
-from threading import Event
 import time
 from typing import Literal
 from uuid import uuid4
@@ -143,7 +142,6 @@ class Agent:
         budget = ExecutionBudget(self.loop.limits)
         source = request.source
         name = None
-        cancelled = Event()
         try:
             if not request.content.strip():
                 raise ValueError('消息不能为空')
@@ -154,11 +152,10 @@ class Agent:
                 messages = [dict(role='system', content=self.system),
                             *self.sessions.recent(source, name),
                             dict(role='user', content=request.content)]
-                result = await asyncio.to_thread(self.loop.run, messages, budget, cancelled)
+                result = await self.loop.run(messages, budget)
                 text, reason = result.text, result.stop_reason
                 self.sessions.save(source, name, request.content, text)
         except asyncio.CancelledError:
-            cancelled.set()
             text, reason = '本轮已取消，未保存。', 'cancelled'
         except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError,
                 RuntimeError, sqlite3.Error) as exc:

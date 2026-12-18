@@ -15,7 +15,8 @@ import assistant as app
 def run_loop(question, history, workspace, model, trace=lambda _: None, limits=app.Limits()):
     context = [dict(role='system', content=app.SYSTEM), *history,
                dict(role='user', content=question)]
-    return app.AgentLoop(model, workspace.call, app.TOOLS, limits, trace).run(context).text
+    loop = app.AgentLoop(model, workspace.call, app.TOOLS, limits, trace)
+    return asyncio.run(loop.run(context)).text
 
 
 class Checks(unittest.TestCase):
@@ -180,13 +181,96 @@ class Checks(unittest.TestCase):
             try:
                 self.assertTrue(await asyncio.to_thread(started.wait, 2))
                 task.cancel()
-                self.assertEqual((await task).stop_reason, 'cancelled')
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
             finally:
                 release.set()
+            self.assertEqual((await task).stop_reason, 'cancelled')
         with patch.object(self.ws, 'call') as call:
             asyncio.run(check())
             call.assert_not_called()
         self.assertEqual(s.recent(CLI), [])
+
+    def test_cancelled_worker_holds_only_its_session(self):
+        s = self.session()
+        s.resolve(CLI)
+        s.create(CLI, 'other')
+        started, release = threading.Event(), threading.Event()
+        seen = []
+
+        def model(messages, **options):
+            question = messages[-1]['content']
+            seen.append(question)
+            if question == 'first':
+                started.set()
+                release.wait(3)
+                raise OSError('late worker error')
+            return dict(finish_reason='stop', message=dict(content='ok'))
+
+        async def check():
+            agent = self.agent(s, model)
+            first = asyncio.create_task(agent.process(AgentRequest('first', CLI, 'main')))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                first.cancel()
+                await asyncio.sleep(0)
+                first.cancel()
+                queued = asyncio.create_task(agent.process(AgentRequest('second', CLI, 'main')))
+                other = await asyncio.wait_for(agent.process(AgentRequest('other', CLI, 'other')), 1)
+                self.assertEqual(other.stop_reason, 'completed')
+                self.assertEqual(seen, ['first', 'other'])
+                self.assertFalse(first.done())
+                self.assertFalse(queued.done())
+            finally:
+                release.set()
+            self.assertEqual((await first).stop_reason, 'cancelled')
+            self.assertEqual((await queued).stop_reason, 'completed')
+
+        asyncio.run(check())
+        self.assertEqual([m['content'] for m in s.recent(CLI, 'main')], ['second', 'ok'])
+
+    def test_cancel_native_tool_mid_batch(self):
+        s = self.session()
+        calls = []
+
+        async def check():
+            started = asyncio.Event()
+            async def model(messages, **options):
+                return self.batch()
+
+            async def tool(name, args):
+                calls.append(name)
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    calls.append('cleanup')
+
+            agent = self.agent(s, model)
+            agent.loop.execute = tool
+            task = asyncio.create_task(agent.process(AgentRequest('q', CLI)))
+            await asyncio.wait_for(started.wait(), 1)
+            task.cancel()
+            self.assertEqual((await task).stop_reason, 'cancelled')
+
+        asyncio.run(check())
+        self.assertEqual(calls, ['read_file', 'cleanup'])
+        self.assertEqual(s.recent(CLI), [])
+
+    def test_native_model_and_tool_with_finalization(self):
+        async def model(messages, **options):
+            if options['tools']:
+                return self.batch()
+            self.assertEqual(messages[2]['content'], 'result')
+            return dict(finish_reason='stop', message=dict(content='summary'))
+
+        async def tool(name, args):
+            return 'result'
+
+        loop = app.AgentLoop(model, tool, app.TOOLS, app.Limits(tools=1), trace=lambda _: None)
+        result = asyncio.run(loop.run([dict(role='user', content='q')]))
+        self.assertEqual(result.stop_reason, 'budget_exhausted')
+        self.assertIn('summary', result.text)
 
     def test_ordered_history(self):
         s = self.session()
