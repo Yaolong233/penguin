@@ -320,16 +320,16 @@ class Checks(unittest.TestCase):
         self.assertIn('总结', text)
         self.assertEqual(options['tools'], [])
 
-    def test_last_model_call_reserved(self):
-        text, last, options = self.run_batch(models=2)
-        self.assertIn('模型调用次数上限', text)
+    def test_finalization_has_separate_iteration(self):
+        text, last, options = self.run_batch(iterations=1)
+        self.assertIn('迭代次数上限', text)
         self.assertIn('2| 二', last)
         self.assertEqual(options['tools'], [])
 
     def test_final_request_cannot_execute_tools(self):
         with patch.object(self.ws, 'call', wraps=self.ws.call) as call:
             text = run_loop('q', [], self.ws, lambda m, **opts: app.demo([]),
-                                lambda _: None, app.Limits(models=2))
+                                lambda _: None, app.Limits(iterations=1))
             self.assertEqual(call.call_count, 1)
             self.assertIn('未能生成总结', text)
 
@@ -346,13 +346,101 @@ class Checks(unittest.TestCase):
             if len(requests) == 1:
                 return dict(self.batch(), total_tokens=96000)
             raise TimeoutError()
-        text = run_loop('q', [], self.ws, model, lambda _: None)
-        self.assertIn('Token', text)
+        text = run_loop('q', [], self.ws, model, limits=app.Limits(tools=3, tokens=100000))
+        self.assertIn('工具调用次数', text)
         self.assertIn('未能生成总结', text)
         self.assertEqual(requests[-1]['tools'], [])
 
+    def test_full_iteration_budget_and_warnings(self):
+        warnings = []
+        async def model(messages, **options):
+            last = messages[-1]['content']
+            if last and last.startswith('[执行预算]'):
+                warnings.append(last)
+            if options['tools']:
+                return self.batch()
+            return dict(finish_reason='stop', message=dict(content='收尾'))
+
+        async def tool(name, args):
+            return 'ok'
+
+        s = self.session()
+        agent = self.agent(s, model)
+        agent.loop.execute = tool
+        response = asyncio.run(agent.process(AgentRequest('q', CLI)))
+        self.assertEqual(response.stop_reason, 'budget_exhausted')
+        self.assertEqual(response.usage.iterations, 100)
+        self.assertEqual(response.usage.model_calls, 101)
+        self.assertEqual(response.usage.tool_calls, 300)
+        self.assertEqual(len(warnings), 2)
+        self.assertIn('80%', warnings[0])
+        self.assertIn('95%', warnings[1])
+        self.assertNotIn('[执行预算]', str(s.recent(CLI)))
+
+    def test_long_input_and_measured_usage(self):
+        async def model(messages, **options):
+            self.assertEqual(options['max_tokens'], 4096)
+            usage = dict(prompt_tokens=140000, completion_tokens=17, total_tokens=140017,
+                         prompt_cache_hit_tokens=120000, completion_tokens_details={'reasoning_tokens': 9})
+            return dict(message=dict(content='ok'), finish_reason='stop', usage=usage)
+
+        result = asyncio.run(self.agent(self.session(), model).process(AgentRequest('字' * 150000, CLI)))
+        self.assertEqual(result.stop_reason, 'completed')
+        self.assertEqual(result.usage.total_tokens, 140017)
+        self.assertEqual(result.usage.cached_tokens, 120000)
+        self.assertEqual(result.usage.reasoning_tokens, 9)
+        self.assertFalse(result.usage.estimated)
+
+    def test_partial_usage_uses_estimate_without_faking_breakdown(self):
+        async def model(messages, **options):
+            return dict(message=dict(content='ok'), finish_reason='stop', usage={'prompt_tokens': 17})
+
+        result = asyncio.run(self.agent(self.session(), model).process(AgentRequest('q', CLI)))
+        self.assertTrue(result.usage.estimated)
+        self.assertGreater(result.usage.total_tokens, 17)
+        self.assertEqual(result.usage.input_tokens, 17)
+        self.assertIsNone(result.usage.output_tokens)
+
+    def test_explicit_token_limit_also_binds_finalization(self):
+        async def model(messages, **options):
+            self.assertLess(options['max_tokens'], 1000)
+            return dict(self.batch(), usage={'total_tokens': 1000})
+
+        result = asyncio.run(self.agent(self.session(), model, tokens=1000).process(AgentRequest('q', CLI)))
+        self.assertEqual(result.usage.model_calls, 1)
+        self.assertEqual(result.usage.tool_calls, 0)
+        self.assertFalse(result.usage.estimated)
+        self.assertIn('Token', result.content)
+
+    def test_window_applies_per_request_not_to_cumulative_usage(self):
+        calls = []
+        async def model(messages, **options):
+            calls.append(options['max_tokens'])
+            return dict(self.batch() if len(calls) == 1 else dict(
+                finish_reason='stop', message=dict(content='ok')),
+                usage=dict(prompt_tokens=300, completion_tokens=800, total_tokens=1100))
+
+        agent = self.agent(self.session(), model)
+        agent.loop.context = app.ContextBudget(2000)
+        result = asyncio.run(agent.process(AgentRequest('q', CLI)))
+        self.assertEqual(result.stop_reason, 'completed')
+        self.assertEqual(result.usage.total_tokens, 2200)
+        self.assertTrue(all(0 < cap < 2000 for cap in calls))
+        history = agent.sessions.recent(CLI)
+        agent.loop.context = app.ContextBudget(10)
+        stopped = asyncio.run(agent.process(AgentRequest('q', CLI)))
+        self.assertIn('上下文', stopped.content)
+        self.assertEqual(stopped.usage.model_calls, 0)
+        self.assertEqual(agent.sessions.recent(CLI), history)
+
+    def test_limits_reject_invalid_values(self):
+        for kwargs in [dict(iterations=0), dict(tokens=-1), dict(tools=0),
+                       dict(seconds=float('nan')), dict(seconds=float('inf'))]:
+            with self.assertRaises(ValueError):
+                app.Limits(**kwargs)
+
     def test_time_limit(self):
-        with patch('loop.time.monotonic', return_value=0) as clock:
+        with patch('budget.time.monotonic', return_value=0) as clock:
             def model(messages, **options):
                 self.assertAlmostEqual(options['timeout'], 8)
                 clock.return_value = 11

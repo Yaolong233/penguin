@@ -8,7 +8,7 @@ from typing import Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from loop import ExecutionBudget
+from budget import ExecutionBudget
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,12 @@ class Usage:
     input_tokens: int | None
     output_tokens: int | None
     duration_ms: int
+    iterations: int
+    total_tokens: int
+    estimated: bool
+    incomplete: bool
+    cached_tokens: int | None
+    reasoning_tokens: int | None
 
 
 @dataclass(frozen=True)
@@ -149,20 +155,27 @@ class Agent:
             # Keep history read, inference and save ordered within one conversation.
             lock = self._locks.setdefault((source, name), asyncio.Lock())
             async with lock:
+                budget.started = time.monotonic()
                 messages = [dict(role='system', content=self.system),
                             *self.sessions.recent(source, name),
                             dict(role='user', content=request.content)]
                 result = await self.loop.run(messages, budget)
                 text, reason = result.text, result.stop_reason
-                self.sessions.save(source, name, request.content, text)
+                if budget.iterations:
+                    self.sessions.save(source, name, request.content, text)
         except asyncio.CancelledError:
             text, reason = '本轮已取消，未保存。', 'cancelled'
         except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError,
                 RuntimeError, sqlite3.Error) as exc:
             text, reason = f'本轮没有保存 · {exc}', 'error'
-        incomplete = reason == 'cancelled' and budget.models > 0
-        usage = Usage(budget.models, budget.tools,
-                      None if incomplete else budget.input_tokens,
-                      None if incomplete else budget.output_tokens,
-                      round((time.monotonic() - budget.started) * 1000))
+        tokens = budget.usage
+        usage = Usage(
+            model_calls=budget.models, tool_calls=budget.tools, iterations=budget.iterations,
+            duration_ms=round((time.monotonic() - budget.started) * 1000),
+            total_tokens=tokens.total, estimated=tokens.estimated, incomplete=tokens.incomplete,
+            input_tokens=None if tokens.incomplete else tokens.input_tokens,
+            output_tokens=None if tokens.incomplete else tokens.output_tokens,
+            cached_tokens=None if tokens.incomplete else tokens.cached_tokens,
+            reasoning_tokens=None if tokens.incomplete else tokens.reasoning_tokens,
+        )
         return AgentResponse(text, name, reason, usage)

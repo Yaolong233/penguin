@@ -1,78 +1,14 @@
 """One request's model/tool loop. No session or channel dependencies."""
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import inspect
-import json
-import time
+import math
+
+from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
 
 
-@dataclass(frozen=True)
-class Limits:
-    models: int = 20
-    tools: int = 50
-    seconds: float = 180
-    tokens: int = 100_000
-
-    def __post_init__(self):
-        if self.models < 2 or self.tools < 1 or self.seconds <= 0 or self.tokens < 2:
-            raise ValueError('需至少两次模型调用、一次工具调用、正数秒和两个 Token')
-
-
-@dataclass
-class ExecutionBudget:
-    limits: Limits
-    started: float = field(default_factory=lambda: time.monotonic())
-    models: int = 0
-    tools: int = 0
-    tokens: int = 0
-    input_tokens: int | None = 0
-    output_tokens: int | None = 0
-
-    def record_tokens(self, choice, estimate):
-        counts = choice.get('usage') or {}
-
-        def count(key):
-            value = counts.get(key)
-            return value if isinstance(value, int) and value >= 0 else None
-
-        incoming, outgoing = count('prompt_tokens'), count('completion_tokens')
-        # Do not report a partial sum as a measured total.
-        self.input_tokens = None if None in (self.input_tokens, incoming) else self.input_tokens + incoming
-        self.output_tokens = None if None in (self.output_tokens, outgoing) else self.output_tokens + outgoing
-        total = count('total_tokens') or choice.get('total_tokens')
-        if not isinstance(total, int) or total <= 0:
-            if incoming is not None and outgoing is not None:
-                total = incoming + outgoing
-            else:
-                total = estimate + len(json.dumps(choice, ensure_ascii=False).encode())
-        self.tokens += total
-
-    def remaining(self, final=False):
-        reserve = 0 if final else min(15, self.limits.seconds / 5)
-        return self.limits.seconds - reserve - (time.monotonic() - self.started)
-
-    def reason(self, *, before_model=False):
-        if self.remaining() <= 0:
-            return '时间'
-        if self.tools >= self.limits.tools:
-            return '工具调用次数'
-        if self.tokens >= self.limits.tokens:
-            return 'Token'
-        if before_model and self.models >= self.limits.models - 1:
-            return '模型调用次数'
-        return None
-
-    def allowance(self, messages, tools, final=False):
-        # UTF-8 bytes are a conservative estimate for typical byte-based tokenizers.
-        body = dict(messages=messages)
-        if tools:
-            body['tools'] = tools
-        estimated = len(json.dumps(body, ensure_ascii=False).encode())
-        available = self.limits.tokens - self.tokens - estimated
-        if not final:
-            # Leave room to resend the current context and generate a summary.
-            available = (available - estimated - 2048) // 2
-        return min(1024 if final else 4096, available), estimated
+class CapacityExceeded(ValueError):
+    """No room for a response under the configured limits."""
 
 
 @dataclass(frozen=True)
@@ -106,7 +42,8 @@ async def invoke(callback, *args, **kwargs):
 
 
 class AgentLoop:
-    def __init__(self, model, execute, tools, limits=Limits(), trace=print):
+    def __init__(self, model, execute, tools, limits=Limits(), trace=print, context=ContextBudget()):
+        self.context = context
         self.model = model
         self.execute = execute
         self.tools = tools
@@ -115,20 +52,39 @@ class AgentLoop:
 
     async def request(self, messages, budget, final=False):
         tools = [] if final else self.tools
-        cap, estimate = budget.allowance(messages, tools, final)
+        if not final and (warning := budget.warning()):
+            self.trace(warning)
+            messages = [*messages, dict(role='user', content=warning)]
+        body = dict(messages=messages)
+        if tools:
+            body['tools'] = tools
+        estimate = estimate_tokens(body)
+        # Calibrate only within this turn, never across providers or sessions.
+        adjusted = math.ceil(estimate * budget.input_scale)
+        reserved = math.ceil(adjusted * 1.1)
+        cap = self.context.output_cap(reserved, final)
         if cap <= 0:
-            return None
+            raise CapacityExceeded('上下文')
+        cap = budget.limit_output(cap, reserved)
+        if cap <= 0:
+            raise CapacityExceeded('Token')
         timeout = budget.remaining(final)
         if timeout <= 0:
             raise TimeoutError()
         budget.models += 1
+        if not final:
+            budget.iterations += 1
+        phase = '收尾' if final else f'第 {budget.iterations} 轮'
+        self.trace(f'  {phase} · 预计输入 {adjusted} Token · 最多输出 {cap}')
         try:
             choice = await invoke(self.model, messages, tools=tools,
                                   timeout=min(60, timeout), max_tokens=cap)
-        except Exception:
-            budget.input_tokens = budget.output_tokens = None
+        except (Exception, asyncio.CancelledError):
+            budget.usage.incomplete = True
             raise
-        budget.record_tokens(choice, estimate)
+        incoming = budget.usage.record(choice, adjusted)
+        if incoming:
+            budget.input_scale = max(1.0, incoming / estimate)
         return choice
 
     @staticmethod
@@ -141,6 +97,8 @@ class AgentLoop:
         return text
 
     async def finish(self, messages, budget, reason, failures):
+        if not budget.iterations:
+            return Result(f'{reason}预算不足，未发送请求，本轮未保存。', 'budget_exhausted')
         progress = (f'已达{reason}上限，执行了 {budget.tools} 次工具调用，'
                     f'其中 {failures} 次失败。')
         prompt = progress + '工具已停用。只根据已有证据总结进展，明确未完成事项。'
@@ -163,13 +121,13 @@ class AgentLoop:
                 break
             try:
                 choice = await self.request(messages, budget)
+            except CapacityExceeded as exc:
+                reason = str(exc)
+                break
             except TimeoutError:
                 if budget.remaining() > 0:
                     raise
                 reason = '时间'
-                break
-            if choice is None:
-                reason = 'Token'
                 break
             if budget.remaining(True) <= 0:
                 reason = '时间'
