@@ -71,7 +71,7 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         (ws.root / 'a.md').write_text('正文')
         sessions = SessionManager(':memory:', ws)
         self.addCleanup(sessions.db.close)
-        return make_agent(sessions, ws, trace=lambda _: None)
+        return make_agent(sessions, ws, trace=lambda _: None, config_dir=ws.root / 'config')
 
     async def test_fragmented_batch_and_usage(self):
         first = frame(dict(tool_calls=[

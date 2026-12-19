@@ -138,11 +138,15 @@ class SessionManager:
 
 
 class Agent:
-    def __init__(self, sessions, loop, system):
+    def __init__(self, sessions, loop, builder):
         self.sessions = sessions
         self.loop = loop
-        self.system = system
+        self.builder = builder
         self._locks = WeakValueDictionary()
+
+    async def build_context(self, request, name):
+        history = self.sessions.recent(request.source, name)
+        return await self.builder.build(request, name, history)
 
     async def process(self, request):
         budget = ExecutionBudget(self.loop.limits)
@@ -156,10 +160,9 @@ class Agent:
             lock = self._locks.setdefault((source, name), asyncio.Lock())
             async with lock:
                 budget.started = time.monotonic()
-                messages = [dict(role='system', content=self.system),
-                            *self.sessions.recent(source, name),
-                            dict(role='user', content=request.content)]
-                result = await self.loop.run(messages, budget)
+                context = await self.build_context(request, name)
+                self.loop.trace(context.describe(self.loop.tools))
+                result = await self.loop.run(context.messages, budget)
                 text, reason = result.text, result.stop_reason
                 if budget.iterations:
                     self.sessions.save(source, name, request.content, text)

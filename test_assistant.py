@@ -33,7 +33,8 @@ class Checks(unittest.TestCase):
         return s
 
     def agent(self, session, model=app.chat, **limits):
-        return app.make_agent(session, self.ws, model, app.Limits(**limits), lambda _: None)
+        return app.make_agent(session, self.ws, model, app.Limits(**limits), lambda _: None,
+                              config_dir=self.root / "config")
 
     def test_range(self):
         self.assertEqual(self.ws.find_files('log'), 'log.md')
@@ -128,7 +129,8 @@ class Checks(unittest.TestCase):
         s.save(CLI, 'first', 'old', 'a')
         s.create(CLI, 'second')
         def model(messages, **kwargs):
-            self.assertEqual([m['content'] for m in messages[1:]], ['old', 'a', 'q'])
+            self.assertEqual([m['content'] for m in messages[1:-1]], ['old', 'a'])
+            self.assertTrue(messages[-1]['content'].endswith('[用户消息]\nq'))
             return dict(finish_reason='stop', message=dict(content='answer'))
         result = asyncio.run(self.agent(s, model).process(AgentRequest('q', CLI, 'first')))
         self.assertEqual(result.session_id, 'first')
@@ -190,7 +192,7 @@ class Checks(unittest.TestCase):
         seen = []
 
         def model(messages, **options):
-            question = messages[-1]['content']
+            question = messages[-1]['content'].splitlines()[-1]
             seen.append(question)
             if question == 'first':
                 started.set()
