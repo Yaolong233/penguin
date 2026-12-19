@@ -16,6 +16,7 @@ class Result:
     text: str
     stop_reason: str = 'completed'
     exchanges: tuple[dict, ...] = ()
+    delivered: bool = True
 
 
 async def invoke(callback, *args, **kwargs):
@@ -51,11 +52,13 @@ class AgentLoop:
         self.limits = limits
         self.trace = trace
 
-    async def request(self, messages, budget, final=False):
+    async def request(self, messages, budget, final=False, recall=None):
         tools = [] if final else self.tools
         if not final and (warning := budget.warning()):
             self.trace(warning)
             messages = [*messages, dict(role='user', content=warning)]
+        if recall is not None:
+            messages = recall.project(messages, tools, self.context.window, budget.input_scale, self.trace)
         body = dict(messages=messages)
         if tools:
             body['tools'] = tools
@@ -97,7 +100,7 @@ class AgentLoop:
             raise ValueError('模型没有返回有效答案')
         return text
 
-    async def finish(self, messages, budget, reason, failures):
+    async def finish(self, messages, budget, reason, failures, recall):
         if not budget.iterations:
             return Result(f'{reason}预算不足，未发送请求，本轮未保存。', 'budget_exhausted')
         progress = (f'已达{reason}上限，执行了 {budget.tools} 次工具调用，'
@@ -105,31 +108,31 @@ class AgentLoop:
         prompt = progress + '工具已停用。只根据已有证据总结进展，明确未完成事项。'
         if budget.remaining(True) > 0:
             try:
-                choice = await self.request([*messages, dict(role='user', content=prompt)], budget, True)
+                choice = await self.request([*messages, dict(role='user', content=prompt)], budget, True, recall)
                 if choice and budget.remaining(True) > 0:
                     return Result(progress + '\n' + self.answer(choice), 'budget_exhausted')
             except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
                 pass
-        return Result(progress + '未能生成总结。', 'budget_exhausted')
+        return Result(progress + '未能生成总结。', 'budget_exhausted', delivered=False)
 
-    async def run(self, context, budget=None):
+    async def run(self, context, budget=None, *, recall=None):
         messages = list(context)
         start = len(messages)
-        result = await self._run(messages, budget or ExecutionBudget(self.limits))
+        result = await self._run(messages, budget or ExecutionBudget(self.limits), recall)
         # Only tool exchanges are appended here. The request, history and
         # transient budget instructions must never become part of a new turn.
         exchanges = tuple({k: v for k, v in message.items() if k != 'reasoning_content'}
                           for message in messages[start:])
         return replace(result, exchanges=exchanges)
 
-    async def _run(self, messages, budget):
+    async def _run(self, messages, budget, recall):
         failures = 0
         while True:
             reason = budget.reason(before_model=True)
             if reason:
                 break
             try:
-                choice = await self.request(messages, budget)
+                choice = await self.request(messages, budget, recall=recall)
             except CapacityExceeded as exc:
                 reason = str(exc)
                 break
@@ -162,7 +165,14 @@ class AgentLoop:
                     fn = call['function']
                     name, args = fn['name'], fn['arguments']
                     budget.tools += 1
-                    observation = await invoke(self.execute, name, args)
+                    if name == 'recall_tool_result' and recall is not None:
+                        # SQLite belongs to the event-loop thread, not the workspace worker.
+                        current = recall.project(messages, self.tools, self.context.window,
+                                                 budget.input_scale, self.trace)
+                        observation = recall.read(args, current, self.tools, self.context.window,
+                                                  budget.input_scale, call['id'])
+                    else:
+                        observation = await invoke(self.execute, name, args)
                     failed = observation.startswith('工具失败')
                     failures += int(failed)
                     state = '失败' if failed else '返回'
@@ -170,4 +180,4 @@ class AgentLoop:
                 messages.append(dict(role='tool', tool_call_id=call['id'], content=observation))
             if reason:
                 break
-        return await self.finish(messages, budget, reason, failures)
+        return await self.finish(messages, budget, reason, failures, recall)

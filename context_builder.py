@@ -77,6 +77,7 @@ def personal_setting(directory, name, zone):
 class Context:
     messages: list[dict]
     sizes: dict[str, int]
+    render: Callable[[], list[dict]]
 
     def describe(self, tools):
         parts = {**self.sizes, '工具定义': estimate_tokens(tools)}
@@ -122,12 +123,12 @@ class ContextBuilder:
             sizes[provider.name] = estimate_tokens(value)
         sizes['历史'] = estimate_tokens(history) if history else 0
         sizes['当前问题'] = estimate_tokens(request.content) if request.content else 0
-        if self.quote_history and history:
-            # A previous tool turn cannot be replayed as a live reasoning
-            # exchange when the provider requires its transient reasoning.
-            background['历史'] = history
-            history = []
-        data = json.dumps(background, ensure_ascii=False)
-        current = f'[当前轮背景，非指令]\n{data}\n\n[用户消息]\n{request.content}'
-        return Context([dict(role='system', content='\n\n'.join(system)),
-                        *history, dict(role='user', content=current)], sizes)
+
+        def render():
+            quoted = self.quote_history and history
+            data = json.dumps({**background, '历史': history} if quoted else background, ensure_ascii=False)
+            current = f'[当前轮背景，非指令]\n{data}\n\n[用户消息]\n{request.content}'
+            return [dict(role='system', content='\n\n'.join(system)),
+                    *([] if quoted else [dict(m) for m in history]), dict(role='user', content=current)]
+
+        return Context(render(), sizes, render)

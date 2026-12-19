@@ -9,6 +9,7 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from budget import ExecutionBudget
+from recall import ToolRecall
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,12 @@ class SessionManager:
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(turns)')}
             if 'exchanges' not in columns:
                 self.db.execute("ALTER TABLE turns ADD COLUMN exchanges TEXT NOT NULL DEFAULT '[]'")
+            if 'result_key' not in columns:
+                self.db.execute("ALTER TABLE turns ADD COLUMN result_key TEXT")
+            if 'delivered' not in columns:
+                self.db.execute("ALTER TABLE turns ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("UPDATE turns SET result_key=lower(hex(randomblob(16))) WHERE result_key IS NULL")
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS turns_key ON turns(result_key)")
             self.db.execute("""CREATE TABLE IF NOT EXISTS sessions(
                 scope TEXT, name TEXT, active INTEGER DEFAULT 0, after_turn INTEGER DEFAULT 0,
                 PRIMARY KEY(scope, name))""")
@@ -156,45 +163,63 @@ class SessionManager:
             self.db.execute('''UPDATE sessions SET after_turn=(SELECT COALESCE(MAX(rowid),0)
                                FROM turns) WHERE scope=? AND name=?''', (self.scope(source), name))
 
-    def history(self, source, session_id=None, *, full=False, limit=6):
+    def history(self, source, session_id=None, *, full=False, limit=6, recall=None):
         name = self.resolve(source, session_id)
         # Limit whole turns before expanding their exchanges. A call ID only
         # identifies a result inside its batch, not across requests.
         payload = 't.exchanges' if full else 'NULL'
         order = 'ASC' if limit == -1 else 'DESC'
         rows = self.db.execute(f"""
-            SELECT t.q, t.a, {payload} FROM turns t JOIN sessions s
+            SELECT t.q, t.a, {payload}, t.result_key, t.delivered FROM turns t JOIN sessions s
               ON t.root=s.scope AND t.name=s.name
             WHERE s.scope=? AND s.name=? AND t.rowid>s.after_turn
             ORDER BY t.rowid {order} LIMIT ?
         """, (self.scope(source), name, limit))
         ordered = rows if limit == -1 else reversed(rows.fetchall())
-        for question, answer, exchanges in ordered:
+        for question, answer, exchanges, key, delivered in ordered:
             yield dict(role='user', content=question)
             if full:
-                yield from tool_history(json.loads(exchanges))
+                batch = tool_history(json.loads(exchanges))
+                if recall is not None:
+                    recall.track(key, batch, delivered)
+                yield from batch
             yield dict(role='assistant', content=answer)
 
     def recent(self, source, session_id=None, *, full=False):
         return list(self.history(source, session_id, full=full))
 
-    def save(self, source, name, question, answer, exchanges=()):
+    def lookup_result(self, source, name, key, index):
+        row = self.db.execute("""
+            SELECT t.exchanges FROM turns t JOIN sessions s ON t.root=s.scope AND t.name=s.name
+            WHERE t.result_key=? AND s.scope=? AND s.name=? AND t.rowid>s.after_turn
+        """, (key, self.scope(source), name)).fetchone()
+        if not row or index < 0:
+            raise ValueError
+        message = json.loads(row[0])[index]
+        if message['role'] != 'tool':
+            raise ValueError
+        return message['content']
+
+    def save(self, source, name, question, answer, exchanges=(), *, delivered=False, accepted=()):
         self.resolve(source, name)
         payload = json.dumps(tool_history(exchanges), ensure_ascii=False)
         with self.db:
-            self.db.execute('INSERT INTO turns(root,name,q,a,exchanges) VALUES(?,?,?,?,?)',
-                            (self.scope(source), name, question, answer, payload))
+            self.db.executemany('UPDATE turns SET delivered=1 WHERE root=? AND name=? AND result_key=?',
+                                [(self.scope(source), name, key) for key in accepted])
+            self.db.execute('INSERT INTO turns(root,name,q,a,exchanges,result_key,delivered) VALUES(?,?,?,?,?,?,?)',
+                            (self.scope(source), name, question, answer, payload, uuid4().hex, delivered))
 
 
 class Agent:
-    def __init__(self, sessions, loop, builder):
+    def __init__(self, sessions, loop, builder, previews=None):
+        self.previews = previews
         self.sessions = sessions
         self.loop = loop
         self.builder = builder
         self._locks = WeakValueDictionary()
 
-    async def build_context(self, request, name):
-        history = self.sessions.recent(request.source, name, full=True)
+    async def build_context(self, request, name, recall=None):
+        history = list(self.sessions.history(request.source, name, full=True, recall=recall))
         return await self.builder.build(request, name, history)
 
     async def process(self, request):
@@ -209,12 +234,17 @@ class Agent:
             lock = self._locks.setdefault((source, name), asyncio.Lock())
             async with lock:
                 budget.started = time.monotonic()
-                context = await self.build_context(request, name)
+                recall = ToolRecall(lambda key, i: self.sessions.lookup_result(source, name, key, i),
+                                    self.previews)
+                context = await self.build_context(request, name, recall)
                 self.loop.trace(context.describe(self.loop.tools))
-                result = await self.loop.run(context.messages, budget)
+                recall.context = context
+                result = await self.loop.run(context.messages, budget, recall=recall)
                 text, reason = result.text, result.stop_reason
                 if budget.iterations:
-                    self.sessions.save(source, name, request.content, text, result.exchanges)
+                    self.sessions.save(source, name, request.content, text, result.exchanges,
+                                       delivered=result.delivered,
+                                       accepted=recall.pending if result.delivered else ())
         except asyncio.CancelledError:
             text, reason = '本轮已取消，未保存。', 'cancelled'
         except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError,

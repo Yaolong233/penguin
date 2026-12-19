@@ -32,6 +32,10 @@ TOOLS = [
            {'query': 'string'}, []),
     schema('read_file', '读取带行号的文本。start 从 1 开始，默认 1。最多 80 行。',
            {'path': 'string', 'start': 'integer'}, ['path']),
+    schema('recall_tool_result', '按历史预览中的 id 读取原始工具结果，不重新执行。可用 query 搜索，'
+           'start_line/end_line 为结果行号（从 1 起，含首尾），offset 为分页字符偏移。',
+           {'id': 'string', 'query': 'string', 'start_line': 'integer',
+            'end_line': 'integer', 'offset': 'integer'}, ['id']),
 ]
 
 
@@ -147,13 +151,15 @@ def show_history(sessions, detail):
 
 
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
-               *, config_dir=None, providers=()):
+               *, config_dir=None, providers=(), previews=None):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
     online = model is chat or (isinstance(model, partial) and model.func is chat)
+    if online and context.window is None and os.getenv('ASSISTANT_MODEL') == 'deepseek-flash':
+        context = ContextBudget(1_000_000)
     builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers,
                              quote_history=online and needs_quoted_history())
-    return Agent(sessions, AgentLoop(model, workspace.call, TOOLS, limits, trace, context), builder)
+    return Agent(sessions, AgentLoop(model, workspace.call, TOOLS, limits, trace, context), builder, previews)
 
 
 async def ask(agent, question):
