@@ -1,6 +1,6 @@
 """One request's model/tool loop. No session or channel dependencies."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 import math
 
@@ -15,6 +15,7 @@ class CapacityExceeded(ValueError):
 class Result:
     text: str
     stop_reason: str = 'completed'
+    exchanges: tuple[dict, ...] = ()
 
 
 async def invoke(callback, *args, **kwargs):
@@ -113,7 +114,15 @@ class AgentLoop:
 
     async def run(self, context, budget=None):
         messages = list(context)
-        budget = budget or ExecutionBudget(self.limits)
+        start = len(messages)
+        result = await self._run(messages, budget or ExecutionBudget(self.limits))
+        # Only tool exchanges are appended here. The request, history and
+        # transient budget instructions must never become part of a new turn.
+        exchanges = tuple({k: v for k, v in message.items() if k != 'reasoning_content'}
+                          for message in messages[start:])
+        return replace(result, exchanges=exchanges)
+
+    async def _run(self, messages, budget):
         failures = 0
         while True:
             reason = budget.reason(before_model=True)

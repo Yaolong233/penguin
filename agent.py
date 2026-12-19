@@ -57,15 +57,49 @@ class AgentResponse:
     usage: Usage
 
 
+def tool_history(messages):
+    """Allowlist replay fields and validate each batch independently."""
+    history = []
+    pending = set()
+    for message in messages:
+        role = message['role']
+        if role == 'assistant' and not pending:
+            calls = []
+            for call in message['tool_calls']:
+                identifier = call['id']
+                if not isinstance(identifier, str) or not identifier or identifier in pending:
+                    raise ValueError('历史工具调用 ID 无效或重复')
+                pending.add(identifier)
+                fn = call['function']
+                calls.append(dict(id=identifier, type='function',
+                                  function=dict(name=fn['name'], arguments=fn['arguments'])))
+            if not calls:
+                raise ValueError('历史工具调用为空')
+            history.append(dict(role=role, content=message.get('content'), tool_calls=calls))
+        elif role == 'tool' and message['tool_call_id'] in pending:
+            identifier = message['tool_call_id']
+            pending.remove(identifier)
+            history.append(dict(role=role, tool_call_id=identifier, content=message['content']))
+        else:
+            raise ValueError('历史工具消息无法配对')
+    if pending:
+        raise ValueError('历史工具调用缺少结果')
+    return history
+
+
 class SessionManager:
     def __init__(self, path, workspace):
         self.root = str(workspace.root)
         self.db = sqlite3.connect(path)
         with self.db:
             self.db.execute('CREATE TABLE IF NOT EXISTS turns(root TEXT, name TEXT, q TEXT, a TEXT)')
-            self.db.execute('''CREATE TABLE IF NOT EXISTS sessions(
+            # Existing row IDs (including /reset boundaries) stay unchanged.
+            columns = {row[1] for row in self.db.execute('PRAGMA table_info(turns)')}
+            if 'exchanges' not in columns:
+                self.db.execute("ALTER TABLE turns ADD COLUMN exchanges TEXT NOT NULL DEFAULT '[]'")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS sessions(
                 scope TEXT, name TEXT, active INTEGER DEFAULT 0, after_turn INTEGER DEFAULT 0,
-                PRIMARY KEY(scope, name))''')
+                PRIMARY KEY(scope, name))""")
             self.db.execute('''INSERT OR IGNORE INTO sessions(scope,name)
                                SELECT DISTINCT root,name FROM turns WHERE root=?''', (self.root,))
 
@@ -122,19 +156,34 @@ class SessionManager:
             self.db.execute('''UPDATE sessions SET after_turn=(SELECT COALESCE(MAX(rowid),0)
                                FROM turns) WHERE scope=? AND name=?''', (self.scope(source), name))
 
-    def recent(self, source, session_id=None):
+    def history(self, source, session_id=None, *, full=False, limit=6):
         name = self.resolve(source, session_id)
-        rows = self.db.execute('''SELECT t.q,t.a FROM turns t JOIN sessions s
-            ON t.root=s.scope AND t.name=s.name WHERE s.scope=? AND s.name=?
-            AND t.rowid>s.after_turn ORDER BY t.rowid DESC LIMIT 6''', (self.scope(source), name))
-        return [dict(role=r, content=c) for q, a in reversed(rows.fetchall())
-                for r, c in [('user', q), ('assistant', a)]]
+        # Limit whole turns before expanding their exchanges. A call ID only
+        # identifies a result inside its batch, not across requests.
+        payload = 't.exchanges' if full else 'NULL'
+        order = 'ASC' if limit == -1 else 'DESC'
+        rows = self.db.execute(f"""
+            SELECT t.q, t.a, {payload} FROM turns t JOIN sessions s
+              ON t.root=s.scope AND t.name=s.name
+            WHERE s.scope=? AND s.name=? AND t.rowid>s.after_turn
+            ORDER BY t.rowid {order} LIMIT ?
+        """, (self.scope(source), name, limit))
+        ordered = rows if limit == -1 else reversed(rows.fetchall())
+        for question, answer, exchanges in ordered:
+            yield dict(role='user', content=question)
+            if full:
+                yield from tool_history(json.loads(exchanges))
+            yield dict(role='assistant', content=answer)
 
-    def save(self, source, name, question, answer):
+    def recent(self, source, session_id=None, *, full=False):
+        return list(self.history(source, session_id, full=full))
+
+    def save(self, source, name, question, answer, exchanges=()):
         self.resolve(source, name)
+        payload = json.dumps(tool_history(exchanges), ensure_ascii=False)
         with self.db:
-            self.db.execute('INSERT INTO turns VALUES(?,?,?,?)',
-                            (self.scope(source), name, question, answer))
+            self.db.execute('INSERT INTO turns(root,name,q,a,exchanges) VALUES(?,?,?,?,?)',
+                            (self.scope(source), name, question, answer, payload))
 
 
 class Agent:
@@ -145,7 +194,7 @@ class Agent:
         self._locks = WeakValueDictionary()
 
     async def build_context(self, request, name):
-        history = self.sessions.recent(request.source, name)
+        history = self.sessions.recent(request.source, name, full=True)
         return await self.builder.build(request, name, history)
 
     async def process(self, request):
@@ -165,7 +214,7 @@ class Agent:
                 result = await self.loop.run(context.messages, budget)
                 text, reason = result.text, result.stop_reason
                 if budget.iterations:
-                    self.sessions.save(source, name, request.content, text)
+                    self.sessions.save(source, name, request.content, text, result.exchanges)
         except asyncio.CancelledError:
             text, reason = '本轮已取消，未保存。', 'cancelled'
         except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError,

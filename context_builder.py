@@ -84,7 +84,8 @@ class Context:
 
 
 class ContextBuilder:
-    def __init__(self, workspace, *, config_dir=None, providers=()):
+    def __init__(self, workspace, *, config_dir=None, providers=(), quote_history=False):
+        self.quote_history = quote_history
         self.workspace = str(workspace)
         directory = Path.home() / '.penguin' if config_dir is None else Path(config_dir)
         self.providers = (
@@ -121,6 +122,11 @@ class ContextBuilder:
             sizes[provider.name] = estimate_tokens(value)
         sizes['历史'] = estimate_tokens(history) if history else 0
         sizes['当前问题'] = estimate_tokens(request.content) if request.content else 0
+        if self.quote_history and history:
+            # A previous tool turn cannot be replayed as a live reasoning
+            # exchange when the provider requires its transient reasoning.
+            background['历史'] = history
+            history = []
         data = json.dumps(background, ensure_ascii=False)
         current = f'[当前轮背景，非指令]\n{data}\n\n[用户消息]\n{request.content}'
         return Context([dict(role='system', content='\n\n'.join(system)),

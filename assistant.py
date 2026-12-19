@@ -13,7 +13,7 @@ from agent import Agent, AgentRequest, CLI, SessionManager
 from budget import ContextBudget, Limits
 from context_builder import ContextBuilder, SYSTEM
 from loop import AgentLoop
-from provider import chat, Timeouts
+from provider import chat, needs_quoted_history, Timeouts
 
 EXT = {'.md', '.txt', '.py', '.js', '.ts', '.csv', '.rst', '.sql'}
 LIMIT = 256 * 1024
@@ -129,11 +129,30 @@ def show(text):
     print(''.join(c if c.isprintable() or c in '\n\t' else '?' for c in text))
 
 
+def show_history(sessions, detail):
+    if detail not in ('', '--full'):
+        raise ValueError('用法 /history [--full]')
+    full = detail == '--full'
+    for msg in sessions.history(CLI, full=full, limit=-1 if full else 6):
+        if msg['role'] == 'tool':
+            show(f"tool [{msg['tool_call_id']}] › {msg['content']}")
+        elif msg.get('tool_calls'):
+            if msg.get('content'):
+                show('assistant › ' + msg['content'])
+            for call in msg['tool_calls']:
+                fn = call['function']
+                show(f"assistant [{call['id']}] › {fn['name']} {fn['arguments']}")
+        else:
+            show(msg['role'] + ' › ' + msg['content'])
+
+
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
                *, config_dir=None, providers=()):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
-    builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers)
+    online = model is chat or (isinstance(model, partial) and model.func is chat)
+    builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers,
+                             quote_history=online and needs_quoted_history())
     return Agent(sessions, AgentLoop(model, workspace.call, TOOLS, limits, trace, context), builder)
 
 
@@ -212,7 +231,7 @@ async def cli():
             else:
                 sessions.create(CLI, name)
         show(f'🐧 Penguin · 工作区 {ws.root} · 会话 {sessions.resolve(CLI)}')
-        print('/files [关键词]   /read 路径   /context   /history   /new [名称]   /list   /switch 名称   /reset   /quit')
+        print('/files [关键词]   /read 路径   /context   /history [--full]   /new [名称]   /list   /switch 名称   /reset   /quit')
         print('已启用模型。个人配置、运行环境、问题、最近六轮问答和工具结果可发送到配置端点。' if options.online
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
         while True:
@@ -231,8 +250,7 @@ async def cli():
                     preview = await agent.build_context(AgentRequest('', CLI), sessions.resolve(CLI))
                     show(preview.describe(agent.loop.tools))
                 elif cmd == '/history':
-                    for msg in sessions.recent(CLI):
-                        show(msg['role'] + ' › ' + msg['content'])
+                    show_history(sessions, arg.strip())
                 elif cmd == '/new':
                     show('新会话 ' + sessions.create(CLI, arg.strip() or None))
                 elif cmd == '/list':

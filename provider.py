@@ -111,6 +111,11 @@ async def read_progress(stream, completion):
     raise ValueError('模型流中断，未收到 [DONE]')
 
 
+def needs_quoted_history():
+    host = urlsplit(os.getenv('ASSISTANT_BASE_URL', '')).hostname
+    return host == 'api.deepseek.com' or 'deepseek' in os.getenv('ASSISTANT_MODEL', '').lower()
+
+
 async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts()):
     model = os.getenv('ASSISTANT_MODEL')
     key = os.getenv('ASSISTANT_API_KEY')
