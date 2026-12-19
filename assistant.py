@@ -1,4 +1,4 @@
-"""A small workspace assistant. Python 3.10+, standard library only."""
+"""A small workspace assistant. Python 3.10+, optional online transport."""
 import argparse
 import asyncio
 import json
@@ -7,8 +7,8 @@ from pathlib import Path
 import sqlite3
 import stat
 from tempfile import TemporaryDirectory
-import urllib.request
-from urllib.parse import urlsplit
+from functools import partial
+from provider import chat, Timeouts
 from agent import Agent, AgentRequest, CLI, SessionManager
 
 from budget import ContextBudget, Limits
@@ -110,34 +110,6 @@ class Workspace:
             return f'工具失败 {type(exc).__name__}，请核对工具、路径、编码、大小与参数。'
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
-def chat(messages, *, tools, timeout, max_tokens):
-    model = os.getenv('ASSISTANT_MODEL')
-    key = os.getenv('ASSISTANT_API_KEY')
-    base = os.getenv('ASSISTANT_BASE_URL', 'https://api.openai.com/v1').rstrip('/')
-    url = urlsplit(base)
-    local = url.hostname in {'localhost', '127.0.0.1', '::1'}
-    if not model or (not local and not key):
-        raise ValueError('未配置模型。可用 /files、/read、/history，或参考 README 配置。')
-    if url.scheme != 'https' and not (local and url.scheme == 'http'):
-        raise ValueError('远程端点必须使用 HTTPS')
-    body = dict(model=model, messages=messages, max_tokens=max_tokens)
-    if tools:
-        body['tools'] = tools
-    payload = json.dumps(body).encode()
-    headers = {'Content-Type': 'application/json'}
-    if key:
-        headers['Authorization'] = 'Bearer ' + key
-    req = urllib.request.Request(base + '/chat/completions', payload, headers)
-    with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as response:
-        data = json.load(response)
-        return dict(data['choices'][0], usage=data.get('usage'))
-
-
 def demo(messages, **options):
     # Scripted choices; use real file results and actual tool IDs.
     observations = [m for m in messages if m['role'] == 'tool']
@@ -200,12 +172,18 @@ async def cli():
     parser.add_argument('--run-timeout', type=float, help='每次提问的时间预算（秒）')
     parser.add_argument('--context-window', type=int, help='单次模型请求的上下文窗口（Token）')
     parser.add_argument('--max-tools', type=int, default=Limits.tools, help='每次提问最多执行的工具次数')
+    parser.add_argument('--connect-timeout', type=float, default=Timeouts.connect, help='连接超时秒数')
+    parser.add_argument('--first-token-timeout', type=float, default=Timeouts.first, help='首次有效响应超时秒数')
+    parser.add_argument('--progress-timeout', type=float, default=Timeouts.progress, help='生成停滞超时秒数')
+    parser.add_argument('--request-timeout', type=float, help='单次模型请求的总秒数')
     parser.add_argument('--online', action='store_true', help='允许向所配模型发送问题、历史和工具结果')
     options = parser.parse_args()
     try:
         limits = Limits(iterations=options.max_iterations, tools=options.max_tools,
                         seconds=options.run_timeout, tokens=options.max_total_tokens)
         context = ContextBudget(options.context_window)
+        settings = Timeouts(options.connect_timeout, options.first_token_timeout,
+                            options.progress_timeout, options.request_timeout)
     except ValueError as exc:
         parser.error(str(exc))
     if options.demo:
@@ -224,7 +202,7 @@ async def cli():
     ws = Workspace(options.workspace)
     path = Path(__file__).resolve().with_name('.sessions.sqlite3')
     sessions = SessionManager(path, ws)
-    agent = make_agent(sessions, ws, limits=limits, context=context)
+    agent = make_agent(sessions, ws, partial(chat, settings=settings), limits=limits, context=context)
     try:
         if options.session is not None:
             name = options.session.strip()

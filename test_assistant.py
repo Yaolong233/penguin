@@ -2,9 +2,7 @@ import asyncio
 import sqlite3
 import threading
 from agent import AgentRequest, CLI, MessageSource
-import io
 import json
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -59,24 +57,17 @@ class Checks(unittest.TestCase):
 
     def test_response_pairing(self):
         captured = []
-        def send(request, timeout):
-            payload = json.loads(request.data)
-            captured.append(payload)
-            self.assertEqual(request.get_header('Authorization'), 'Bearer fake')
-            self.assertEqual(request.full_url, 'https://example.invalid/v1/chat/completions')
+        async def send(messages, **options):
+            captured.append(dict(messages=messages.copy(), **options))
             if len(captured) == 1:
                 choice = dict(finish_reason='tool_calls', message=dict(tool_calls=[
                     dict(id='x1', type='function', function=dict(name='read_file',
                          arguments=json.dumps(dict(path='log.md'))))]))
             else:
                 choice = dict(finish_reason='stop', message=dict(content='二 [log.md:2]'))
-            return io.BytesIO(json.dumps(dict(choices=[choice], usage=dict(prompt_tokens=10, completion_tokens=3))).encode())
-        with patch.dict(os.environ, ASSISTANT_MODEL='fake', ASSISTANT_API_KEY='fake',
-                        ASSISTANT_BASE_URL='https://example.invalid/v1'), \
-             patch('urllib.request.build_opener') as build:
-            build.return_value.open.side_effect = send
-            agent = self.agent(self.session())
-            result = asyncio.run(agent.process(AgentRequest('看第二行', CLI)))
+            return dict(choice, usage=dict(prompt_tokens=10, completion_tokens=3))
+        agent = self.agent(self.session(), send)
+        result = asyncio.run(agent.process(AgentRequest('看第二行', CLI)))
         self.assertEqual(result.stop_reason, 'completed')
         self.assertEqual(result.session_id, 'main')
         self.assertEqual(result.usage.model_calls, 2)

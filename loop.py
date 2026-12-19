@@ -78,7 +78,7 @@ class AgentLoop:
         self.trace(f'  {phase} · 预计输入 {adjusted} Token · 最多输出 {cap}')
         try:
             choice = await invoke(self.model, messages, tools=tools,
-                                  timeout=min(60, timeout), max_tokens=cap)
+                                  timeout=timeout, max_tokens=cap)
         except (Exception, asyncio.CancelledError):
             budget.usage.incomplete = True
             raise
@@ -140,7 +140,10 @@ class AgentLoop:
                 raise ValueError('模型回复未正常结束，已停止。')
             if len(calls) > 5 or len({c['id'] for c in calls}) != len(calls):
                 raise ValueError('调用过多或 ID 重复')
-            messages.append(dict(role='assistant', content=msg.get('content'), tool_calls=calls))
+            reply = dict(role='assistant', content=msg.get('content'), tool_calls=calls)
+            if msg.get('reasoning_content'):
+                reply['reasoning_content'] = msg['reasoning_content']
+            messages.append(reply)
             # Even a skipped call needs a matching tool message before finalization.
             for call in calls:
                 reason = budget.reason()
