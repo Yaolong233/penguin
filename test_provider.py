@@ -163,3 +163,43 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, ASSISTANT_BASE_URL='http://example.invalid'):
             with self.assertRaisesRegex(ValueError, 'HTTPS'):
                 await self.request()
+
+    async def test_flash_archive_to_file(self):
+        from compaction import FIELDS
+        from test_deepseek import scenario
+
+        def stream(delta, finish='stop'):
+            return [frame(dict(reasoning_content='temporary')),
+                    frame(delta, finish, dict(prompt_tokens=4000, completion_tokens=80)), DONE]
+
+        def call(name, **args):
+            fn = dict(name=name, arguments=json.dumps(args))
+            return stream(dict(tool_calls=[dict(index=0, id=args.get('mode', name),
+                                                function=fn)]), 'tool_calls')
+
+        state = dict.fromkeys(FIELDS, [])
+        state.update(active_task='青松计划', constraints=['禁止外发'], decisions=['周五交付'])
+        self.parts = [
+            stream(dict(content=json.dumps(state))),
+            call('recall_history', mode='search', query='原始凭证'),
+            call('recall_history', mode='expand', turn=1),
+            call('read_file', path='ticket.txt'),
+            stream(dict(content='Q-7194 F-8352 周五 禁止外发')),
+        ]
+        with patch.dict(os.environ, ASSISTANT_MODEL='deepseek-flash'):
+            await scenario(lambda _: None)
+        self.assertEqual(len(self.requests), 5)
+        self.assertNotIn('tools', self.requests[0][1])
+        self.assertNotIn('Q-7194', str(self.requests[1][1]))
+        for i, marker in enumerate(('原始凭证', 'Q-7194', 'F-8352'), 2):
+            messages = self.requests[i][1]['messages']
+            self.assertIn(marker, messages[-1]['content'])
+            self.assertEqual(messages[-2]['reasoning_content'], 'temporary')
+
+        # A valid JSON checkpoint can still undo the user's correction.
+        self.requests.clear()
+        state.update(decisions=['周三交付'])
+        self.parts[0] = stream(dict(content=json.dumps(state)))
+        with patch.dict(os.environ, ASSISTANT_MODEL='deepseek-flash'):
+            with self.assertRaisesRegex(AssertionError, '摘要保留最新日期'):
+                await scenario(lambda _: None)
