@@ -76,7 +76,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(result.usage.input_tokens, 20)
         self.assertEqual(result.usage.output_tokens, 6)
         self.assertEqual(len(captured), 2)
-        self.assertEqual(len(captured[0]['tools']), 3)
+        self.assertEqual(len(captured[0]['tools']), 4)
         observation = captured[1]['messages'][-1]
         self.assertEqual(observation['tool_call_id'], 'x1')
         self.assertIn('2| 二', observation['content'])

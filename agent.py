@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 
 from budget import ExecutionBudget
 from recall import ToolRecall
+from compaction import Compactor, init_search, load_checkpoint
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,13 @@ class SessionManager:
             self.db.execute('CREATE TABLE IF NOT EXISTS turns(root TEXT, name TEXT, q TEXT, a TEXT)')
             # Existing row IDs (including /reset boundaries) stay unchanged.
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(turns)')}
+            if 'created_at' not in columns:
+                self.db.execute('ALTER TABLE turns ADD COLUMN created_at REAL')
+            init_search(self.db)
+            self.db.execute("""CREATE TABLE IF NOT EXISTS checkpoints(
+                scope TEXT NOT NULL, name TEXT NOT NULL, first_turn INTEGER NOT NULL,
+                last_turn INTEGER NOT NULL, summary TEXT NOT NULL,
+                PRIMARY KEY(scope,name,last_turn))""")
             if 'exchanges' not in columns:
                 self.db.execute("ALTER TABLE turns ADD COLUMN exchanges TEXT NOT NULL DEFAULT '[]'")
             if 'result_key' not in columns:
@@ -163,23 +171,28 @@ class SessionManager:
             self.db.execute('''UPDATE sessions SET after_turn=(SELECT COALESCE(MAX(rowid),0)
                                FROM turns) WHERE scope=? AND name=?''', (self.scope(source), name))
 
-    def history(self, source, session_id=None, *, full=False, limit=6, recall=None):
+    def history(self, source, session_id=None, *, full=False, limit=6, recall=None, after=0, turns=None):
         name = self.resolve(source, session_id)
         # Limit whole turns before expanding their exchanges. A call ID only
         # identifies a result inside its batch, not across requests.
         payload = 't.exchanges' if full else 'NULL'
         order = 'ASC' if limit == -1 else 'DESC'
         rows = self.db.execute(f"""
-            SELECT t.q, t.a, {payload}, t.result_key, t.delivered FROM turns t JOIN sessions s
+            SELECT t.q, t.a, {payload}, t.result_key, t.delivered, t.rowid, t.created_at FROM turns t JOIN sessions s
               ON t.root=s.scope AND t.name=s.name
-            WHERE s.scope=? AND s.name=? AND t.rowid>s.after_turn
+            WHERE s.scope=? AND s.name=? AND t.rowid>s.after_turn AND t.rowid>?
             ORDER BY t.rowid {order} LIMIT ?
-        """, (self.scope(source), name, limit))
+        """, (self.scope(source), name, after, limit))
         ordered = rows if limit == -1 else reversed(rows.fetchall())
-        for question, answer, exchanges, key, delivered in ordered:
+        start = 0
+        for question, answer, exchanges, key, delivered, seq, created in ordered:
             yield dict(role='user', content=question)
             if full:
                 batch = tool_history(json.loads(exchanges))
+                if turns is not None:
+                    end = start + len(batch) + 2
+                    turns.append((seq, start, end, bool(delivered or not batch), created))
+                    start = end
                 if recall is not None:
                     recall.track(key, batch, delivered)
                 yield from batch
@@ -206,8 +219,8 @@ class SessionManager:
         with self.db:
             self.db.executemany('UPDATE turns SET delivered=1 WHERE root=? AND name=? AND result_key=?',
                                 [(self.scope(source), name, key) for key in accepted])
-            self.db.execute('INSERT INTO turns(root,name,q,a,exchanges,result_key,delivered) VALUES(?,?,?,?,?,?,?)',
-                            (self.scope(source), name, question, answer, payload, uuid4().hex, delivered))
+            self.db.execute('INSERT INTO turns(root,name,q,a,exchanges,result_key,delivered,created_at) VALUES(?,?,?,?,?,?,?,?)',
+                            (self.scope(source), name, question, answer, payload, uuid4().hex, delivered, time.time()))
 
 
 class Agent:
@@ -219,8 +232,15 @@ class Agent:
         self._locks = WeakValueDictionary()
 
     async def build_context(self, request, name, recall=None):
-        history = list(self.sessions.history(request.source, name, full=True, recall=recall))
-        return await self.builder.build(request, name, history)
+        scope = self.sessions.scope(request.source)
+        previous, summary = load_checkpoint(self.sessions.db, scope, name)
+        turns = []
+        history = list(self.sessions.history(request.source, name, full=True, recall=recall,
+                                             limit=-1 if self.loop.context.window else 6,
+                                             after=previous, turns=turns))
+        if recall is not None:
+            recall.compactor = Compactor(self.sessions.db, scope, name, previous, summary, history, turns)
+        return await self.builder.build(request, name, history, summary)
 
     async def process(self, request):
         budget = ExecutionBudget(self.loop.limits)

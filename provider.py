@@ -116,8 +116,8 @@ def needs_quoted_history():
     return host == 'api.deepseek.com' or 'deepseek' in os.getenv('ASSISTANT_MODEL', '').lower()
 
 
-async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts()):
-    model = os.getenv('ASSISTANT_MODEL')
+async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), model=None):
+    model = model or os.getenv('ASSISTANT_MODEL')
     key = os.getenv('ASSISTANT_API_KEY')
     base = os.getenv('ASSISTANT_BASE_URL', 'https://api.openai.com/v1').rstrip('/')
     url = urlsplit(base)

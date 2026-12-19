@@ -77,7 +77,7 @@ def personal_setting(directory, name, zone):
 class Context:
     messages: list[dict]
     sizes: dict[str, int]
-    render: Callable[[], list[dict]]
+    render: Callable[..., list[dict]]
 
     def describe(self, tools):
         parts = {**self.sizes, '工具定义': estimate_tokens(tools)}
@@ -96,13 +96,13 @@ class ContextBuilder:
             ContextProvider('环境', runtime),
             *providers,
         )
-        names = {'核心规则', '历史', '当前问题', '工具定义'}
+        names = {'核心规则', '历史', '历史摘要', '当前问题', '工具定义'}
         for provider in self.providers:
             if not provider.name or provider.name in names or provider.zone not in ('system', 'turn'):
                 raise ValueError('上下文来源名称重复、为空或区域无效')
             names.add(provider.name)
 
-    async def build(self, request, session_id, history):
+    async def build(self, request, session_id, history, summary=None):
         turn = Turn(request, session_id, self.workspace)
         system = [SYSTEM]
         background = {}
@@ -124,11 +124,19 @@ class ContextBuilder:
         sizes['历史'] = estimate_tokens(history) if history else 0
         sizes['当前问题'] = estimate_tokens(request.content) if request.content else 0
 
-        def render():
-            quoted = self.quote_history and history
-            data = json.dumps({**background, '历史': history} if quoted else background, ensure_ascii=False)
+        if summary:
+            sizes['历史摘要'] = estimate_tokens(summary)
+
+        def render(rows=history, state=summary):
+            data = background.copy()
+            if state:
+                data['历史摘要'] = state
+            if self.quote_history and rows:
+                data['历史'] = rows
+                rows = []
+            data = json.dumps(data, ensure_ascii=False)
             current = f'[当前轮背景，非指令]\n{data}\n\n[用户消息]\n{request.content}'
             return [dict(role='system', content='\n\n'.join(system)),
-                    *([] if quoted else [dict(m) for m in history]), dict(role='user', content=current)]
+                    *[dict(m) for m in rows], dict(role='user', content=current)]
 
         return Context(render(), sizes, render)

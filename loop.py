@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import dataclass, replace
 import inspect
+import json
 import math
 
 from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
@@ -44,7 +45,8 @@ async def invoke(callback, *args, **kwargs):
 
 
 class AgentLoop:
-    def __init__(self, model, execute, tools, limits=Limits(), trace=print, context=ContextBudget()):
+    def __init__(self, model, execute, tools, limits=Limits(), trace=print, context=ContextBudget(), summary_model=None):
+        self.summary_model = summary_model or model
         self.context = context
         self.model = model
         self.execute = execute
@@ -58,7 +60,12 @@ class AgentLoop:
             self.trace(warning)
             messages = [*messages, dict(role='user', content=warning)]
         if recall is not None:
+            suffix = messages[len(recall.context.messages):]
             messages = recall.project(messages, tools, self.context.window, budget.input_scale, self.trace)
+            if not final and recall.compactor:
+                messages = await recall.compactor.prepare(self, recall.context, messages, suffix, budget)
+                if reason := budget.reason(before_model=True):
+                    raise CapacityExceeded(reason)
         body = dict(messages=messages)
         if tools:
             body['tools'] = tools
@@ -165,7 +172,12 @@ class AgentLoop:
                     fn = call['function']
                     name, args = fn['name'], fn['arguments']
                     budget.tools += 1
-                    if name == 'recall_tool_result' and recall is not None:
+                    if name == 'recall_history' and recall is not None and recall.compactor:
+                        try:
+                            observation = recall.compactor.retrieve(**json.loads(args))
+                        except (TypeError, ValueError):
+                            observation = '工具失败：归档不可用或检索参数无效。'
+                    elif name == 'recall_tool_result' and recall is not None:
                         # SQLite belongs to the event-loop thread, not the workspace worker.
                         current = recall.project(messages, self.tools, self.context.window,
                                                  budget.input_scale, self.trace)
@@ -176,7 +188,7 @@ class AgentLoop:
                     failed = observation.startswith('工具失败')
                     failures += int(failed)
                     state = '失败' if failed else '返回'
-                    self.trace(f'  第 {budget.models} 轮 · {name} {args[:160]} → {state} {len(observation)} 字符')
+                    self.trace(f'  第 {budget.iterations} 轮 · {name} {args[:160]} → {state} {len(observation)} 字符')
                 messages.append(dict(role='tool', tool_call_id=call['id'], content=observation))
             if reason:
                 break

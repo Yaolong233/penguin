@@ -54,6 +54,7 @@ def page(text, *, start_line=1, end_line=None, query=None, offset=0, size=4000):
 class ToolRecall:
     def __init__(self, lookup, previews=None):
         self.context = None
+        self.compactor = None
         self.lookup = lookup
         self.previews = {'read_file': file_preview, 'find_files': search_preview, **(previews or {})}
         self.entries = []
@@ -71,10 +72,12 @@ class ToolRecall:
 
     def project(self, messages, tools, window, scale, trace):
         context = self.context
+        if self.compactor and self.compactor.changed:
+            return context.render() + messages[len(context.messages):]
         if not window or not self.entries:
             return messages
         # Use the same prompt shape, safety margin and calibration as request().
-        target = .8 * (window - min(4096, window // 5))
+        target = (.5 if self.compactor and self.compactor.idle else .8) * (window - min(4096, window // 5))
         projected = messages
         if self.cursor:
             projected = context.render() + messages[len(context.messages):]

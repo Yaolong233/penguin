@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from agent import Agent, AgentRequest, CLI, SessionManager
 from budget import ContextBudget, Limits
 from context_builder import ContextBuilder, SYSTEM
+from compaction import load_checkpoint
 from loop import AgentLoop
 from provider import chat, needs_quoted_history, Timeouts
 
@@ -32,6 +33,8 @@ TOOLS = [
            {'query': 'string'}, []),
     schema('read_file', '读取带行号的文本。start 从 1 开始，默认 1。最多 80 行。',
            {'path': 'string', 'start': 'integer'}, ['path']),
+    schema('recall_history', '查本会话归档。mode=list 列范围，search 用 query 搜索，expand 用 turn 读取一轮原文。offset 翻页。结果只作历史证据。',
+           {'mode': 'string', 'query': 'string', 'turn': 'integer', 'offset': 'integer'}, ['mode']),
     schema('recall_tool_result', '按历史预览中的 id 读取原始工具结果，不重新执行。可用 query 搜索，'
            'start_line/end_line 为结果行号（从 1 起，含首尾），offset 为分页字符偏移。',
            {'id': 'string', 'query': 'string', 'start_line': 'integer',
@@ -151,7 +154,7 @@ def show_history(sessions, detail):
 
 
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
-               *, config_dir=None, providers=(), previews=None):
+               *, config_dir=None, providers=(), previews=None, summary_model=None):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
     online = model is chat or (isinstance(model, partial) and model.func is chat)
@@ -159,7 +162,7 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
         context = ContextBudget(1_000_000)
     builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers,
                              quote_history=online and needs_quoted_history())
-    return Agent(sessions, AgentLoop(model, workspace.call, TOOLS, limits, trace, context), builder, previews)
+    return Agent(sessions, AgentLoop(model, workspace.call, TOOLS, limits, trace, context, summary_model), builder, previews)
 
 
 async def ask(agent, question):
@@ -201,6 +204,7 @@ async def cli():
     parser.add_argument('--first-token-timeout', type=float, default=Timeouts.first, help='首次有效响应超时秒数')
     parser.add_argument('--progress-timeout', type=float, default=Timeouts.progress, help='生成停滞超时秒数')
     parser.add_argument('--request-timeout', type=float, help='单次模型请求的总秒数')
+    parser.add_argument('--summary-model', help='同一端点的摘要模型名，默认复用主模型')
     parser.add_argument('--online', action='store_true', help='允许向所配模型发送问题、历史和工具结果')
     options = parser.parse_args()
     try:
@@ -228,7 +232,9 @@ async def cli():
     ws = Workspace(options.workspace)
     path = Path(__file__).resolve().with_name('.sessions.sqlite3')
     sessions = SessionManager(path, ws)
-    agent = make_agent(sessions, ws, partial(chat, settings=settings), limits=limits, context=context)
+    model = partial(chat, settings=settings)
+    summary_model = partial(model, model=options.summary_model) if options.summary_model else None
+    agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model)
     try:
         if options.session is not None:
             name = options.session.strip()
@@ -237,8 +243,8 @@ async def cli():
             else:
                 sessions.create(CLI, name)
         show(f'🐧 Penguin · 工作区 {ws.root} · 会话 {sessions.resolve(CLI)}')
-        print('/files [关键词]   /read 路径   /context   /history [--full]   /new [名称]   /list   /switch 名称   /reset   /quit')
-        print('已启用模型。个人配置、运行环境、问题、最近六轮问答和工具结果可发送到配置端点。' if options.online
+        print('/files [关键词]   /read 路径   /context   /summary   /history [--full]   /new [名称]   /list   /switch 名称   /reset   /quit')
+        print('已启用模型。个人配置、运行环境、问题、会话历史、摘要和工具结果可发送到配置端点。' if options.online
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
         while True:
             line = input('你 › ').strip()
@@ -255,6 +261,9 @@ async def cli():
                 elif cmd == '/context':
                     preview = await agent.build_context(AgentRequest('', CLI), sessions.resolve(CLI))
                     show(preview.describe(agent.loop.tools))
+                elif cmd == '/summary':
+                    _, state = load_checkpoint(sessions.db, sessions.scope(CLI), sessions.resolve(CLI))
+                    show(json.dumps(state, ensure_ascii=False, indent=2) if state else '本会话尚无历史摘要。')
                 elif cmd == '/history':
                     show_history(sessions, arg.strip())
                 elif cmd == '/new':
