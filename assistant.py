@@ -13,6 +13,7 @@ from agent import Agent, AgentRequest, CLI, SessionManager
 from budget import ContextBudget, Limits
 from context_builder import ContextBuilder, SYSTEM
 from compaction import load_checkpoint
+from protection import records
 from loop import AgentLoop
 from provider import chat, needs_quoted_history, Timeouts
 
@@ -243,7 +244,7 @@ async def cli():
             else:
                 sessions.create(CLI, name)
         show(f'🐧 Penguin · 工作区 {ws.root} · 会话 {sessions.resolve(CLI)}')
-        print('/files [关键词]   /read 路径   /context   /summary   /history [--full]   /new [名称]   /list   /switch 名称   /reset   /quit')
+        print('/files [关键词]   /read 路径   /context   /summary   /constraints   /history [--full]   /new [名称]   /list   /switch 名称   /reset   /quit')
         print('已启用模型。个人配置、运行环境、问题、会话历史、摘要和工具结果可发送到配置端点。' if options.online
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
         while True:
@@ -261,6 +262,12 @@ async def cli():
                 elif cmd == '/context':
                     preview = await agent.build_context(AgentRequest('', CLI), sessions.resolve(CLI))
                     show(preview.describe(agent.loop.tools))
+                elif cmd == '/constraints':
+                    items = records(sessions.db, sessions.scope(CLI), sessions.resolve(CLI), all_states=True)
+                    lines = [f'{i.id} P{i.priority} {i.status} {i.quote}'
+                             + (f' → {i.changed_by}' if i.changed_by else '')
+                             + (f' · 关联轮次 {i.related}' if i.related else '') for i in items]
+                    show('\n'.join(lines) or '本会话尚无归档约束。')
                 elif cmd == '/summary':
                     _, state = load_checkpoint(sessions.db, sessions.scope(CLI), sessions.resolve(CLI))
                     show(json.dumps(state, ensure_ascii=False, indent=2) if state else '本会话尚无历史摘要。')

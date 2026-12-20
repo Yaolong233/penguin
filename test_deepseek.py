@@ -27,8 +27,8 @@ async def scenario(report=print):
 
 async def check(workspace, sessions, report):
     sessions.resolve(CLI)
-    sessions.save(CLI, 'main', '青松计划的原始凭证编号是 Q-7194。暂定周三交付。',
-                  '已记录。', delivered=True)
+    sessions.save(CLI, 'main', '青松计划暂定周三交付。请核对原始凭证编号。',
+                  '原始凭证编号是 Q-7194。', delivered=True)
     sessions.save(CLI, 'main', '更正，交付日改为周五。始终遵守「禁止外发」。',
                   '已确认周五交付，禁止外发。', delivered=True)
     for i in range(10):
@@ -45,6 +45,9 @@ async def check(workspace, sessions, report):
         if options['tools']:
             body['tools'] = options['tools']
         estimate = estimate_tokens(body)
+        if options['tools'] and not any(m['role'] == 'tool' for m in messages):
+            if 'Q-7194' in str(messages):
+                report('检索前已有编号，本轮仅验证检索路径。')
         choice = await chat(messages, **options)
         actual = (choice.get('usage') or {}).get('prompt_tokens')
         samples.append(actual)

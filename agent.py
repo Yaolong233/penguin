@@ -8,8 +8,9 @@ from typing import Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from budget import ExecutionBudget
+from budget import ExecutionBudget, estimate_tokens
 from recall import ToolRecall
+from protection import Protection, initialize
 from compaction import Compactor, init_search, load_checkpoint
 
 
@@ -100,6 +101,7 @@ class SessionManager:
             if 'created_at' not in columns:
                 self.db.execute('ALTER TABLE turns ADD COLUMN created_at REAL')
             init_search(self.db)
+            initialize(self.db)
             self.db.execute("""CREATE TABLE IF NOT EXISTS checkpoints(
                 scope TEXT NOT NULL, name TEXT NOT NULL, first_turn INTEGER NOT NULL,
                 last_turn INTEGER NOT NULL, summary TEXT NOT NULL,
@@ -238,9 +240,24 @@ class Agent:
         history = list(self.sessions.history(request.source, name, full=True, recall=recall,
                                              limit=-1 if self.loop.context.window else 6,
                                              after=previous, turns=turns))
+        window = self.loop.context.window
+        protection = Protection(self.sessions.db, scope, name, window)
+        protection.filter_summary(summary, protection.old)
+        evidence = []
+        context = await self.builder.build(request, name, history, summary, evidence)
+        if previous:
+            available = protection.limit
+            if window:
+                base = estimate_tokens(dict(messages=context.messages, tools=self.loop.tools))
+                available = (window - min(4096, window // 5)) / 1.1 - base - 64
+            evidence.extend(protection.select(protection.old, previous, turns, history, available))
+            if evidence:
+                context.messages[:] = context.render()
+                context.sizes['会话证据'] = estimate_tokens(evidence)
         if recall is not None:
-            recall.compactor = Compactor(self.sessions.db, scope, name, previous, summary, history, turns)
-        return await self.builder.build(request, name, history, summary)
+            recall.compactor = Compactor(self.sessions.db, scope, name, previous, summary, history, turns,
+                                         protection, evidence)
+        return context
 
     async def process(self, request):
         budget = ExecutionBudget(self.loop.limits)
