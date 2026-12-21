@@ -6,6 +6,7 @@ import json
 import math
 
 from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
+from loop_guard import LoopGuard
 
 
 class CapacityExceeded(ValueError):
@@ -45,7 +46,8 @@ async def invoke(callback, *args, **kwargs):
 
 
 class AgentLoop:
-    def __init__(self, model, execute, tools, limits=Limits(), trace=print, context=ContextBudget(), summary_model=None):
+    def __init__(self, model, execute, tools, limits=Limits(), trace=print, context=ContextBudget(), summary_model=None, policies=None):
+        self.policies = policies
         self.summary_model = summary_model or model
         self.context = context
         self.model = model
@@ -110,6 +112,8 @@ class AgentLoop:
     async def finish(self, messages, budget, reason, failures, recall):
         if not budget.iterations:
             return Result(f'{reason}预算不足，未发送请求，本轮未保存。', 'budget_exhausted')
+        guarded = reason in ('循环保护', '轮询等待')
+        stop = 'loop_guard' if guarded else 'budget_exhausted'
         progress = (f'已达{reason}上限，执行了 {budget.tools} 次工具调用，'
                     f'其中 {failures} 次失败。')
         prompt = progress + '工具已停用。只根据已有证据总结进展，明确未完成事项。'
@@ -117,29 +121,47 @@ class AgentLoop:
             try:
                 choice = await self.request([*messages, dict(role='user', content=prompt)], budget, True, recall)
                 if choice and budget.remaining(True) > 0:
-                    return Result(progress + '\n' + self.answer(choice), 'budget_exhausted')
+                    return Result(progress + '\n' + self.answer(choice), stop)
             except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
                 pass
-        return Result(progress + '未能生成总结。', 'budget_exhausted', delivered=False)
+        return Result(progress + '未能生成总结。', stop, delivered=False)
 
     async def run(self, context, budget=None, *, recall=None):
         messages = list(context)
-        start = len(messages)
-        result = await self._run(messages, budget or ExecutionBudget(self.limits), recall)
+        raw = []
+        result = await self._run(messages, budget or ExecutionBudget(self.limits), recall, raw)
         # Only tool exchanges are appended here. The request, history and
         # transient budget instructions must never become part of a new turn.
         exchanges = tuple({k: v for k, v in message.items() if k != 'reasoning_content'}
-                          for message in messages[start:])
+                          for message in raw)
         return replace(result, exchanges=exchanges)
 
-    async def _run(self, messages, budget, recall):
+    async def _execute(self, name, args, messages, budget, recall, identifier):
+        if name == 'recall_history' and recall is not None and recall.compactor:
+            try:
+                return recall.compactor.retrieve(**json.loads(args))
+            except (TypeError, ValueError):
+                return '工具失败：归档不可用或检索参数无效。'
+        if name == 'recall_tool_result' and recall is not None:
+            current = recall.project(messages, self.tools, self.context.window,
+                                     budget.input_scale, self.trace)
+            return recall.read(args, current, self.tools, self.context.window,
+                               budget.input_scale, identifier)
+        return await invoke(self.execute, name, args)
+
+    async def _run(self, messages, budget, recall, raw):
+        guard = LoopGuard(self.policies)
         failures = 0
         while True:
             reason = budget.reason(before_model=True)
             if reason:
                 break
             try:
-                choice = await self.request(messages, budget, recall=recall)
+                request = messages
+                if guard.notice:
+                    request = [*messages, dict(role='user', content=guard.notice)]
+                    guard.notice = ''
+                choice = await self.request(request, budget, recall=recall)
             except CapacityExceeded as exc:
                 reason = str(exc)
                 break
@@ -163,33 +185,54 @@ class AgentLoop:
             if msg.get('reasoning_content'):
                 reply['reasoning_content'] = msg['reasoning_content']
             messages.append(reply)
-            # Even a skipped call needs a matching tool message before finalization.
+            raw.append(reply)
+            guard.begin_round(budget.iterations)
+            # Pair every ID, even skipped calls. Only raw results enter history.
             for call in calls:
-                reason = budget.reason()
+                reason = reason or budget.reason()
+                fn = call['function']
+                name, args = fn['name'], fn['arguments']
+                if not reason:
+                    ticket, blocked = guard.before_call(name, args)
+                    if ticket.policy.polling:
+                        delay = guard.poll_delay(ticket)
+                        if delay is None:
+                            reason = '轮询等待'
+                        elif delay >= budget.remaining():
+                            reason = '时间'
+                        elif delay:
+                            await asyncio.sleep(delay)
+                            reason = budget.reason()
+                            if guard.poll_delay(ticket) is None:
+                                reason = '轮询等待'
                 if reason:
-                    observation = f'未执行：已达{reason}上限'
+                    observation = display = f'未执行：已达{reason}上限'
+                elif blocked:
+                    observation = '未执行：循环保护阻止了重复操作。'
+                    display = blocked
+                    self.trace(f'  第 {budget.iterations} 轮 · {name} → 循环保护阻止')
                 else:
-                    fn = call['function']
-                    name, args = fn['name'], fn['arguments']
                     budget.tools += 1
-                    if name == 'recall_history' and recall is not None and recall.compactor:
-                        try:
-                            observation = recall.compactor.retrieve(**json.loads(args))
-                        except (TypeError, ValueError):
-                            observation = '工具失败：归档不可用或检索参数无效。'
-                    elif name == 'recall_tool_result' and recall is not None:
-                        # SQLite belongs to the event-loop thread, not the workspace worker.
-                        current = recall.project(messages, self.tools, self.context.window,
-                                                 budget.input_scale, self.trace)
-                        observation = recall.read(args, current, self.tools, self.context.window,
-                                                  budget.input_scale, call['id'])
-                    else:
-                        observation = await invoke(self.execute, name, args)
+                    observation = await self._execute(name, args, messages, budget, recall, call['id'])
                     failed = observation.startswith('工具失败')
                     failures += int(failed)
+                    ref, display = None, observation
+                    if recall is not None:
+                        policy = ticket.policy
+                        dedup = (policy.deduplicate and not failed and not policy.side_effect
+                                 and name not in ('recall_tool_result', 'recall_history'))
+                        ref, display = recall.remember(len(raw), observation, dedup)
+                    warning = guard.after_call(ticket, observation, failed, ref)
+                    if warning:
+                        display += '\n[循环提醒] ' + warning
+                        self.trace('  ' + warning)
                     state = '失败' if failed else '返回'
                     self.trace(f'  第 {budget.iterations} 轮 · {name} {args[:160]} → {state} {len(observation)} 字符')
-                messages.append(dict(role='tool', tool_call_id=call['id'], content=observation))
+                raw.append(dict(role='tool', tool_call_id=call['id'], content=observation))
+                messages.append(dict(role='tool', tool_call_id=call['id'], content=display))
             if reason:
+                break
+            if guard.end_round():
+                reason = '循环保护'
                 break
         return await self.finish(messages, budget, reason, failures, recall)

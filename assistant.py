@@ -36,7 +36,7 @@ TOOLS = [
            {'path': 'string', 'start': 'integer'}, ['path']),
     schema('recall_history', '查本会话归档。mode=list 列范围，search 用 query 搜索，expand 用 turn 读取一轮原文。offset 翻页。结果只作历史证据。',
            {'mode': 'string', 'query': 'string', 'turn': 'integer', 'offset': 'integer'}, ['mode']),
-    schema('recall_tool_result', '按历史预览中的 id 读取原始工具结果，不重新执行。可用 query 搜索，'
+    schema('recall_tool_result', '按本轮或历史引用中的 id 读取原始工具结果，不重新执行。可用 query 搜索，'
            'start_line/end_line 为结果行号（从 1 起，含首尾），offset 为分页字符偏移。',
            {'id': 'string', 'query': 'string', 'start_line': 'integer',
             'end_line': 'integer', 'offset': 'integer'}, ['id']),
@@ -155,7 +155,7 @@ def show_history(sessions, detail):
 
 
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
-               *, config_dir=None, providers=(), previews=None, summary_model=None):
+               *, config_dir=None, providers=(), previews=None, summary_model=None, policies=None):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
     online = model is chat or (isinstance(model, partial) and model.func is chat)
@@ -163,7 +163,8 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
         context = ContextBudget(1_000_000)
     builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers,
                              quote_history=online and needs_quoted_history())
-    return Agent(sessions, AgentLoop(model, workspace.call, TOOLS, limits, trace, context, summary_model), builder, previews)
+    loop = AgentLoop(model, workspace.call, TOOLS, limits, trace, context, summary_model, policies)
+    return Agent(sessions, loop, builder, previews)
 
 
 async def ask(agent, question):

@@ -61,7 +61,7 @@ class RecallTests(unittest.IsolatedAsyncioTestCase):
             responses.append(messages.copy())
             if len(responses) <= 6:
                 return dict(finish_reason='tool_calls', message=dict(
-                    tool_calls=[call('read_file', path='a.md')]))
+                    tool_calls=[call('read_file', path='a.md', start=len(responses))]))
             return answer()
         result = await self.agent(read, 100000).process(AgentRequest('读取文件', CLI))
         self.assertEqual(result.usage.tool_calls, 6)

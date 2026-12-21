@@ -56,7 +56,7 @@ class Usage:
 class AgentResponse:
     content: str
     session_id: str | None
-    stop_reason: Literal['completed', 'budget_exhausted', 'cancelled', 'error']
+    stop_reason: Literal['completed', 'budget_exhausted', 'loop_guard', 'cancelled', 'error']
     usage: Usage
 
 
@@ -215,14 +215,14 @@ class SessionManager:
             raise ValueError
         return message['content']
 
-    def save(self, source, name, question, answer, exchanges=(), *, delivered=False, accepted=()):
+    def save(self, source, name, question, answer, exchanges=(), *, delivered=False, accepted=(), result_key=None):
         self.resolve(source, name)
         payload = json.dumps(tool_history(exchanges), ensure_ascii=False)
         with self.db:
             self.db.executemany('UPDATE turns SET delivered=1 WHERE root=? AND name=? AND result_key=?',
                                 [(self.scope(source), name, key) for key in accepted])
             self.db.execute('INSERT INTO turns(root,name,q,a,exchanges,result_key,delivered,created_at) VALUES(?,?,?,?,?,?,?,?)',
-                            (self.scope(source), name, question, answer, payload, uuid4().hex, delivered, time.time()))
+                            (self.scope(source), name, question, answer, payload, result_key or uuid4().hex, delivered, time.time()))
 
 
 class Agent:
@@ -280,7 +280,7 @@ class Agent:
                 text, reason = result.text, result.stop_reason
                 if budget.iterations:
                     self.sessions.save(source, name, request.content, text, result.exchanges,
-                                       delivered=result.delivered,
+                                       delivered=result.delivered, result_key=recall.key,
                                        accepted=recall.pending if result.delivered else ())
         except asyncio.CancelledError:
             text, reason = '本轮已取消，未保存。', 'cancelled'

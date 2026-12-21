@@ -354,8 +354,10 @@ class Checks(unittest.TestCase):
                 return self.batch()
             return dict(finish_reason='stop', message=dict(content='收尾'))
 
+        # Keep making progress so loop protection does not end the budget test.
+        versions = iter(range(300))
         async def tool(name, args):
-            return 'ok'
+            return f'version {next(versions)}'
 
         s = self.session()
         agent = self.agent(s, model)

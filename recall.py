@@ -1,6 +1,7 @@
 """Turn-local projection of durable tool history. Never rerun a historical call."""
 import json
 import math
+from uuid import uuid4
 
 from budget import estimate_tokens
 
@@ -56,10 +57,22 @@ class ToolRecall:
         self.context = None
         self.compactor = None
         self.lookup = lookup
+        self.key = uuid4().hex
+        self.current = {}
+        self.originals = {}
         self.previews = {'read_file': file_preview, 'find_files': search_preview, **(previews or {})}
         self.entries = []
         self.pending = []
         self.cursor = 0
+
+    def remember(self, index, text, deduplicate):
+        self.current[index] = text
+        ref = f'{self.key}:{index}'
+        if deduplicate and len(text) >= 512:
+            original = self.originals.setdefault(text, ref)
+            if original != ref:
+                return original, f'[重复结果，内容相同。使用 recall_tool_result(id="{original}") 恢复原文]'
+        return ref, text
 
     def track(self, key, exchanges, seen):
         if exchanges and not seen:
@@ -112,7 +125,7 @@ class ToolRecall:
             key, index = args.pop('id').split(':')
             if not index.isascii() or not index.isdigit() or len(index) > 9:
                 raise ValueError
-            text = self.lookup(key, int(index))
+            text = self.current[int(index)] if key == self.key else self.lookup(key, int(index))
             size = 4000
             while size:
                 result = page(text, size=size, **args)
