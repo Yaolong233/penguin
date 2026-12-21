@@ -1,0 +1,373 @@
+"""One foreground run per session. Control messages bypass the execution lock."""
+
+import asyncio
+from dataclasses import asdict, dataclass
+import os
+import time
+from uuid import uuid4
+
+from agent import AgentRequest
+from runtime import (
+    Run,
+    encode,
+    initialize,
+    recover,
+    remaining,
+    usage,
+    policy_for,
+    RESUMABLE,
+    LIVE,
+    CURRENT_RUN,
+)
+
+
+@dataclass(frozen=True)
+class Channel:
+    mode: str = 'steer'
+    quiet: float = 0
+    maximum: float = 0
+
+
+CHANNELS = {
+    'cli': Channel('interrupt'),
+    'wechat': Channel('steer', 2, 8),
+    'qq': Channel('steer', 2, 8),
+    'feishu': Channel('steer', 1.5, 6),
+    'cron': Channel('queue'),
+    'background': Channel('queue'),
+}
+
+
+class TaskManager:
+    def __init__(self, agent, notify, channels=None, *, on_result=None):
+        self.on_result = on_result
+        self.agent, self.notify = agent, notify
+        self.sessions = agent.sessions
+        self.db = self.sessions.db
+        initialize(self.db)
+        self.channels = {**CHANNELS, **(channels or {})}
+        self.active = {}
+        self.buffers = {}
+        self.closing = False
+        self.seen = set()
+
+    def key(self, source, session=None):
+        return source, self.sessions.resolve(source, session)
+
+    def owner(self, key):
+        return self.sessions.scope(key[0]), key[1]
+
+    def rows(self, key):
+        return self.db.execute(
+            """SELECT id,status,phase,reason,held,updated,retries FROM tasks
+            WHERE scope=? AND session=? AND kind='foreground' ORDER BY rowid DESC""",
+            self.owner(key),
+        ).fetchall()
+
+    def pending(self, key):
+        return [r for r in reversed(self.rows(key)) if r[1] == 'PENDING']
+
+    def hold(self, key, value):
+        with self.db:
+            self.db.execute(
+                """UPDATE tasks SET held=? WHERE scope=? AND session=?
+                AND status='PENDING'""",
+                (int(value), *self.owner(key)),
+            )
+
+    def _enqueue(self, key, parts, held=False):
+        task = uuid4().hex[:12]
+        with self.db:
+            self.db.execute(
+                """INSERT INTO tasks(id,scope,session,status,limits_json,updated,held)
+                VALUES(?,?,?,'PENDING',?,?,?)""",
+                (task, *self.owner(key), encode(asdict(self.agent.loop.limits)), time.time(), int(held)),
+            )
+            self.db.executemany(
+                'INSERT INTO task_inputs VALUES (?,?,?,?)', [(mid, task, at, text) for mid, at, text in parts]
+            )
+        return task
+
+    def submit(self, key, text, *, mode=None, message_id=None):
+        if self.closing or not text.strip():
+            raise ValueError('任务入口已关闭或内容为空')
+        channel = self.channels.get(key[0].channel, Channel())
+        part = (message_id or uuid4().hex, time.time(), text)
+        if mode is None and channel.quiet:
+            loop = asyncio.get_running_loop()
+            if key in self.buffers:
+                parts, until, timer = self.buffers[key]
+                timer.cancel()
+            else:
+                parts, until = [], loop.time() + channel.maximum
+            parts.append(part)
+            timer = loop.call_at(min(until, loop.time() + channel.quiet), self.flush, key)
+            self.buffers[key] = (parts, until, timer)
+            return '已接收'
+        return self._route(key, [part], mode or channel.mode)
+
+    def flush(self, key):
+        if key in self.buffers:
+            parts, _, timer = self.buffers.pop(key)
+            timer.cancel()
+            return self._route(key, parts, self.channels[key[0].channel].mode)
+
+    def _route(self, key, parts, mode):
+        run = self.active.get(key)
+        if run and not run.requested and mode != 'queue' and run.phase != 'FINALIZING':
+            for mid, at, text in parts:
+                run.add(text, mode == 'interrupt', mid, at)
+            return '已补充到任务 ' + run.task
+        pending = self.pending(key)
+        held = bool((pending and pending[0][4]) or (run and run.requested))
+        task = self._enqueue(key, parts, held)
+        if not run and (not pending or mode != 'queue'):
+            self._start(key, task)
+            return '开始任务 ' + task
+        self._advance(key)
+        return '已排队 ' + task
+
+    def _advance(self, key):
+        if not self.closing and key not in self.active:
+            queue = self.pending(key)
+            if queue and not queue[0][4]:
+                self._start(key, queue[0][0])
+
+    def _start(self, key, task, extra=None, automatic=False):
+        if key in self.active:
+            raise ValueError('本会话已有前台任务')
+        limits, stored = remaining(self.db, task, extra)
+        run = Run(self, key, task, limits)
+        with self.db:
+            updated = self.db.execute(
+                """UPDATE tasks SET status='RUNNING',phase='PREPARING',
+                reason=NULL,pid=?,updated=?,limits_json=?,retries=retries+?,held=0
+                WHERE id=? AND scope=? AND session=? AND status IN ('PENDING','PAUSED','INTERRUPTED')""",
+                (os.getpid(), time.time(), encode(stored), int(automatic), task, *self.owner(key)),
+            )
+            if not updated.rowcount:
+                raise ValueError('任务状态已变化')
+            self.db.execute(
+                'INSERT INTO task_runs(id,task,started) VALUES(?,?,?)', (run.id, task, time.time())
+            )
+        self.active[key] = run
+        run.worker = asyncio.create_task(self._drive(run))
+
+    async def _drive(self, run):
+        key = run.key
+        run.worker_started = True
+        token = CURRENT_RUN.set(run)
+        try:
+            run.check()
+            req = AgentRequest(run.inputs(), *key)
+            run.waiting.clear()
+            result = await self.agent.process(req, run=run)
+            if result.stop_reason in ('cancelled', 'error'):
+                run.ended(result.stop_reason == 'error')
+            if run.requested:
+                message = {
+                    'USER_STOP': '已取消，已完成的操作未回滚。',
+                    'USER_PAUSE': '已暂停，可用 /continue 恢复。',
+                }.get(run.requested, '已保存进度。')
+            else:
+                message = result.content
+                if result.stop_reason != 'completed':
+                    message += '\n任务中断，可用 /status 检查进度。'
+            self.notify(key, f'[{key[1]} · {run.task}] {message}')
+            if self.on_result and not run.requested:
+                self.on_result(result)
+        except asyncio.CancelledError:
+            run.ended()
+        except Exception as exc:
+            if self.db.execute('SELECT status FROM tasks WHERE id=?', (run.task,)).fetchone()[0] in LIVE:
+                run.ended(True)
+            self.notify(key, f'任务异常：{exc}')
+        finally:
+            CURRENT_RUN.reset(token)
+            if run.timer:
+                run.timer.cancel()
+                await asyncio.gather(run.timer, return_exceptions=True)
+            if run.children:
+                await asyncio.gather(*run.children, return_exceptions=True)
+            del self.active[key]
+            self._advance(key)
+
+    def status(self, key, target=''):
+        rows = self.rows(key)
+        if target:
+            rows = [row for row in rows if row[0] == target]
+            if not rows:
+                raise ValueError('本会话没有该任务')
+        rows.sort(key=lambda row: row[1] not in LIVE)
+        lines = []
+        for task, status, phase, reason, held, *_ in rows:
+            if status in ('COMPLETED', 'CANCELLED', 'FAILED') and lines:
+                continue
+            goal = self.db.execute(
+                'SELECT text FROM task_inputs WHERE task=? ORDER BY rowid LIMIT 1', (task,)
+            ).fetchone()[0]
+            it, tools, tokens, elapsed, incomplete = usage(self.db, task)
+            if key in self.active and task == self.active[key].task:
+                run = self.active[key]
+                elapsed += max(
+                    0,
+                    time.monotonic()
+                    - run.started
+                    - self.db.execute('SELECT elapsed FROM task_runs WHERE id=?', (run.id,)).fetchone()[0],
+                )
+            desc = '队列暂停' if held and status == 'PENDING' else reason or phase or ''
+            lines.append(
+                f'{task} {status} {desc} · {it} 轮 · 工具 {tools} 次 · '
+                f'Token {tokens}{"（不完整）" if incomplete else ""} · {elapsed:.1f}s · {goal[:60]}'
+            )
+            if target:
+                lines.extend(
+                    f'  {name} {state} · {count} 次'
+                    for name, state, count in self.db.execute(
+                        """SELECT name,state,count(*) FROM task_ops WHERE task=?
+                                 GROUP BY name,state""",
+                        (task,),
+                    )
+                )
+            for op, name, state in self.db.execute(
+                """SELECT id,name,state FROM task_ops WHERE task=?
+                    AND state IN ('UNKNOWN','RUNNING')""",
+                (task,),
+            ):
+                lines.append(f'  {name} {state} {op}')
+        return '\n'.join(lines) or '当前会话没有任务。'
+
+    def resume(self, key, argument='', automatic=False):
+        args = argument.split()
+        target = args.pop(0) if args and '=' not in args[0] else None
+        extra = {}
+        for part in args:
+            k, _, v = part.partition('=')
+            extra[k] = int(v)
+        matches = [r for r in self.rows(key) if r[1] in RESUMABLE and (not target or r[0] == target)]
+        if len(matches) != 1:
+            raise ValueError('没有可恢复的任务或有多个候选，请查看 /status 并指定任务 ID')
+        task = matches[0][0]
+        for (name,) in self.db.execute("SELECT name FROM task_ops WHERE task=? AND state='UNKNOWN'", (task,)):
+            if not policy_for(self.agent, name).safe_retry:
+                raise ValueError(f'{name} 结果未知，已阻止续跑。请先核验操作，再用新任务接续。')
+        self._start(key, task, extra, automatic)
+        return '继续任务 ' + task
+
+    def startup(self, key, automatic=False):
+        if key in self.seen or key in self.active:
+            return ''
+        self.seen.add(key)
+        recover(self.db, self.owner(key)[0])
+        self.hold(key, True)
+        rows = self.rows(key)
+        if not rows:
+            return ''
+        task, status, _, reason, _, updated, retries = rows[0]
+        if (
+            automatic
+            and status == 'INTERRUPTED'
+            and reason in ('PROCESS_CRASH', 'SYSTEM_SHUTDOWN')
+            and 0 <= time.time() - updated <= 86400
+            and retries < 3
+            and len([r for r in rows if r[1] in RESUMABLE]) == 1
+            and not self.pending(key)
+        ):
+            if (
+                all(
+                    policy_for(self.agent, t['function']['name']).safe_retry
+                    and not policy_for(self.agent, t['function']['name']).side_effect
+                    for t in self.agent.loop.tools
+                )
+                and not self.db.execute(
+                    "SELECT 1 FROM task_ops WHERE task=? AND state='UNKNOWN'", (task,)
+                ).fetchone()
+            ):
+                try:
+                    return self.resume(key, task, True)
+                except ValueError:
+                    pass
+        if any(r[1] in (*RESUMABLE, 'PENDING') for r in rows):
+            return self.status(key) + '\n未自动执行。可用 /continue 或 /queue resume。'
+        return ''
+
+    def control(self, key, command, arg=''):
+        arg = arg.strip()
+        run = self.active.get(key)
+        if command == '/status':
+            return self.status(key, arg)
+        if command == '/continue':
+            return self.resume(key, arg)
+        if command == '/queue':
+            if arg == 'resume':
+                self.hold(key, False)
+                self._advance(key)
+                return '队列已恢复。'
+            if arg == 'clear':
+                self._cancel_saved(key, None, pending_only=True)
+                return '已清空队列。'
+            if not arg:
+                return (
+                    '\n'.join(f'{r[0]} {"暂停" if r[4] else "等待"}' for r in self.pending(key))
+                    or '队列为空。'
+                )
+            return self.submit(key, arg, mode='queue')
+        if command == '/steer':
+            if not run or run.requested or run.phase == 'FINALIZING':
+                raise ValueError('没有可补充的任务')
+            return self.submit(key, arg, mode='steer')
+        if command not in ('/stop', '/pause'):
+            raise ValueError('未知控制命令')
+        if command == '/pause' and arg and (not run or arg != run.task):
+            raise ValueError('只能暂停本会话正在执行的前台任务')
+        if command == '/stop' and arg and arg != 'all' and (not run or arg != run.task):
+            if not self._cancel_saved(key, arg):
+                raise ValueError('当前会话没有该待处理任务')
+            return '已取消 ' + arg
+        if key in self.buffers:
+            parts, _, timer = self.buffers.pop(key)
+            timer.cancel()
+            if command == '/pause':
+                if run and not run.requested:
+                    for mid, at, text in parts:
+                        run.add(text, False, mid, at)
+                else:
+                    self._enqueue(key, parts, True)
+        self.hold(key, True)
+        if command == '/stop' and arg == 'all':
+            self._cancel_saved(key, None)
+        if not run:
+            return '当前没有前台任务，已处理队列。'
+        run.interrupt('USER_STOP' if command == '/stop' else 'USER_PAUSE')
+        return '正在取消并清理。' if command == '/stop' else '正在暂停并保存进度。'
+
+    def _cancel_saved(self, key, task, pending_only=False):
+        with self.db:
+            return self.db.execute(
+                """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
+                WHERE scope=? AND session=? AND (id=? OR ? IS NULL) AND
+                (status='PENDING' OR (?=0 AND status IN ('PAUSED','INTERRUPTED')))""",
+                (*self.owner(key), task, task, int(pending_only)),
+            ).rowcount
+
+    def reset(self, key):
+        if key in self.active:
+            raise ValueError('请先停止本会话中的任务')
+        if self.sessions.resolve(key[0]) != key[1]:
+            raise ValueError('请先切换到目标会话')
+        self.control(key, '/stop', 'all')
+        self.sessions.reset(key[0])
+        with self.db:
+            self.db.execute("UPDATE tasks SET kind='archived' WHERE scope=? AND session=?", self.owner(key))
+
+    async def close(self):
+        self.closing = True
+        for key, (parts, _, timer) in list(self.buffers.items()):
+            timer.cancel()
+            self._enqueue(key, parts, True)
+        self.buffers.clear()
+        workers = []
+        for run in list(self.active.values()):
+            run.interrupt('SYSTEM_SHUTDOWN')
+            workers.append(run.worker)
+        await asyncio.gather(*workers, return_exceptions=True)

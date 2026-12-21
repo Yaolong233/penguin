@@ -48,6 +48,9 @@ class ToolPolicy:
     resources: Callable | None = None
     changed_resources: Callable | None = None
     polling: Polling | None = None
+    cancellable: bool = False
+    safe_retry: bool = False
+    terminate: Callable | None = None
     side_effect: bool = False
     deduplicate: bool = True
 
@@ -71,11 +74,11 @@ def search_args(args):
 
 DEFAULT = ToolPolicy()
 POLICIES = {
-    'read_file': ToolPolicy(normalize_arguments=file_args,
+    'read_file': ToolPolicy(cancellable=True, safe_retry=True, normalize_arguments=file_args,
                             resources=lambda a: ('file:' + str(Path(a['path'])),)),
-    'find_files': ToolPolicy(normalize_arguments=search_args, resources=lambda a: ('workspace',)),
-    'recall_tool_result': ToolPolicy(deduplicate=False),
-    'recall_history': ToolPolicy(deduplicate=False),
+    'find_files': ToolPolicy(cancellable=True, safe_retry=True, normalize_arguments=search_args, resources=lambda a: ('workspace',)),
+    'recall_tool_result': ToolPolicy(cancellable=True, safe_retry=True, deduplicate=False),
+    'recall_history': ToolPolicy(cancellable=True, safe_retry=True, deduplicate=False),
 }
 
 
@@ -300,3 +303,27 @@ class LoopGuard:
                 and not failed and not policy.side_effect):
             return '不同参数多次获得相同结果，请检查是否需要换一种方法。'
         return ''
+
+    def snapshot(self):
+        # Store only bounded fingerprints, not tool payloads or callback objects.
+        def pack(r):
+            return [r.call.name, r.call.key.hex(), sorted(r.call.resources), r.result.hex(),
+                    r.failed, r.ref]
+        return dict(history=[pack(r) for r in self.history],
+                    blocks=[[b.reason,b.count,pack(b.record),b.iteration-self.iteration]
+                            for b in self.blocked.values()],
+                    watching=self.observing is not None, rounds=self.rounds, stalls=self.stalls)
+
+    def restore(self, state):
+        def unpack(row):
+            name,key,resources,result,failed,ref = row
+            call = Call(name, {}, bytes.fromhex(key), self.policies.get(name,DEFAULT),
+                        frozenset(resources))
+            return Record(call,bytes.fromhex(result),failed,ref)
+        self.history.extend(map(unpack,state['history']))
+        for reason,count,row,relative in state['blocks']:
+            record = unpack(row)
+            self.blocked[record.call.key] = Block(reason,count,record,relative)
+        if state['watching']:
+            self.observing = 0
+            self.stalls, self.rounds = state['stalls'], state['rounds']

@@ -215,7 +215,7 @@ class SessionManager:
             raise ValueError
         return message['content']
 
-    def save(self, source, name, question, answer, exchanges=(), *, delivered=False, accepted=(), result_key=None):
+    def save(self, source, name, question, answer, exchanges=(), *, delivered=False, accepted=(), result_key=None, commit=None):
         self.resolve(source, name)
         payload = json.dumps(tool_history(exchanges), ensure_ascii=False)
         with self.db:
@@ -223,6 +223,8 @@ class SessionManager:
                                 [(self.scope(source), name, key) for key in accepted])
             self.db.execute('INSERT INTO turns(root,name,q,a,exchanges,result_key,delivered,created_at) VALUES(?,?,?,?,?,?,?,?)',
                             (self.scope(source), name, question, answer, payload, result_key or uuid4().hex, delivered, time.time()))
+            if commit:
+                commit()
 
 
 class Agent:
@@ -233,7 +235,7 @@ class Agent:
         self.builder = builder
         self._locks = WeakValueDictionary()
 
-    async def build_context(self, request, name, recall=None):
+    async def build_context(self, request, name, recall=None, recovery=None):
         scope = self.sessions.scope(request.source)
         previous, summary = load_checkpoint(self.sessions.db, scope, name)
         turns = []
@@ -244,7 +246,7 @@ class Agent:
         protection = Protection(self.sessions.db, scope, name, window)
         protection.filter_summary(summary, protection.old)
         evidence = []
-        context = await self.builder.build(request, name, history, summary, evidence)
+        context = await self.builder.build(request, name, history, summary, evidence, recovery)
         if previous:
             available = protection.limit
             if window:
@@ -259,8 +261,10 @@ class Agent:
                                          protection, evidence)
         return context
 
-    async def process(self, request):
-        budget = ExecutionBudget(self.loop.limits)
+    async def process(self, request, *, run=None):
+        budget = ExecutionBudget(run.limits if run else self.loop.limits)
+        if run:
+            run.budget = budget
         source = request.source
         name = None
         try:
@@ -271,17 +275,29 @@ class Agent:
             lock = self._locks.setdefault((source, name), asyncio.Lock())
             async with lock:
                 budget.started = time.monotonic()
-                recall = ToolRecall(lambda key, i: self.sessions.lookup_result(source, name, key, i),
-                                    self.previews)
-                context = await self.build_context(request, name, recall)
+                lookup = run.lookup if run else lambda key, i: self.sessions.lookup_result(source, name, key, i)
+                recall = ToolRecall(lookup, self.previews)
+                if run:
+                    run.at('PREPARING')
+                    with run.db:
+                        run.db.execute('UPDATE task_runs SET result_key=? WHERE id=?',(recall.key,run.id))
+                context = await self.build_context(request, name, recall, run.snapshot() if run else None)
                 self.loop.trace(context.describe(self.loop.tools))
                 recall.context = context
-                result = await self.loop.run(context.messages, budget, recall=recall)
+                result = await self.loop.run(context.messages, budget, recall=recall, run=run)
+                if run and run.children:
+                    await asyncio.gather(*run.children,return_exceptions=True)
                 text, reason = result.text, result.stop_reason
+                if run:
+                    run.check()
                 if budget.iterations:
-                    self.sessions.save(source, name, request.content, text, result.exchanges,
+                    self.sessions.save(source, name, run.inputs() if run else request.content,
+                                       text, result.exchanges, commit=(lambda: run.completed(result)) if run else None,
                                        delivered=result.delivered, result_key=recall.key,
                                        accepted=recall.pending if result.delivered else ())
+                elif run:
+                    with run.db:
+                        run.completed(result)
         except asyncio.CancelledError:
             text, reason = '本轮已取消，未保存。', 'cancelled'
         except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError,

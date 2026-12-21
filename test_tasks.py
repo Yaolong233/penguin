@@ -1,0 +1,355 @@
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from agent import CLI, MessageSource, SessionManager
+from assistant import make_agent, Workspace
+from budget import Limits
+from loop_guard import ToolPolicy
+from runtime import usage
+from tasks import TaskManager, Channel
+
+
+def answer(text='完成'):
+    return dict(
+        message=dict(content=text), finish_reason='stop', usage=dict(prompt_tokens=70, completion_tokens=10)
+    )
+
+
+def tools(*names):
+    return dict(
+        message=dict(
+            content=None,
+            reasoning_content='DO_NOT_STORE',
+            tool_calls=[
+                dict(id=str(i), function=dict(name=name, arguments='{}')) for i, name in enumerate(names)
+            ],
+        ),
+        finish_reason='tool_calls',
+        usage=dict(prompt_tokens=20, completion_tokens=10),
+    )
+
+
+class Tasks(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ws = Workspace(self.root)
+        self.log, self.requests = [], []
+        self.signal = asyncio.Event()
+        self.wait = asyncio.Event()
+
+    def open(self, model, channels=None, **options):
+        self.sessions = SessionManager(self.root / 'db', self.ws)
+        self.db = self.sessions.db
+        self.addCleanup(self.db.close)
+        self.agent = make_agent(
+            self.sessions, self.ws, model, config_dir=self.root / 'none', trace=lambda _: None, **options
+        )
+        self.m = TaskManager(self.agent, lambda k, t: self.log.append(t), channels)
+        self.addAsyncCleanup(self.m.close)
+        self.key = self.m.key(CLI)
+
+    async def wait_for(self, event):
+        await asyncio.wait_for(event.wait(), 2)
+
+    async def settle(self):
+        async def drain():
+            while self.m.active:
+                await asyncio.gather(*(r.worker for r in list(self.m.active.values())))
+
+        await asyncio.wait_for(drain(), 3)
+
+    async def busy(self, messages, **opts):
+        self.requests.append(messages.copy())
+        self.signal.set()
+        await self.wait.wait()
+        return answer()
+
+    def command(self, cmd, arg=''):
+        return self.m.control(self.key, cmd, arg)
+
+    async def test_redirect_discards_late_plan(self):
+        async def model(messages, **opts):
+            if not self.signal.is_set():
+                self.signal.set()
+                try:
+                    await self.wait.wait()
+                except asyncio.CancelledError:
+                    return tools('find_files')
+            return answer()
+
+        self.open(model)
+        self.m.submit(self.key, '找文件')
+        await self.wait_for(self.signal)
+        self.m.submit(self.key, '不用查了')
+        await self.settle()
+        self.assertEqual(self.db.execute('SELECT count(*) FROM task_ops').fetchone()[0], 0)
+        self.assertIn('COMPLETED', self.command('/status'))
+
+    async def test_steer_and_redirect(self):
+        self.open(self.busy)
+        self.m.submit(self.key, '研究')
+        await self.wait_for(self.signal)
+        self.command('/steer', '聚焦记忆')
+        self.signal.clear()
+        self.m.submit(self.key, '改成聚焦感知')
+        await self.wait_for(self.signal)
+        self.assertIn('聚焦记忆', str(self.requests[-1]))
+        self.assertIn('改成聚焦感知', str(self.requests[-1]))
+        self.assertEqual(len(self.requests), 2)
+        self.wait.set()
+        await self.settle()
+        self.assertIn('聚焦感知', self.sessions.recent(CLI)[0]['content'])
+        self.assertIn('COMPLETED', self.command('/status'))
+
+    async def test_steer_during_final_text(self):
+        self.open(self.busy)
+        self.m.submit(self.key, '研究')
+        await self.wait_for(self.signal)
+        self.command('/steer', '重点')
+        self.wait.set()
+        await self.settle()
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests[-1][-1]['content'], '重点')
+
+    async def test_pause_resume_restart(self):
+        async def model(messages, **opts):
+            if not self.requests:
+                self.requests.append(messages)
+                return tools('find_files')
+            return await self.busy(messages)
+
+        self.open(model)
+        self.m.submit(self.key, '找文件')
+        await self.wait_for(self.signal)
+        task = self.m.active[self.key].task
+        self.command('/pause')
+        await self.settle()
+        self.assertEqual(self.m.rows(self.key)[0][1], 'PAUSED')
+        self.assertEqual(usage(self.db, task)[:3], (2, 1, 30))
+        self.assertFalse(self.sessions.recent(CLI))
+        self.open(self.busy)
+        self.assertIn('PAUSED', self.m.startup(self.key, True))
+        self.assertFalse(self.m.active)
+        self.wait.set()
+        self.command('/continue')
+        await self.settle()
+        self.assertIn('SUCCEEDED', str(self.requests[-1]))
+        self.assertNotIn('DO_NOT_STORE', str(self.requests[-1]))
+        self.assertEqual(usage(self.db, task)[:3], (3, 1, 110))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM task_runs').fetchone()[0], 2)
+
+    async def test_stop_and_fifo(self):
+        self.open(self.busy)
+        self.m.submit(self.key, 'a')
+        await self.wait_for(self.signal)
+        self.command('/queue', 'b')
+        self.command('/queue', 'c')
+        self.command('/stop')
+        await self.settle()
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(len(self.m.pending(self.key)), 2)
+        with self.assertRaises(ValueError):
+            self.command('/continue')
+        self.wait.set()
+        self.command('/queue', 'resume')
+        await self.settle()
+        self.assertEqual([m['content'] for m in self.sessions.recent(CLI)[::2]], ['b', 'c'])
+
+    async def test_finish_first(self):
+        async def model(messages, **kwargs):
+            return tools('write', 'second')
+
+        self.open(model)
+
+        async def execute(name, args):
+            self.log.append(name)
+            self.signal.set()
+            await self.wait.wait()
+            return 'saved'
+
+        self.agent.loop.execute = execute
+        self.m.submit(self.key, 'write')
+        await self.wait_for(self.signal)
+        self.command('/pause')
+        await asyncio.sleep(0)
+        self.assertIn('PAUSING', self.command('/status'))
+        self.wait.set()
+        await self.settle()
+        self.assertNotIn('second', self.log)
+        self.assertEqual(
+            list(self.db.execute('SELECT state FROM task_ops ORDER BY rowid')),
+            [('SUCCEEDED',), ('CANCELLED',)],
+        )
+
+    async def test_unknown_blocks_resume(self):
+        async def model(messages, **kwargs):
+            return tools('send')
+
+        self.open(model, policies={'send': ToolPolicy(cancellable=True, side_effect=True)})
+
+        async def execute(name, args):
+            self.signal.set()
+            await self.wait.wait()
+
+        self.agent.loop.execute = execute
+        self.m.submit(self.key, 'send')
+        await self.wait_for(self.signal)
+        self.command('/pause')
+        await self.settle()
+        self.assertIn('UNKNOWN', self.command('/status'))
+        with self.assertRaisesRegex(ValueError, '未知'):
+            self.command('/continue')
+
+    async def test_isolation(self):
+        self.open(self.busy)
+        other = self.m.key(MessageSource('qq', 'other', 'room'))
+        self.m.submit(self.key, 'a')
+        self.m.submit(other, 'b', mode='queue')
+        await self.wait_for(self.signal)
+        with self.assertRaises(ValueError):
+            self.command('/stop', self.m.active[other].task)
+        self.command('/stop', 'all')
+        self.assertIsNone(self.m.active[other].requested)
+        self.wait.set()
+        await self.settle()
+        self.assertEqual(self.m.rows(other)[0][1], 'COMPLETED')
+
+    async def test_budget_requires_explicit_addition(self):
+        async def model(messages, **opts):
+            if opts['tools'] and not self.requests:
+                self.requests.append(messages)
+                return tools('find_files')
+            return answer()
+
+        self.open(model, limits=Limits(iterations=1))
+        self.m.submit(self.key, 'a')
+        await self.settle()
+        self.assertIn('ITERATION_LIMIT', self.command('/status'))
+        with self.assertRaisesRegex(ValueError, '额度不足'):
+            self.command('/continue')
+        self.command('/continue', 'iterations=2')
+        await self.settle()
+        self.assertIn('COMPLETED', self.command('/status'))
+
+    async def test_early_stop_and_reset(self):
+        self.open(self.busy)
+        self.m.submit(self.key, 'a')
+        self.command('/stop')
+        await self.settle()
+        self.assertFalse(self.requests)
+        self.assertIn('CANCELLED', self.command('/status'))
+        self.m.submit(self.key, 'b')
+        self.command('/pause')
+        await self.settle()
+        self.m.reset(self.key)
+        with self.assertRaises(ValueError):
+            self.command('/continue')
+
+    async def test_merge_and_control_bypass(self):
+        self.open(self.busy, channels={'cli': Channel('steer', 0.02, 0.05)})
+        self.m.submit(self.key, 'a', message_id='one')
+        self.m.submit(self.key, 'b', message_id='two')
+        await self.wait_for(self.signal)
+        self.assertIn('a\n\nb', self.requests[0][-1]['content'])
+        self.assertEqual(
+            list(self.db.execute('SELECT id FROM task_inputs ORDER BY rowid')), [('one',), ('two',)]
+        )
+        self.command('/stop')
+        await self.settle()
+
+    async def test_crash_recovery_and_restart_limit(self):
+        self.open(self.busy)
+        self.m.submit(self.key, 'a')
+        await self.wait_for(self.signal)
+        await self.m.close()
+        task = self.m.rows(self.key)[0][0]
+        self.db.execute("UPDATE tasks SET status='RUNNING',reason=NULL,pid=NULL")
+        self.db.commit()
+        self.open(self.busy)
+        self.assertIn('PROCESS_CRASH', self.m.startup(self.key))
+        self.assertFalse(self.m.active)
+        self.db.execute('UPDATE tasks SET retries=3')
+        self.db.commit()
+        self.open(self.busy)
+        self.assertIn('未自动执行', self.m.startup(self.key, True))
+        self.assertFalse(self.m.active)
+        self.db.execute('UPDATE tasks SET retries=0')
+        self.db.commit()
+        self.open(self.busy)
+        self.wait.set()
+        self.m.startup(self.key, True)
+        await self.settle()
+        self.assertEqual(self.m.rows(self.key)[0][:2], (task, 'COMPLETED'))
+
+    async def test_pause_cascades_and_uses_distinct_operations(self):
+        from runtime import operation_id, spawn_child
+
+        finished = asyncio.Event()
+
+        async def child():
+            try:
+                await self.wait.wait()
+            finally:
+                finished.set()
+
+        async def model(messages, **opts):
+            return tools('find_files', 'find_files')
+
+        self.open(model)
+
+        async def execute(name, args):
+            self.assertTrue(operation_id())
+            spawn_child(child())
+            await asyncio.sleep(0)
+            self.signal.set()
+            await self.wait.wait()
+
+        self.agent.loop.execute = execute
+        self.m.submit(self.key, 'child')
+        await self.wait_for(self.signal)
+        self.command('/pause')
+        await self.settle()
+        self.assertTrue(finished.is_set())
+        self.assertEqual(self.db.execute('SELECT count(distinct id) FROM task_ops').fetchone()[0], 2)
+        self.assertEqual(
+            [s for (s,) in self.db.execute('SELECT state FROM task_ops ORDER BY rowid')],
+            ['UNKNOWN', 'CANCELLED'],
+        )
+
+    async def test_guard_counters_survive_pause(self):
+        async def model(messages, **opts):
+            self.requests.append(messages)
+            if len(self.requests) == 5:
+                self.signal.set()
+                await self.wait.wait()
+            if len(self.requests) > 6:
+                return answer()
+            return tools('find_files')
+
+        self.open(model)
+        self.m.submit(self.key, 'loop')
+        await self.wait_for(self.signal)
+        self.command('/pause')
+        await self.settle()
+        self.command('/continue')
+        await self.settle()
+        self.assertIn('blocked', str(self.requests[-1]))
+        self.assertEqual(self.db.execute('SELECT sum(tools) FROM task_runs').fetchone()[0], 4)
+
+    async def test_queue_persisted_until_explicit_resume(self):
+        self.open(self.busy)
+        self.m.submit(self.key, 'first')
+        await self.wait_for(self.signal)
+        self.command('/queue', 'next')
+        await self.m.close()
+        self.open(self.busy)
+        self.assertIn('队列暂停', self.m.startup(self.key, True))
+        self.assertFalse(self.m.active)
+        self.wait.set()
+        self.command('/queue', 'resume')
+        await self.settle()
+        self.assertIn('next', self.requests[-1][-1]['content'])

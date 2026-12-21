@@ -7,11 +7,13 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
+from tasks import TaskManager
 from tempfile import TemporaryDirectory
 
 from agent import Agent, AgentRequest, CLI, SessionManager
 from budget import ContextBudget, Limits
-from context_builder import ContextBuilder, SYSTEM
+from context_builder import ContextBuilder, SYSTEM as SYSTEM
 from compaction import load_checkpoint
 from protection import records
 from loop import AgentLoop
@@ -134,7 +136,7 @@ def demo(messages, **options):
 
 
 def show(text):
-    print(''.join(c if c.isprintable() or c in '\n\t' else '?' for c in text))
+    print(''.join(c if c.isprintable() or c in '\n\t' else '?' for c in text),flush=True)
 
 
 def show_history(sessions, detail):
@@ -172,6 +174,10 @@ async def ask(agent, question):
     show(response.content)
     if response.stop_reason == 'cancelled':
         raise KeyboardInterrupt
+    show_usage(response)
+
+
+def show_usage(response):
     usage = response.usage
     label = '估算' if usage.estimated else '合计'
     if usage.incomplete:
@@ -188,7 +194,33 @@ async def ask(agent, question):
 
 
 def main():
-    asyncio.run(cli())
+    try:
+        asyncio.run(cli())
+    except KeyboardInterrupt:
+        print()
+
+
+async def console_lines():
+    # Let the event loop keep streaming and accepting /stop while stdin is idle.
+    if stat.S_ISREG(os.fstat(sys.stdin.fileno()).st_mode):
+        for line in sys.stdin:
+            yield line.strip()
+            await asyncio.sleep(0)
+        return
+    reader = asyncio.StreamReader(limit=4*1024*1024)
+    transport,_ = await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader),sys.stdin)
+    try:
+        while True:
+            if sys.stdin.isatty():
+                print('你 › ',end='',flush=True)
+            line = await reader.readline()
+            if not line:
+                break
+            yield line.decode(sys.stdin.encoding or 'utf-8').strip()
+            await asyncio.sleep(0)
+    finally:
+        transport.close()
 
 
 async def cli():
@@ -208,6 +240,7 @@ async def cli():
     parser.add_argument('--request-timeout', type=float, help='单次模型请求的总秒数')
     parser.add_argument('--summary-model', help='同一端点的摘要模型名，默认复用主模型')
     parser.add_argument('--online', action='store_true', help='允许向所配模型发送问题、历史和工具结果')
+    parser.add_argument('--auto-resume', action='store_true', help='允许启动时恢复符合条件的只读任务')
     options = parser.parse_args()
     try:
         limits = Limits(iterations=options.max_iterations, tools=options.max_tools,
@@ -237,6 +270,7 @@ async def cli():
     model = partial(chat, settings=settings)
     summary_model = partial(model, model=options.summary_model) if options.summary_model else None
     agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model)
+    manager = TaskManager(agent,lambda key,text: show(text),on_result=show_usage)
     try:
         if options.session is not None:
             name = options.session.strip()
@@ -248,14 +282,26 @@ async def cli():
         print('/files [关键词]   /read 路径   /context   /summary   /constraints   /history [--full]   /new [名称]   /list   /switch 名称   /reset   /quit')
         print('已启用模型。个人配置、运行环境、问题、会话历史、摘要和工具结果可发送到配置端点。' if options.online
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
-        while True:
-            line = input('你 › ').strip()
+        print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')
+        def startup(automatic=False):
+            message = manager.startup(manager.key(CLI),automatic)
+            if message:
+                show(message)
+        startup(options.online and options.auto_resume)
+        async for line in console_lines():
+            key = manager.key(CLI)
             cmd, _, arg = line.partition(' ')
             if not line:
                 continue
             try:
                 if cmd == '/quit':
                     break
+                elif cmd in ('/status','/pause','/continue','/stop','/steer','/queue'):
+                    if (not options.online and (cmd in ('/continue','/steer') or
+                            (cmd=='/queue' and arg not in ('','clear')))):
+                        show('执行任务需要 --online。')
+                    else:
+                        show(manager.control(key,cmd,arg))
                 elif cmd == '/files':
                     show(ws.find_files(arg))
                 elif cmd == '/read':
@@ -282,13 +328,14 @@ async def cli():
                         show(('* ' if name == current else '  ') + name)
                 elif cmd == '/switch':
                     show('当前会话 ' + sessions.switch(CLI, arg.strip()))
+                    startup()
                 elif cmd == '/reset':
-                    sessions.reset(CLI)
+                    manager.reset(key)
                     print('已重置当前上下文，本地记录仍保留。')
                 elif cmd.startswith('/'):
                     print('未知命令')
                 elif options.online:
-                    await ask(agent, line)
+                    show(manager.submit(key,line))
                 else:
                     print('自然语言问答需要 --online。离线演示请用 --demo。')
             except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError, sqlite3.Error) as exc:
@@ -298,6 +345,7 @@ async def cli():
     except (EOFError, KeyboardInterrupt):
         print()
     finally:
+        await manager.close()
         sessions.db.close()
 
 

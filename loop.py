@@ -7,6 +7,7 @@ import math
 
 from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
 from loop_guard import LoopGuard
+from runtime import REASONS
 
 
 class CapacityExceeded(ValueError):
@@ -56,7 +57,7 @@ class AgentLoop:
         self.limits = limits
         self.trace = trace
 
-    async def request(self, messages, budget, final=False, recall=None):
+    async def request(self, messages, budget, final=False, recall=None, run=None):
         tools = [] if final else self.tools
         if not final and (warning := budget.warning()):
             self.trace(warning)
@@ -65,9 +66,15 @@ class AgentLoop:
             suffix = messages[len(recall.context.messages):]
             messages = recall.project(messages, tools, self.context.window, budget.input_scale, self.trace)
             if not final and recall.compactor:
+                if run:
+                    run.at('COMPACTING')
                 messages = await recall.compactor.prepare(self, recall.context, messages, suffix, budget)
                 if reason := budget.reason(before_model=True):
                     raise CapacityExceeded(reason)
+        if run:
+            run.check()
+            if run.waiting and not final:
+                return None
         body = dict(messages=messages)
         if tools:
             body['tools'] = tools
@@ -90,15 +97,22 @@ class AgentLoop:
         phase = '收尾' if final else f'第 {budget.iterations} 轮'
         self.trace(f'  {phase} · 预计输入 {adjusted} Token · 最多输出 {cap}')
         try:
-            choice = await invoke(self.model, messages, tools=tools,
-                                  timeout=timeout, max_tokens=cap)
+            if run:
+                run.at('FINALIZING' if final else 'THINKING')
+            request = invoke(self.model, messages, tools=tools, timeout=timeout, max_tokens=cap)
+            choice = await run.generate(request) if run else await request
+            if run:
+                run.check()
+                if choice is None:
+                    return None
         except (Exception, asyncio.CancelledError):
             budget.usage.incomplete = True
             raise
         incoming = budget.usage.record(choice, adjusted)
         if incoming:
             budget.input_scale = max(1.0, incoming / estimate)
-        return choice
+        # A provider may return a stale tool plan even after cancellation.
+        return None if run and run.redirected else choice
 
     @staticmethod
     def answer(choice):
@@ -109,7 +123,9 @@ class AgentLoop:
             raise ValueError('模型没有返回有效答案')
         return text
 
-    async def finish(self, messages, budget, reason, failures, recall):
+    async def finish(self, messages, budget, reason, failures, recall, run=None):
+        if run:
+            run.reason = REASONS.get(reason,'CONTEXT_LIMIT')
         if not budget.iterations:
             return Result(f'{reason}预算不足，未发送请求，本轮未保存。', 'budget_exhausted')
         guarded = reason in ('循环保护', '轮询等待')
@@ -119,17 +135,17 @@ class AgentLoop:
         prompt = progress + '工具已停用。只根据已有证据总结进展，明确未完成事项。'
         if budget.remaining(True) > 0:
             try:
-                choice = await self.request([*messages, dict(role='user', content=prompt)], budget, True, recall)
+                choice = await self.request([*messages, dict(role='user', content=prompt)], budget, True, recall, run)
                 if choice and budget.remaining(True) > 0:
                     return Result(progress + '\n' + self.answer(choice), stop)
             except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
                 pass
         return Result(progress + '未能生成总结。', stop, delivered=False)
 
-    async def run(self, context, budget=None, *, recall=None):
+    async def run(self, context, budget=None, *, recall=None, run=None):
         messages = list(context)
         raw = []
-        result = await self._run(messages, budget or ExecutionBudget(self.limits), recall, raw)
+        result = await self._run(messages, budget or ExecutionBudget(self.limits), recall, raw, run)
         # Only tool exchanges are appended here. The request, history and
         # transient budget instructions must never become part of a new turn.
         exchanges = tuple({k: v for k, v in message.items() if k != 'reasoning_content'}
@@ -149,10 +165,14 @@ class AgentLoop:
                                budget.input_scale, identifier)
         return await invoke(self.execute, name, args)
 
-    async def _run(self, messages, budget, recall, raw):
+    async def _run(self, messages, budget, recall, raw, run):
         guard = LoopGuard(self.policies)
+        if run:
+            run.restore_guard(guard)
         failures = 0
         while True:
+            if run:
+                run.inject(messages)
             reason = budget.reason(before_model=True)
             if reason:
                 break
@@ -161,7 +181,9 @@ class AgentLoop:
                 if guard.notice:
                     request = [*messages, dict(role='user', content=guard.notice)]
                     guard.notice = ''
-                choice = await self.request(request, budget, recall=recall)
+                choice = await self.request(request, budget, recall=recall, run=run)
+                if run and choice is None:
+                    continue
             except CapacityExceeded as exc:
                 reason = str(exc)
                 break
@@ -176,6 +198,9 @@ class AgentLoop:
             msg = choice['message']
             calls = msg.get('tool_calls') or []
             if not calls:
+                if run and run.waiting:
+                    messages.append(dict(role='assistant',content=self.answer(choice)))
+                    continue
                 return Result(self.answer(choice))
             if choice.get('finish_reason') not in ('stop', 'tool_calls'):
                 raise ValueError('模型回复未正常结束，已停止。')
@@ -186,9 +211,12 @@ class AgentLoop:
                 reply['reasoning_content'] = msg['reasoning_content']
             messages.append(reply)
             raw.append(reply)
+            ops = run.plan(reply) if run else []
             guard.begin_round(budget.iterations)
             # Pair every ID, even skipped calls. Only raw results enter history.
-            for call in calls:
+            for index, call in enumerate(calls):
+                if run:
+                    run.check()
                 reason = reason or budget.reason()
                 fn = call['function']
                 name, args = fn['name'], fn['arguments']
@@ -201,6 +229,8 @@ class AgentLoop:
                         elif delay >= budget.remaining():
                             reason = '时间'
                         elif delay:
+                            if run:
+                                run.at('POLLING')
                             await asyncio.sleep(delay)
                             reason = budget.reason()
                             if guard.poll_delay(ticket) is None:
@@ -213,9 +243,14 @@ class AgentLoop:
                     self.trace(f'  第 {budget.iterations} 轮 · {name} → 循环保护阻止')
                 else:
                     budget.tools += 1
+                    if run:
+                        run.start_tool(ops[index],ticket.policy)
                     observation = await self._execute(name, args, messages, budget, recall, call['id'])
                     failed = observation.startswith('工具失败')
                     failures += int(failed)
+                    if run:
+                        run.record(ops[index], 'FAILED' if failed else 'SUCCEEDED', observation,
+                                   f'{recall.key}:{len(raw)}')
                     ref, display = None, observation
                     if recall is not None:
                         policy = ticket.policy
@@ -228,11 +263,16 @@ class AgentLoop:
                         self.trace('  ' + warning)
                     state = '失败' if failed else '返回'
                     self.trace(f'  第 {budget.iterations} 轮 · {name} {args[:160]} → {state} {len(observation)} 字符')
+                if run and (reason or blocked):
+                    run.record(ops[index], 'CANCELLED', observation)
                 raw.append(dict(role='tool', tool_call_id=call['id'], content=observation))
                 messages.append(dict(role='tool', tool_call_id=call['id'], content=display))
             if reason:
                 break
-            if guard.end_round():
+            stalled = guard.end_round()
+            if run:
+                run.save_guard()
+            if stalled:
                 reason = '循环保护'
                 break
-        return await self.finish(messages, budget, reason, failures, recall)
+        return await self.finish(messages, budget, reason, failures, recall, run)

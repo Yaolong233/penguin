@@ -98,16 +98,16 @@ class ContextBuilder:
             ContextProvider('环境', runtime),
             *providers,
         )
-        names = {'核心规则', '历史', '历史摘要', '会话证据', '当前问题', '工具定义'}
+        names = {'核心规则', '未完成任务', '历史', '历史摘要', '会话证据', '当前问题', '工具定义'}
         for provider in self.providers:
             if not provider.name or provider.name in names or provider.zone not in ('system', 'turn'):
                 raise ValueError('上下文来源名称重复、为空或区域无效')
             names.add(provider.name)
 
-    async def build(self, request, session_id, history, summary=None, evidence=None):
+    async def build(self, request, session_id, history, summary=None, evidence=None, recovery=None):
         turn = Turn(request, session_id, self.workspace)
         system = [SYSTEM]
-        background = {}
+        background = {'未完成任务':recovery} if recovery else {}
         sizes = {'核心规则': estimate_tokens(SYSTEM)}
         for provider in self.providers:
             # Check eligibility before loading any private data.
