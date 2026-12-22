@@ -137,7 +137,9 @@ class Compactor:
                 return messages
             # Temporary omission only: do not advance the durable archive.
             last, _, end, _, _ = self.turns[planned-1]
-            note = f'第 {self.turns[0][0]}–{last} 轮暂未载入。请用 recall_history 检索原文。'
+            note = f'第 {self.turns[0][0]}–{last} 轮暂未载入。'
+            if any(t['function']['name'] == 'recall_history' for t in loop.tools):
+                note += '请用 recall_history 检索原文。'
             state = {**self.summary, '临时缺口': note}
             parts = self.protection.parts(self.turns[:planned], self.history)
             items = self.protection.apply(parts, [])

@@ -110,6 +110,8 @@ class ToolRecall:
             original = msg['content']
             preview = self.previews.get(name, endpoints)(original)[:360]
             stub = f'[历史结果已收起，使用 recall_tool_result(id="{ref}") 恢复]\n{preview}'
+            if not any(t['function']['name'] == 'recall_tool_result' for t in tools):
+                stub = f'[历史结果已收起]\n{preview}'
             if estimate_tokens(stub) >= estimate_tokens(original):
                 continue
             # This is a fresh, request-local copy loaded from SQLite.

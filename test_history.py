@@ -64,7 +64,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         raw = self.store.db.execute('SELECT exchanges FROM turns').fetchone()[0]
         for marker in ('transient-marker', 'profile-marker', '当前轮背景', 'reasoning_content'):
             self.assertNotIn(marker, raw)
-        with patch.object(self.ws, 'call') as execute:
+        with patch('tool_registry.ToolRegistry.dispatch') as execute:
             await self.agent(self.model).process(AgentRequest('继续', CLI))
             execute.assert_not_called()
         self.assertEqual(self.requests[-1][1:-1], rows)
@@ -99,7 +99,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupted_batch_not_committed(self):
         for error in (OSError('failed'), asyncio.CancelledError()):
-            with patch.object(self.ws, 'call', side_effect=['ok', error]):
+            with patch('tool_registry.ToolRegistry.dispatch', side_effect=['ok', error]):
                 result = await self.agent(self.model).process(AgentRequest('检查', CLI))
                 self.assertIn(result.stop_reason, ('error', 'cancelled'))
                 self.assertEqual(self.store.recent(CLI, full=True), [])

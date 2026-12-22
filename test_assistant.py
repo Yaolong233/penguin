@@ -146,7 +146,7 @@ class Checks(unittest.TestCase):
 
     def test_refused(self):
         s = self.session()
-        with patch.object(self.ws, 'call') as call:
+        with patch('tool_registry.ToolRegistry.dispatch') as call:
             agent = self.agent(s, lambda m, **opts: dict(app.demo(m), finish_reason='refusal'))
             result = asyncio.run(agent.process(AgentRequest('q', CLI)))
             self.assertEqual(result.stop_reason, 'error')
@@ -179,7 +179,7 @@ class Checks(unittest.TestCase):
             finally:
                 release.set()
             self.assertEqual((await task).stop_reason, 'cancelled')
-        with patch.object(self.ws, 'call') as call:
+        with patch('tool_registry.ToolRegistry.dispatch') as call:
             asyncio.run(check())
             call.assert_not_called()
         self.assertEqual(s.recent(CLI), [])

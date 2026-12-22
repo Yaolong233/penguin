@@ -2,12 +2,12 @@
 import asyncio
 from dataclasses import dataclass, replace
 import inspect
-import json
 import math
 
 from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
-from loop_guard import LoopGuard
+from loop_guard import LoopGuard, DEFAULT
 from runtime import REASONS
+from tool_registry import CallContext, ToolRegistry
 
 
 class CapacityExceeded(ValueError):
@@ -22,7 +22,7 @@ class Result:
     delivered: bool = True
 
 
-async def invoke(callback, *args, **kwargs):
+async def invoke(callback, /, *args, **kwargs):
     """Await async providers directly. Only blocking adapters need a worker."""
     if (inspect.iscoroutinefunction(callback)
             or inspect.iscoroutinefunction(getattr(callback, '__call__', None))):
@@ -53,9 +53,13 @@ class AgentLoop:
         self.context = context
         self.model = model
         self.execute = execute
-        self.tools = tools
+        self._tools = tools
         self.limits = limits
         self.trace = trace
+
+    @property
+    def tools(self):
+        return self.execute.schemas() if isinstance(self.execute, ToolRegistry) else self._tools
 
     async def request(self, messages, budget, final=False, recall=None, run=None):
         tools = [] if final else self.tools
@@ -153,20 +157,19 @@ class AgentLoop:
         return replace(result, exchanges=exchanges)
 
     async def _execute(self, name, args, messages, budget, recall, identifier):
-        if name == 'recall_history' and recall is not None and recall.compactor:
-            try:
-                return recall.compactor.retrieve(**json.loads(args))
-            except (TypeError, ValueError):
-                return '工具失败：归档不可用或检索参数无效。'
-        if name == 'recall_tool_result' and recall is not None:
-            current = recall.project(messages, self.tools, self.context.window,
-                                     budget.input_scale, self.trace)
-            return recall.read(args, current, self.tools, self.context.window,
-                               budget.input_scale, identifier)
+        if isinstance(self.execute, ToolRegistry):
+            ctx = CallContext(recall, messages, self.tools, self.context.window,
+                              budget.input_scale, self.trace, identifier)
+            return await self.execute.dispatch(name, args, ctx, invoke)
         return await invoke(self.execute, name, args)
 
     async def _run(self, messages, budget, recall, raw, run):
-        guard = LoopGuard(self.policies)
+        policies = self.policies
+        if isinstance(self.execute, ToolRegistry):
+            # Disabled tools must not run plugin hooks during loop detection either.
+            policies = {name: policy if self.execute.allowed(name) else DEFAULT
+                        for name, policy in (policies or {}).items()}
+        guard = LoopGuard(policies)
         if run:
             run.restore_guard(guard)
         failures = 0
@@ -255,7 +258,7 @@ class AgentLoop:
                     if recall is not None:
                         policy = ticket.policy
                         dedup = (policy.deduplicate and not failed and not policy.side_effect
-                                 and name not in ('recall_tool_result', 'recall_history'))
+                                 and any(t['function']['name'] == 'recall_tool_result' for t in self.tools))
                         ref, display = recall.remember(len(raw), observation, dedup)
                     warning = guard.after_call(ticket, observation, failed, ref)
                     if warning:

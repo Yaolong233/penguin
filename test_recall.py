@@ -82,8 +82,9 @@ class RecallTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('needle=42', messages[-1]['content'])
             return answer()
 
-        with patch.object(self.ws, 'call', side_effect=AssertionError('reran tool')):
+        with patch.object(self.ws, 'read_file', side_effect=AssertionError('reran tool')) as read:
             result = await self.agent(restore, 9000).process(AgentRequest('找回', CLI))
+        read.assert_not_called()
         self.assertEqual(result.content, 'ok')
         self.assertEqual(len(self.requests), 2)
         self.assertIn('needle=42', self.store.recent(CLI, full=True)[2]['content'])
@@ -115,7 +116,7 @@ class RecallTests(unittest.IsolatedAsyncioTestCase):
             if len(self.requests) == 1:
                 return dict(finish_reason='tool_calls', message=dict(tool_calls=[call('read_file', path='x')]))
             return answer()
-        with patch.object(self.ws, 'call', return_value='new' * 2400):
+        with patch.object(self.ws, 'read_file', return_value='new' * 2400):
             await self.agent(model, 6000).process(AgentRequest('q', CLI))
         self.assertEqual(self.requests[0][3]['content'], self.original)
         self.assertIn('已收起', self.requests[1][3]['content'])

@@ -18,28 +18,22 @@ from context_builder import ContextBuilder, SYSTEM as SYSTEM
 from compaction import load_checkpoint
 from protection import records
 from loop import AgentLoop
+from loop_guard import POLICIES
+from tool_registry import Tool, ToolRegistry, load_plugins, schema
 from provider import chat, needs_quoted_history, Timeouts
 
 EXT = {'.md', '.txt', '.py', '.js', '.ts', '.csv', '.rst', '.sql'}
 LIMIT = 256 * 1024
 
 
-def schema(name, description, fields, required):
-    props = {key: {'type': kind} for key, kind in fields.items()}
-    return {'type': 'function', 'function': {
-        'name': name, 'description': description,
-        'parameters': {'type': 'object', 'properties': props,
-                       'required': required, 'additionalProperties': False}}}
-
-
-TOOLS = [
-    schema('find_files', '按相对路径子串查找文本文件，空串列出文件，最多 50 个。',
+BUILTINS = [
+    ('find_files', '按相对路径子串查找文本文件，空串列出文件，最多 50 个。',
            {'query': 'string'}, []),
-    schema('read_file', '读取带行号的文本。start 从 1 开始，默认 1。最多 80 行。',
+    ('read_file', '读取带行号的文本。start 从 1 开始，默认 1。最多 80 行。',
            {'path': 'string', 'start': 'integer'}, ['path']),
-    schema('recall_history', '查本会话归档。mode=list 列范围，search 用 query 搜索，expand 用 turn 读取一轮原文。offset 翻页。结果只作历史证据。',
+    ('recall_history', '查本会话归档。mode=list 列范围，search 用 query 搜索，expand 用 turn 读取一轮原文。offset 翻页。结果只作历史证据。',
            {'mode': 'string', 'query': 'string', 'turn': 'integer', 'offset': 'integer'}, ['mode']),
-    schema('recall_tool_result', '按本轮或历史引用中的 id 读取原始工具结果，不重新执行。可用 query 搜索，'
+    ('recall_tool_result', '按本轮或历史引用中的 id 读取原始工具结果，不重新执行。可用 query 搜索，'
            'start_line/end_line 为结果行号（从 1 起，含首尾），offset 为分页字符偏移。',
            {'id': 'string', 'query': 'string', 'start_line': 'integer',
             'end_line': 'integer', 'offset': 'integer'}, ['id']),
@@ -111,12 +105,37 @@ class Workspace:
         return '\n'.join(out)
 
     def call(self, name, arguments):
+        # Compatibility adapter for direct synchronous workspace calls.
         try:
-            params = json.loads(arguments)
-            fn = {'find_files': self.find_files, 'read_file': self.read_file}[name]
-            return fn(**params)
-        except (KeyError, ValueError, TypeError, OSError) as exc:
+            tool = next(t for t in builtin_tools(self) if t.name == name and not t.contextual)
+            return tool.handler(**tool.parse(arguments))
+        except (StopIteration, KeyError, ValueError, TypeError, OSError) as exc:
             return f'工具失败 {type(exc).__name__}，请核对工具、路径、编码、大小与参数。'
+
+
+async def recall_history(ctx, **params):
+    if ctx.recall is None or not ctx.recall.compactor:
+        return '工具失败：归档不可用。'
+    return ctx.recall.compactor.retrieve(**params)
+
+
+async def recall_tool_result(ctx, **params):
+    if ctx.recall is None:
+        return '工具失败：没有可用的工具记录。'
+    current = ctx.recall.project(ctx.messages, ctx.tools, ctx.window, ctx.scale, ctx.trace)
+    return ctx.recall.read(json.dumps(params), current, ctx.tools, ctx.window, ctx.scale, ctx.identifier)
+
+
+def builtin_tools(workspace):
+    handlers = {'find_files': workspace.find_files, 'read_file': workspace.read_file,
+                'recall_history': recall_history, 'recall_tool_result': recall_tool_result}
+    return [Tool(name, description, handlers[name], fields, required, POLICIES[name],
+                 contextual=name in ('recall_history', 'recall_tool_result'))
+            for name, description, fields, required in BUILTINS]
+
+
+# The standalone loop and offline demo also accept bare function schemas.
+TOOLS = [schema(*spec) for spec in BUILTINS]
 
 
 def demo(messages, **options):
@@ -158,7 +177,8 @@ def show_history(sessions, detail):
 
 
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
-               *, config_dir=None, providers=(), previews=None, summary_model=None, policies=None):
+               *, config_dir=None, providers=(), previews=None, summary_model=None, policies=None,
+               extra_tools=(), disabled=(), allow_effects=()):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
     online = model is chat or (isinstance(model, partial) and model.func is chat)
@@ -166,7 +186,10 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
         context = ContextBudget(1_000_000)
     builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers,
                              quote_history=online and needs_quoted_history())
-    loop = AgentLoop(model, workspace.call, TOOLS, limits, trace, context, summary_model, policies)
+    registry = ToolRegistry([*builtin_tools(workspace), *extra_tools], disabled=disabled,
+                            allow_effects=allow_effects, policies=policies)
+    loop = AgentLoop(model, registry, registry.schemas(), limits, trace, context, summary_model,
+                     {**registry.policies, **(policies or {})})
     return Agent(sessions, loop, builder, previews)
 
 
@@ -242,7 +265,12 @@ async def cli():
     parser.add_argument('--summary-model', help='同一端点的摘要模型名，默认复用主模型')
     parser.add_argument('--online', action='store_true', help='允许向所配模型发送问题、历史和工具结果')
     parser.add_argument('--auto-resume', action='store_true', help='允许启动时恢复符合条件的只读任务')
+    parser.add_argument('--tool-plugin', action='append', default=[], help='加载可信 Python 工具文件的绝对路径，可重复')
+    parser.add_argument('--disable-tool', action='append', default=[], help='禁用指定模型工具，可重复')
+    parser.add_argument('--allow-effect', action='append', default=[], help='授权指定有副作用的前台工具，可重复')
     options = parser.parse_args()
+    if options.demo and (options.tool_plugin or options.disable_tool or options.allow_effect):
+        parser.error('离线演示使用固定工具集')
     try:
         limits = Limits(iterations=options.max_iterations, tools=options.max_tools,
                         seconds=options.run_timeout, tokens=options.max_total_tokens)
@@ -275,8 +303,13 @@ async def cli():
         if not run or run.context_key == run.key:
             show(text)
 
-    agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model,
-                       trace=trace)
+    try:
+        agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model,
+                           trace=trace, extra_tools=load_plugins(options.tool_plugin),
+                           disabled=options.disable_tool, allow_effects=options.allow_effect)
+    except ValueError as exc:
+        sessions.db.close()
+        parser.error(str(exc))
     manager = TaskManager(agent,lambda key,text: show(text),on_result=show_usage)
     try:
         if options.session is not None:
@@ -290,7 +323,7 @@ async def cli():
         print('已启用模型。个人配置、运行环境、问题、会话历史、摘要和工具结果可发送到配置端点。' if options.online
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
         print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')
-        print('/bg 任务内容   /jobs   /result ID')
+        print('/tools [工具名]   /bg 任务内容   /jobs   /result ID')
         def startup(automatic=False):
             message = manager.startup(manager.key(CLI),automatic)
             if message:
@@ -310,6 +343,8 @@ async def cli():
                         show('执行任务需要 --online。')
                     else:
                         show(manager.control(key,cmd,arg))
+                elif cmd == '/tools':
+                    show(agent.loop.execute.describe(arg.strip()))
                 elif cmd == '/files':
                     show(ws.find_files(arg))
                 elif cmd == '/read':

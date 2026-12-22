@@ -346,7 +346,8 @@ class TaskManager:
                 raise ValueError('没有可恢复的任务或有多个候选，请查看 /status 并指定任务 ID')
             task = matches[0][0]
         for (name,) in self.db.execute("SELECT name FROM task_ops WHERE task=? AND state='UNKNOWN'", (task,)):
-            if not policy_for(self.agent, name).safe_retry:
+            policy = policy_for(self.agent, name)
+            if policy.side_effect or not policy.safe_retry:
                 raise ValueError(f'{name} 结果未知，已阻止续跑。请先核验操作，再用新任务接续。')
         self._start(key, task, extra, automatic, background=bool(job))
         return '继续任务 ' + task
