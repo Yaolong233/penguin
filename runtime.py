@@ -144,6 +144,7 @@ def recover(db, scope):
 class Run:
     def __init__(self, manager, key, task, limits):
         self.manager, self.key, self.task = manager, key, task
+        self.context_key = key
         self.db = manager.db
         self.id = uuid4().hex
         self.limits = limits
@@ -378,4 +379,4 @@ class Run:
         ).fetchone()
         if row:
             return row[0]
-        return self.manager.sessions.lookup_result(*self.key, key, index)
+        return self.manager.sessions.lookup_result(*self.context_key, key, index)

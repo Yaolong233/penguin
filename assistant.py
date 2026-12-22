@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import sys
 from tasks import TaskManager
+from runtime import CURRENT_RUN
 from tempfile import TemporaryDirectory
 
 from agent import Agent, AgentRequest, CLI, SessionManager
@@ -269,7 +270,13 @@ async def cli():
     sessions = SessionManager(path, ws)
     model = partial(chat, settings=settings)
     summary_model = partial(model, model=options.summary_model) if options.summary_model else None
-    agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model)
+    def trace(text):
+        run = CURRENT_RUN.get()
+        if not run or run.context_key == run.key:
+            show(text)
+
+    agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model,
+                       trace=trace)
     manager = TaskManager(agent,lambda key,text: show(text),on_result=show_usage)
     try:
         if options.session is not None:
@@ -283,6 +290,7 @@ async def cli():
         print('已启用模型。个人配置、运行环境、问题、会话历史、摘要和工具结果可发送到配置端点。' if options.online
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
         print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')
+        print('/bg 任务内容   /jobs   /result ID')
         def startup(automatic=False):
             message = manager.startup(manager.key(CLI),automatic)
             if message:
@@ -296,8 +304,8 @@ async def cli():
             try:
                 if cmd == '/quit':
                     break
-                elif cmd in ('/status','/pause','/continue','/stop','/steer','/queue'):
-                    if (not options.online and (cmd in ('/continue','/steer') or
+                elif cmd in ('/status','/pause','/continue','/stop','/steer','/queue','/bg','/jobs','/result'):
+                    if (not options.online and (cmd in ('/continue','/steer','/bg') or
                             (cmd=='/queue' and arg not in ('','clear')))):
                         show('执行任务需要 --online。')
                     else:

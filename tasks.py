@@ -6,7 +6,7 @@ import os
 import time
 from uuid import uuid4
 
-from agent import AgentRequest
+from agent import AgentRequest, MessageSource
 from runtime import (
     Run,
     encode,
@@ -47,6 +47,9 @@ CONTROL_PHRASES = {
 }
 
 
+MAX_BACKGROUND = 2
+
+
 class TaskManager:
     def __init__(self, agent, notify, channels=None, *, on_result=None):
         self.on_result = on_result
@@ -56,6 +59,7 @@ class TaskManager:
         initialize(self.db)
         self.channels = {**CHANNELS, **(channels or {})}
         self.active = {}
+        self.jobs = {}
         self.buffers = {}
         self.closing = False
         self.seen = set()
@@ -66,11 +70,11 @@ class TaskManager:
     def owner(self, key):
         return self.sessions.scope(key[0]), key[1]
 
-    def rows(self, key):
+    def rows(self, key, kind='foreground'):
         return self.db.execute(
             """SELECT id,status,phase,reason,held,updated,retries FROM tasks
-            WHERE scope=? AND session=? AND kind='foreground' ORDER BY rowid DESC""",
-            self.owner(key),
+            WHERE scope=? AND session=? AND kind=? ORDER BY rowid DESC""",
+            (*self.owner(key), kind),
         ).fetchall()
 
     def pending(self, key):
@@ -80,17 +84,24 @@ class TaskManager:
         with self.db:
             self.db.execute(
                 """UPDATE tasks SET held=? WHERE scope=? AND session=?
-                AND status='PENDING'""",
+                AND kind='foreground' AND status='PENDING'""",
                 (int(value), *self.owner(key)),
             )
 
-    def _enqueue(self, key, parts, held=False):
+    def _enqueue(self, key, parts, held=False, kind='foreground'):
         task = uuid4().hex[:12]
         with self.db:
             self.db.execute(
-                """INSERT INTO tasks(id,scope,session,status,limits_json,updated,held)
-                VALUES(?,?,?,'PENDING',?,?,?)""",
-                (task, *self.owner(key), encode(asdict(self.agent.loop.limits)), time.time(), int(held)),
+                """INSERT INTO tasks(id,scope,session,status,limits_json,updated,held,kind)
+                VALUES(?,?,?,'PENDING',?,?,?,?)""",
+                (
+                    task,
+                    *self.owner(key),
+                    encode(asdict(self.agent.loop.limits)),
+                    time.time(),
+                    int(held),
+                    kind,
+                ),
             )
             self.db.executemany(
                 'INSERT INTO task_inputs VALUES (?,?,?,?)', [(mid, task, at, text) for mid, at, text in parts]
@@ -171,11 +182,36 @@ class TaskManager:
             if queue and not queue[0][4]:
                 self._start(key, queue[0][0])
 
-    def _start(self, key, task, extra=None, automatic=False):
-        if key in self.active:
+    def _check_slot(self):
+        if self.closing or len(self.jobs) >= MAX_BACKGROUND:
+            raise ValueError('后台任务入口已关闭或并发已满，请稍后再试。')
+
+    def background(self, key, text):
+        if not text.strip():
+            raise ValueError('请用 /bg 任务内容')
+        self._check_slot()
+        task = self._enqueue(key, [(uuid4().hex, time.time(), text)], kind='background')
+        self._start(key, task, background=True)
+        return '已启动后台任务 ' + task
+
+    def _job(self, key, task):
+        return self.db.execute(
+            """SELECT status,answer FROM tasks WHERE scope=? AND session=?
+               AND kind='background' AND id=?""",
+            (*self.owner(key), task),
+        ).fetchone()
+
+    def _start(self, key, task, extra=None, automatic=False, *, background=False):
+        if background:
+            self._check_slot()
+        elif key in self.active:
             raise ValueError('本会话已有前台任务')
         limits, stored = remaining(self.db, task, extra)
         run = Run(self, key, task, limits)
+        if background:
+            # Control and notifications stay with the owner. Model history is private to the job.
+            source = MessageSource('background', key[0].user_id, task)
+            run.context_key = self.key(source)
         with self.db:
             updated = self.db.execute(
                 """UPDATE tasks SET status='RUNNING',phase='PREPARING',
@@ -188,16 +224,21 @@ class TaskManager:
             self.db.execute(
                 'INSERT INTO task_runs(id,task,started) VALUES(?,?,?)', (run.id, task, time.time())
             )
-        self.active[key] = run
+        if background:
+            self.jobs[task] = run
+        else:
+            self.active[key] = run
         run.worker = asyncio.create_task(self._drive(run))
 
     async def _drive(self, run):
         key = run.key
+        background = run.task in self.jobs
+        label = f'[{key[1]} · {"后台 " if background else ""}{run.task}]'
         run.worker_started = True
         token = CURRENT_RUN.set(run)
         try:
             run.check()
-            req = AgentRequest(run.inputs(), *key)
+            req = AgentRequest(run.inputs(), *run.context_key)
             run.waiting.clear()
             result = await self.agent.process(req, run=run)
             if result.stop_reason in ('cancelled', 'error'):
@@ -211,15 +252,22 @@ class TaskManager:
                 message = result.content
                 if result.stop_reason != 'completed':
                     message += '\n任务中断，可用 /status 检查进度。'
-            self.notify(key, f'[{key[1]} · {run.task}] {message}')
-            if self.on_result and not run.requested:
+            if background:
+                if run.requested == 'USER_PAUSE':
+                    message = f'已暂停，可用 /continue {run.task} 恢复。'
+                elif result.stop_reason == 'completed':
+                    message = f'已完成，用 /result {run.task} 查看结果。'
+                elif not run.requested:
+                    message = f'任务未完成，用 /status {run.task} 检查进度。'
+            self.notify(key, f'{label} {message}')
+            if self.on_result and not run.requested and not background:
                 self.on_result(result)
         except asyncio.CancelledError:
             run.ended()
         except Exception as exc:
             if self.db.execute('SELECT status FROM tasks WHERE id=?', (run.task,)).fetchone()[0] in LIVE:
                 run.ended(True)
-            self.notify(key, f'任务异常：{exc}')
+            self.notify(key, f'{label} 任务异常：{exc}')
         finally:
             CURRENT_RUN.reset(token)
             if run.timer:
@@ -227,11 +275,14 @@ class TaskManager:
                 await asyncio.gather(run.timer, return_exceptions=True)
             if run.children:
                 await asyncio.gather(*run.children, return_exceptions=True)
-            del self.active[key]
-            self._advance(key)
+            if background:
+                del self.jobs[run.task]
+            else:
+                del self.active[key]
+                self._advance(key)
 
-    def status(self, key, target=''):
-        rows = self.rows(key)
+    def status(self, key, target='', *, background=False):
+        rows = self.rows(key, 'background' if background else 'foreground')
         if target:
             rows = [row for row in rows if row[0] == target]
             if not rows:
@@ -239,14 +290,14 @@ class TaskManager:
         rows.sort(key=lambda row: row[1] not in LIVE)
         lines = []
         for task, status, phase, reason, held, *_ in rows:
-            if status in ('COMPLETED', 'CANCELLED', 'FAILED') and lines:
+            if not background and status in ('COMPLETED', 'CANCELLED', 'FAILED') and lines:
                 continue
             goal = self.db.execute(
                 'SELECT text FROM task_inputs WHERE task=? ORDER BY rowid LIMIT 1', (task,)
             ).fetchone()[0]
             it, tools, tokens, elapsed, incomplete = usage(self.db, task)
-            if key in self.active and task == self.active[key].task:
-                run = self.active[key]
+            run = self.jobs.get(task) if background else self.active.get(key)
+            if run and task == run.task:
                 elapsed += max(
                     0,
                     time.monotonic()
@@ -267,6 +318,8 @@ class TaskManager:
                         (task,),
                     )
                 )
+            if background and not target:
+                continue
             for op, name, state in self.db.execute(
                 """SELECT id,name,state FROM task_ops WHERE task=?
                     AND state IN ('UNKNOWN','RUNNING')""",
@@ -282,14 +335,20 @@ class TaskManager:
         for part in args:
             k, _, v = part.partition('=')
             extra[k] = int(v)
-        matches = [r for r in self.rows(key) if r[1] in RESUMABLE and (not target or r[0] == target)]
-        if len(matches) != 1:
-            raise ValueError('没有可恢复的任务或有多个候选，请查看 /status 并指定任务 ID')
-        task = matches[0][0]
+        job = self._job(key, target) if target else None
+        if job:
+            if job[0] not in (*RESUMABLE, 'PENDING'):
+                raise ValueError('该后台任务不可恢复')
+            task = target
+        else:
+            matches = [r for r in self.rows(key) if r[1] in RESUMABLE and (not target or r[0] == target)]
+            if len(matches) != 1:
+                raise ValueError('没有可恢复的任务或有多个候选，请查看 /status 并指定任务 ID')
+            task = matches[0][0]
         for (name,) in self.db.execute("SELECT name FROM task_ops WHERE task=? AND state='UNKNOWN'", (task,)):
             if not policy_for(self.agent, name).safe_retry:
                 raise ValueError(f'{name} 结果未知，已阻止续跑。请先核验操作，再用新任务接续。')
-        self._start(key, task, extra, automatic)
+        self._start(key, task, extra, automatic, background=bool(job))
         return '继续任务 ' + task
 
     def startup(self, key, automatic=False):
@@ -298,6 +357,9 @@ class TaskManager:
         self.seen.add(key)
         recover(self.db, self.owner(key)[0])
         self.hold(key, True)
+        jobs = [r[0] for r in self.rows(key, 'background') if r[1] in (*RESUMABLE, 'PENDING')]
+        if jobs:
+            self.notify(key, '后台任务未自动恢复：' + '、'.join(jobs) + '。用 /continue ID 继续。')
         rows = self.rows(key)
         if not rows:
             return ''
@@ -332,8 +394,29 @@ class TaskManager:
     def control(self, key, command, arg=''):
         arg = arg.strip()
         run = self.active.get(key)
+        if command == '/bg':
+            return self.background(key, arg)
+        if command == '/jobs':
+            return self.status(key, background=True)
+        job = self._job(key, arg) if arg and command in ('/status', '/result', '/pause', '/stop') else None
+        if command == '/result':
+            if not job:
+                raise ValueError('请用 /jobs 查看本会话的后台任务 ID')
+            if job[0] == 'COMPLETED':
+                return job[1]
+            return f'当前状态 {job[0]}' + (
+                f'，上次执行的部分结果如下。\n{job[1]}' if job[1] else '，尚无结果。'
+            )
         if command == '/status':
-            return self.status(key, arg)
+            return self.status(key, arg, background=bool(job))
+        if job:
+            worker = self.jobs.get(arg)
+            if worker:
+                worker.interrupt('USER_PAUSE' if command == '/pause' else 'USER_STOP')
+                return f'后台任务 {arg} 正在处理请求。'
+            if command == '/stop' and self._cancel_saved(key, arg):
+                return '已取消 ' + arg
+            raise ValueError('该后台任务未在本进程运行')
         if command == '/continue':
             return self.resume(key, arg)
         if command == '/queue':
@@ -374,6 +457,11 @@ class TaskManager:
         self.hold(key, True)
         if command == '/stop' and arg == 'all':
             self._cancel_saved(key, None)
+            for worker in self.jobs.values():
+                if worker.key == key:
+                    worker.interrupt('USER_STOP')
+            if not run:
+                return '已处理本会话的前台队列和后台任务。'
         if not run:
             return '当前没有前台任务，已处理队列。'
         run.interrupt('USER_STOP' if command == '/stop' else 'USER_PAUSE')
@@ -383,13 +471,13 @@ class TaskManager:
         with self.db:
             return self.db.execute(
                 """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
-                WHERE scope=? AND session=? AND (id=? OR ? IS NULL) AND
-                (status='PENDING' OR (?=0 AND status IN ('PAUSED','INTERRUPTED')))""",
-                (*self.owner(key), task, task, int(pending_only)),
+                WHERE scope=? AND session=? AND kind!='archived' AND (id=? OR ? IS NULL) AND
+                ((status='PENDING' AND (?=0 OR kind='foreground')) OR (?=0 AND status IN ('PAUSED','INTERRUPTED')))""",
+                (*self.owner(key), task, task, int(pending_only), int(pending_only)),
             ).rowcount
 
     def reset(self, key):
-        if key in self.active:
+        if any(r[1] in LIVE for kind in ('foreground', 'background') for r in self.rows(key, kind)):
             raise ValueError('请先停止本会话中的任务')
         if self.sessions.resolve(key[0]) != key[1]:
             raise ValueError('请先切换到目标会话')
@@ -405,7 +493,7 @@ class TaskManager:
             self._enqueue(key, parts, True)
         self.buffers.clear()
         workers = []
-        for run in list(self.active.values()):
+        for run in [*self.active.values(), *self.jobs.values()]:
             run.interrupt('SYSTEM_SHUTDOWN')
             workers.append(run.worker)
         await asyncio.gather(*workers, return_exceptions=True)

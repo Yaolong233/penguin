@@ -412,3 +412,94 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.command('/queue', 'resume')
         await self.settle()
         self.assertIn('next', self.requests[-1][-1]['content'])
+
+    async def test_background_isolated_while_foreground_answers(self):
+        async def model(messages, **opts):
+            self.requests.append(messages.copy())
+            if '后台目标' in messages[-1]['content']:
+                self.signal.set()
+                await self.wait.wait()
+                return answer('独立报告')
+            return answer('聊天回复')
+
+        self.open(model)
+        self.m.submit(self.key, '私有聊天')
+        await self.settle()
+        task = self.command('/bg', '后台目标').split()[-1]
+        await self.wait_for(self.signal)
+        self.assertNotIn('私有聊天', str(self.requests[-1]))
+        self.assertIn('RUNNING', self.command('/status', task))
+        self.assertNotIn(task, self.command('/status'))
+        self.m.submit(self.key, '另一个问题')
+        await self.settle()
+        self.assertNotIn('后台目标', str(self.requests[-1]))
+        self.assertIn(task, self.m.jobs)
+        self.wait.set()
+        await asyncio.wait_for(self.m.jobs[task].worker, 2)
+        self.assertIn('/result ' + task, self.log[-1])
+        self.assertNotIn('独立报告', str(self.log))
+        self.assertEqual(self.command('/result', task), '独立报告')
+        self.assertNotIn('独立报告', str(self.sessions.recent(CLI)))
+        self.assertEqual(self.sessions.list_sessions(CLI), ['main'])
+
+    async def test_background_controls_and_owner(self):
+        self.open(self.busy)
+        task = self.command('/bg', '报告').split()[-1]
+        await self.wait_for(self.signal)
+        other = (CLI, self.sessions.create(CLI, 'other'))
+        for cmd in ('/result', '/stop', '/continue', '/pause', '/status'):
+            with self.assertRaises(ValueError):
+                self.m.control(other, cmd, task)
+        self.assertNotIn(task, self.m.control(other, '/jobs'))
+        self.sessions.switch(CLI, self.key[1])
+        with self.assertRaises(ValueError):
+            self.m.reset(self.key)
+        self.m.submit(self.key, '前台任务')
+        self.command('/pause', task)
+        await self.m.jobs[task].worker
+        self.assertIn('PAUSED', self.command('/jobs'))
+        self.assertIn(self.key, self.m.active)
+        self.command('/continue', task)
+        self.command('/stop', task)
+        await self.m.jobs[task].worker
+        self.assertIn('CANCELLED', self.command('/jobs'))
+        self.assertIn(self.key, self.m.active)
+        self.command('/stop')
+        await self.settle()
+        self.m.reset(self.key)
+        self.assertNotIn(task, self.command('/jobs'))
+        with self.assertRaises(ValueError):
+            self.command('/result', task)
+
+    async def test_background_limit_and_stop_all(self):
+        self.open(self.busy)
+        for goal in ('第一件', '第二件'):
+            self.command('/bg', goal)
+        with self.assertRaises(ValueError):
+            self.command('/bg', '超出上限')
+        self.assertEqual(len(self.m.rows(self.key, 'background')), 2)
+        self.m.submit(self.key, '前台')
+        self.command('/stop', 'all')
+        await asyncio.gather(*(run.worker for run in self.m.jobs.values()))
+        await self.settle()
+        self.assertFalse(self.m.jobs)
+        self.assertEqual(self.command('/jobs').count('CANCELLED'), 2)
+        self.assertIn('CANCELLED', self.command('/status'))
+
+    async def test_background_shutdown_is_manual_and_durable(self):
+        self.open(self.busy)
+        task = self.command('/bg', '重启任务').split()[-1]
+        await self.wait_for(self.signal)
+        await self.m.close()
+        self.open(self.busy)
+        self.m.startup(self.key, True)
+        self.assertIn(task, self.log[-1])
+        self.assertFalse(self.m.jobs)
+        self.assertIn('INTERRUPTED', self.command('/jobs'))
+        self.wait.set()
+        self.command('/continue', task)
+        await self.m.jobs[task].worker
+        self.assertEqual(self.command('/result', task), '完成')
+        await self.m.close()
+        self.open(self.busy)
+        self.assertEqual(self.command('/result', task), '完成')
