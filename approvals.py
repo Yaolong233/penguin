@@ -40,7 +40,7 @@ def record(run, op, decision, code=None):
         )
 
 
-async def request(run, op, tool, params):
+async def request(run, op, tool, params, change=''):
     run.check()
 
     def skip(reason):
@@ -54,13 +54,16 @@ async def request(run, op, tool, params):
     # JSON escapes newlines. Escape invisible Unicode controls while retaining readable Chinese.
     data = json.dumps(params, ensure_ascii=False, sort_keys=True, allow_nan=False)
     data = ''.join(c if c.isprintable() else ascii(c)[1:-1] for c in data)
-    if len(data) > MAX_PREVIEW:
+    change = ''.join(c if c.isprintable() or c == '\n' else ascii(c)[1:-1] for c in change)
+    if len(data) > MAX_PREVIEW or len(change) > 6000:
         return skip('OVERSIZE')
     duration = min(TIMEOUT, run.budget.remaining())
     if duration <= 0:
         return skip('EXPIRED')
     risk = '有副作用' if tool.policy.side_effect else '受限只读'
     preview = f'[{run.key[1]} · {run.task}] 待审批 · {risk} · {tool.name}\n参数 {data}'
+    if change:
+        preview += '\n' + change
     review = Review(
         uuid4().hex[:12], preview, time.monotonic() + duration, asyncio.get_running_loop().create_future()
     )

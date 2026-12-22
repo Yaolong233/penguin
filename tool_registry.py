@@ -41,6 +41,12 @@ def unique_object(pairs):
 
 
 @dataclass(frozen=True)
+class PreparedChange:
+    preview: str
+    commit: object
+
+
+@dataclass(frozen=True)
 class Tool:
     name: str
     description: str
@@ -49,6 +55,7 @@ class Tool:
     required: tuple = ()
     policy: ToolPolicy = ToolPolicy(side_effect=True)
     contextual: bool = False
+    staged: bool = False
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', self.name):
@@ -59,6 +66,7 @@ class Tool:
             not callable(self.handler)
             or not isinstance(self.policy, ToolPolicy)
             or type(self.policy.side_effect) is not bool
+            or (self.staged and not self.policy.side_effect)
         ):
             raise ValueError(f'{self.name} 执行函数或策略无效')
         if not isinstance(self.fields, (dict, MappingProxyType)) or any(
@@ -197,10 +205,20 @@ class ToolRegistry:
             if run:
                 approvals.record(run, op, 'INVALID')
             return '工具失败：参数不符合工具定义，请检查必填项、类型和额外字段。'
+        change = None
         if name in self.reviewed:
             if not run or not op:
                 return '工具失败：缺少本地审批通道，未执行。'
-            decision = await approvals.request(run, op, tool, params)
+            if tool.staged:
+                try:
+                    change = await invoke(tool.handler, **params)
+                    if not isinstance(change, PreparedChange):
+                        raise TypeError
+                except (OSError, ValueError, TypeError) as exc:
+                    approvals.record(run, op, 'INVALID')
+                    reason = str(exc) if type(exc) is ValueError else '请核对路径、权限及文本格式'
+                    return f'工具失败：{reason}，未写入。'
+            decision = await approvals.request(run, op, tool, params, change.preview if change else '')
             if decision != 'APPROVED':
                 return f'工具失败：审批未通过（{decision}），操作未执行，请勿重试。'
         elif run:
@@ -209,7 +227,10 @@ class ToolRegistry:
             run.start_tool(op, tool.policy)
         try:
             args = (context,) if tool.contextual else ()
-            result = await invoke(tool.handler, *args, **params)
+            if change:
+                result = await invoke(change.commit)
+            else:
+                result = await invoke(tool.handler, *args, **params)
             if not isinstance(result, str):
                 raise TypeError
             return result

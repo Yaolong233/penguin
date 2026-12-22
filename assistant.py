@@ -22,8 +22,7 @@ from loop_guard import POLICIES
 from tool_registry import Tool, ToolRegistry, load_plugins, schema
 from provider import chat, needs_quoted_history, Timeouts
 
-EXT = {'.md', '.txt', '.py', '.js', '.ts', '.csv', '.rst', '.sql'}
-LIMIT = 256 * 1024
+from file_tools import EXT, LIMIT as LIMIT, FileTools, backups, load
 
 
 BUILTINS = [
@@ -68,29 +67,7 @@ class Workspace:
         if not isinstance(path, str) or type(start) is not int or start < 1:
             raise ValueError('需要相对路径和正整数行号')
         p = Path(path)
-        if p.is_absolute() or p.suffix.lower() not in EXT or not p.parts:
-            raise ValueError('只支持指定格式的相对路径')
-        # Open each component relative to its parent without following links.
-        fd = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            for i, part in enumerate(p.parts):
-                if part.startswith('.') or part in {'node_modules', '__pycache__'}:
-                    raise ValueError('不允许访问该路径')
-                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                if i < len(p.parts) - 1:
-                    flags |= os.O_DIRECTORY
-                new = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = new
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError('仅支持普通单链接文件')
-            with os.fdopen(fd, 'rb', closefd=False) as f:
-                data = f.read(LIMIT + 1)
-        finally:
-            os.close(fd)
-        if len(data) > LIMIT:
-            raise ValueError('文件超过 256 KiB')
+        data = load(self.root, path).data
         lines = data.decode('utf-8-sig').splitlines()
         if start > len(lines):
             return f'无可读行，共 {len(lines)} 行。'
@@ -186,7 +163,12 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
         context = ContextBudget(1_000_000)
     builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers,
                              quote_history=online and needs_quoted_history())
-    registry = ToolRegistry([*builtin_tools(workspace), *extra_tools], disabled=disabled,
+    disabled, require_approval = set(disabled), set(require_approval)
+    for restricted in (disabled, require_approval):
+        if 'read_file' in restricted:
+            restricted.add('search_text')
+    registry = ToolRegistry([*builtin_tools(workspace), *FileTools(workspace, sessions).tools(),
+                             *extra_tools], disabled=disabled,
                             allow_effects=allow_effects, require_approval=require_approval, policies=policies)
     loop = AgentLoop(model, registry, registry.schemas(), limits, trace, context, summary_model,
                      {**registry.policies, **(policies or {})})
@@ -325,7 +307,7 @@ async def cli():
         print('已启用模型。个人配置、运行环境、问题、会话历史、摘要和工具结果可发送到配置端点。' if options.online
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
         print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')
-        print('/tools [工具名]   /bg 任务内容   /jobs   /result ID')
+        print('/backups   /tools [工具名]   /bg 任务内容   /jobs   /result ID')
         print('/approvals   /approve 编号   /deny 编号   /audit [任务ID]')
         def startup(automatic=False):
             message = manager.startup(manager.key(CLI),automatic)
@@ -348,6 +330,8 @@ async def cli():
                         show(manager.control(key,cmd,arg))
                 elif cmd in ('/approvals', '/approve', '/deny', '/audit'):
                     show(manager.control(key, cmd, arg))
+                elif cmd == '/backups':
+                    show(backups(manager,key))
                 elif cmd == '/tools':
                     show(agent.loop.execute.describe(arg.strip()))
                 elif cmd == '/files':
