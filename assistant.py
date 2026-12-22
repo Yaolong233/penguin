@@ -334,10 +334,8 @@ async def cli():
                     print('已重置当前上下文，本地记录仍保留。')
                 elif cmd.startswith('/'):
                     print('未知命令')
-                elif options.online:
-                    show(manager.submit(key,line))
                 else:
-                    print('自然语言问答需要 --online。离线演示请用 --demo。')
+                    show(manager.user_text(key, line, online=options.online))
             except (ValueError, OSError, KeyError, IndexError, TypeError, AttributeError, sqlite3.Error) as exc:
                 show(f'本轮没有保存 · {exc}')
     except ValueError as exc:

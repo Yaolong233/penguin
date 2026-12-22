@@ -71,6 +71,65 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
     def command(self, cmd, arg=''):
         return self.m.control(self.key, cmd, arg)
 
+    async def test_local_controls_do_not_redirect_or_pollute_inputs(self):
+        self.open(self.busy)
+
+        def say(text):
+            return self.m.user_text(self.key, text)
+
+        say('总结目录')
+        await self.wait_for(self.signal)
+        task = self.m.active[self.key].task
+        self.assertIn(task, say('做到哪了？'))
+        self.assertIn('仍在处理', say('继续'))
+        say('请暂停一下！')
+        await self.settle()
+        self.assertIn('PAUSED', say('任务状态'))
+        self.assertIn('--online', self.m.user_text(self.key, '继续', online=False))
+        self.assertIn(task, say('继续'))
+        self.signal.clear()
+        await self.wait_for(self.signal)
+        say('取消当前任务')
+        await self.settle()
+        self.assertIn('CANCELLED', say('查看任务进度'))
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.db.execute('SELECT text FROM task_inputs').fetchall(), [('总结目录',)])
+
+    async def test_control_terms_inside_messages_are_literal(self):
+        self.open(self.busy)
+        self.wait.set()
+        for text in ('继续讲上一节', '不要取消当前任务', '“暂停一下”', '暂停一下？', '继续'):
+            self.m.user_text(self.key, text)
+            await self.settle()
+            self.assertEqual(text, self.sessions.recent(CLI)[-2]['content'])
+
+    async def test_older_pause_does_not_intercept_followup(self):
+        self.open(self.busy)
+        self.m.submit(self.key, '旧任务')
+        await self.wait_for(self.signal)
+        task = self.m.active[self.key].task
+        self.m.user_text(self.key, '暂停')
+        await self.settle()
+        self.wait.set()
+        self.m.user_text(self.key, '新任务')
+        await self.settle()
+        self.assertIn('开始任务', self.m.user_text(self.key, '继续'))
+        await self.settle()
+        self.assertIn(task, self.m.user_text(self.key, '继续刚才的任务'))
+        await self.settle()
+
+    async def test_multiple_pauses_require_selection(self):
+        self.open(self.busy)
+        for text in ('第一件事', '第二件事'):
+            self.signal.clear()
+            self.m.submit(self.key, text)
+            await self.wait_for(self.signal)
+            self.m.user_text(self.key, '先停一下')
+            await self.settle()
+        with self.assertRaisesRegex(ValueError, '指定任务 ID'):
+            self.m.user_text(self.key, '继续')
+        self.assertFalse(self.m.active)
+
     async def test_redirect_discards_late_plan(self):
         async def model(messages, **opts):
             if not self.signal.is_set():

@@ -38,6 +38,15 @@ CHANNELS = {
 }
 
 
+# Only match whole user messages. Quoted terms, questions and tool output are data.
+CONTROL_PHRASES = {
+    '/pause': {'暂停', '暂停一下', '先暂停', '先暂停一下', '先停一下', '暂停当前任务'},
+    '/stop': {'取消任务', '取消当前任务', '停止当前任务', '终止当前任务'},
+    '/continue': {'继续任务', '继续刚才的任务', '恢复任务', '恢复刚才的任务'},
+    '/status': {'任务状态', '查看任务状态', '任务进度', '查看任务进度', '进度怎么样', '做到哪了'},
+}
+
+
 class TaskManager:
     def __init__(self, agent, notify, channels=None, *, on_result=None):
         self.on_result = on_result
@@ -87,6 +96,35 @@ class TaskManager:
                 'INSERT INTO task_inputs VALUES (?,?,?,?)', [(mid, task, at, text) for mid, at, text in parts]
             )
         return task
+
+    def user_text(self, key, text, *, online=True, message_id=None):
+        """Interpret direct user input before channel buffering or model dispatch."""
+        phrase = text.strip().rstrip('。！!').removeprefix('请').strip()
+        command = next((cmd for cmd, phrases in CONTROL_PHRASES.items() if phrase in phrases), None)
+        if phrase.rstrip('？?') in CONTROL_PHRASES['/status']:
+            command = '/status'
+        if phrase == '继续':
+            if key in self.active:
+                return '当前任务仍在处理，输入 /status 查看进度。'
+            # An older paused task must not hijack a follow-up to a newer answer.
+            latest = self.db.execute(
+                """SELECT status FROM tasks WHERE scope=? AND session=? AND kind='foreground'
+                   ORDER BY updated DESC, rowid DESC LIMIT 1""",
+                self.owner(key),
+            ).fetchone()
+            if latest and latest[0] in RESUMABLE:
+                command = '/continue'
+        if command:
+            if command == '/continue' and not online:
+                return '恢复任务需要 --online。'
+            if command in ('/pause', '/stop') and key not in self.active and key not in self.buffers:
+                return '当前没有正在执行的任务。可用 /status 查看已保存的任务。'
+            if command == '/continue' and key in self.active:
+                return '当前任务仍在处理，输入 /status 查看进度。'
+            return self.control(key, command)
+        if not online:
+            return '自然语言问答需要 --online。离线演示请用 --demo。'
+        return self.submit(key, text, message_id=message_id)
 
     def submit(self, key, text, *, mode=None, message_id=None):
         if self.closing or not text.strip():
