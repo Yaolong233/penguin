@@ -1,0 +1,113 @@
+"""One-shot, session-bound reviews for local foreground tool operations."""
+
+import asyncio
+from dataclasses import dataclass
+import math
+import json
+import time
+from uuid import uuid4
+
+
+TIMEOUT = 120
+MAX_PREVIEW = 2000
+
+
+@dataclass
+class Review:
+    code: str
+    preview: str
+    deadline: float
+    response: asyncio.Future
+
+    def describe(self):
+        seconds = max(0, math.ceil(self.deadline - time.monotonic()))
+        return f'{self.preview}\n剩余 {seconds} 秒。仅本次有效。 /approve {self.code} 或 /deny {self.code}'
+
+    def resolve(self, code, decision):
+        if not code or self.code != code or self.response.done() or time.monotonic() >= self.deadline:
+            raise ValueError('审批编号无效或已过期，请用 /approvals 核对。')
+        self.response.set_result(decision)
+
+
+def record(run, op, decision, code=None):
+    now = time.time()
+    with run.db:
+        run.db.execute(
+            """INSERT INTO tool_decisions(op,code,decision,created,decided)
+            VALUES(?,?,?,?,?) ON CONFLICT(op) DO UPDATE SET
+            decision=excluded.decision, decided=excluded.decided WHERE decision='WAITING'""",
+            (op, code, decision, now, None if decision == 'WAITING' else now),
+        )
+
+
+async def request(run, op, tool, params):
+    run.check()
+
+    def skip(reason):
+        record(run, op, reason)
+        return reason
+
+    if run.waiting:
+        return skip('SUPERSEDED')
+    if run.review_blocked:
+        return skip('BLOCKED')
+    # JSON escapes newlines. Escape invisible Unicode controls while retaining readable Chinese.
+    data = json.dumps(params, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    data = ''.join(c if c.isprintable() else ascii(c)[1:-1] for c in data)
+    if len(data) > MAX_PREVIEW:
+        return skip('OVERSIZE')
+    duration = min(TIMEOUT, run.budget.remaining())
+    if duration <= 0:
+        return skip('EXPIRED')
+    risk = '有副作用' if tool.policy.side_effect else '受限只读'
+    preview = f'[{run.key[1]} · {run.task}] 待审批 · {risk} · {tool.name}\n参数 {data}'
+    review = Review(
+        uuid4().hex[:12], preview, time.monotonic() + duration, asyncio.get_running_loop().create_future()
+    )
+    run.at('WAITING_APPROVAL')
+    record(run, op, 'WAITING', review.code)
+    run.review = review
+    decision = 'CANCELLED'
+    try:
+        run.manager.notify(run.key, review.describe())
+        try:
+            response = await asyncio.wait_for(review.response, duration)
+        except asyncio.TimeoutError:
+            response = 'EXPIRED'
+        run.check()
+        if run.waiting:
+            response = 'SUPERSEDED'
+        elif time.monotonic() >= review.deadline or run.budget.remaining() <= 0:
+            response = 'EXPIRED'
+        decision = response
+        if decision in ('REJECTED', 'EXPIRED'):
+            run.review_blocked = True
+        return decision
+    finally:
+        run.review = None
+        record(run, op, decision)
+
+
+def control(manager, key, command, arg):
+    if command == '/audit':
+        rows = manager.db.execute(
+            """SELECT t.id,o.name,o.state,d.decision,d.created,d.code
+            FROM tasks t JOIN task_ops o ON t.id=o.task
+            LEFT JOIN tool_decisions d ON d.op=o.id
+            WHERE t.scope=? AND t.session=? AND t.kind!='archived' AND (?='' OR t.id=?)
+            ORDER BY o.rowid DESC LIMIT 30""",
+            (*manager.owner(key), arg, arg),
+        )
+        lines = []
+        for task, name, state, decision, created, code in rows:
+            stamp = time.strftime('%m-%d %H:%M:%S', time.localtime(created)) if created else '—'
+            lines.append(f'{stamp} · {task} · {name} · {decision or "—"} · {state} · {code or "—"}')
+        return '\n'.join(lines) or '本会话没有匹配的工具记录。'
+    run = manager.active.get(key)
+    review = run.review if run and not run.requested else None
+    if command == '/approvals':
+        return review.describe() if review and not review.response.done() else '当前会话没有待审批操作。'
+    if not review:
+        raise ValueError('当前会话没有待审批操作。')
+    review.resolve(arg, 'APPROVED' if command == '/approve' else 'REJECTED')
+    return '已提交本次批准。' if command == '/approve' else '已拒绝，当前执行不再请求审批。'

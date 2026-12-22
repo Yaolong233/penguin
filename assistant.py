@@ -178,7 +178,7 @@ def show_history(sessions, detail):
 
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
                *, config_dir=None, providers=(), previews=None, summary_model=None, policies=None,
-               extra_tools=(), disabled=(), allow_effects=()):
+               extra_tools=(), disabled=(), allow_effects=(), require_approval=()):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
     online = model is chat or (isinstance(model, partial) and model.func is chat)
@@ -187,7 +187,7 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
     builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers,
                              quote_history=online and needs_quoted_history())
     registry = ToolRegistry([*builtin_tools(workspace), *extra_tools], disabled=disabled,
-                            allow_effects=allow_effects, policies=policies)
+                            allow_effects=allow_effects, require_approval=require_approval, policies=policies)
     loop = AgentLoop(model, registry, registry.schemas(), limits, trace, context, summary_model,
                      {**registry.policies, **(policies or {})})
     return Agent(sessions, loop, builder, previews)
@@ -268,8 +268,9 @@ async def cli():
     parser.add_argument('--tool-plugin', action='append', default=[], help='加载可信 Python 工具文件的绝对路径，可重复')
     parser.add_argument('--disable-tool', action='append', default=[], help='禁用指定模型工具，可重复')
     parser.add_argument('--allow-effect', action='append', default=[], help='授权指定有副作用的前台工具，可重复')
+    parser.add_argument('--require-approval', action='append', default=[], help='指定工具执行前逐次审批，可重复')
     options = parser.parse_args()
-    if options.demo and (options.tool_plugin or options.disable_tool or options.allow_effect):
+    if options.demo and (options.tool_plugin or options.disable_tool or options.allow_effect or options.require_approval):
         parser.error('离线演示使用固定工具集')
     try:
         limits = Limits(iterations=options.max_iterations, tools=options.max_tools,
@@ -306,7 +307,8 @@ async def cli():
     try:
         agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model,
                            trace=trace, extra_tools=load_plugins(options.tool_plugin),
-                           disabled=options.disable_tool, allow_effects=options.allow_effect)
+                           disabled=options.disable_tool, allow_effects=options.allow_effect,
+                           require_approval=options.require_approval)
     except ValueError as exc:
         sessions.db.close()
         parser.error(str(exc))
@@ -324,6 +326,7 @@ async def cli():
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
         print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')
         print('/tools [工具名]   /bg 任务内容   /jobs   /result ID')
+        print('/approvals   /approve 编号   /deny 编号   /audit [任务ID]')
         def startup(automatic=False):
             message = manager.startup(manager.key(CLI),automatic)
             if message:
@@ -343,6 +346,8 @@ async def cli():
                         show('执行任务需要 --online。')
                     else:
                         show(manager.control(key,cmd,arg))
+                elif cmd in ('/approvals', '/approve', '/deny', '/audit'):
+                    show(manager.control(key, cmd, arg))
                 elif cmd == '/tools':
                     show(agent.loop.execute.describe(arg.strip()))
                 elif cmd == '/files':

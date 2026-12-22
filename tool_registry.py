@@ -1,6 +1,7 @@
 """Explicit, process-local registration for trusted Python tools."""
 
 from dataclasses import dataclass, replace
+import approvals
 import inspect
 import json
 import math
@@ -122,10 +123,11 @@ class CallContext:
     scale: float
     trace: object
     identifier: str
+    operation: str | None
 
 
 class ToolRegistry:
-    def __init__(self, tools, *, disabled=(), allow_effects=(), policies=None):
+    def __init__(self, tools, *, disabled=(), allow_effects=(), require_approval=(), policies=None):
         self.entries = {}
         for tool in tools:
             if tool.name in self.entries:
@@ -135,7 +137,10 @@ class ToolRegistry:
             self.entries[tool.name] = tool
         self.disabled = frozenset(disabled)
         self.granted = frozenset(allow_effects)
-        unknown = (self.disabled | self.granted) - self.entries.keys()
+        self.reviewed = frozenset(require_approval) | {
+            name for name, tool in self.entries.items() if tool.policy.side_effect
+        }
+        unknown = (self.disabled | self.granted | self.reviewed) - self.entries.keys()
         if unknown:
             raise ValueError('未知工具：' + ', '.join(sorted(unknown)))
         self.entries = MappingProxyType(self.entries)
@@ -147,10 +152,18 @@ class ToolRegistry:
             return False
         run = CURRENT_RUN.get()
         background = run and run.context_key != run.key
-        return not tool.policy.side_effect or (name in self.granted and not background)
+        if name in self.reviewed and (background or (run and run.key[0].channel != 'cli')):
+            return False
+        return not tool.policy.side_effect or name in self.granted
 
     def schemas(self):
-        return [tool.schema() for name, tool in self.entries.items() if self.allowed(name)]
+        run = CURRENT_RUN.get()
+        blocked = run and run.review_blocked
+        return [
+            tool.schema()
+            for name, tool in self.entries.items()
+            if self.allowed(name) and not (blocked and name in self.reviewed)
+        ]
 
     def describe(self, name=''):
         if name and name not in self.entries:
@@ -161,6 +174,8 @@ class ToolRegistry:
                 continue
             state = '已禁用' if key in self.disabled else '未授权' if not self.allowed(key) else '已启用'
             risk = '有副作用，仅前台' if tool.policy.side_effect else '只读'
+            if key in self.reviewed:
+                risk += '，逐次审批'
             lines.append(f'{key} · {state} · {risk} · {tool.description}')
             if name:
                 lines.extend(
@@ -169,13 +184,29 @@ class ToolRegistry:
         return '\n'.join(lines)
 
     async def dispatch(self, name, raw, context, invoke):
+        run = CURRENT_RUN.get()
+        op = context.operation
         if not self.allowed(name):
+            if run:
+                approvals.record(run, op, 'DENIED')
             return '工具失败：工具未开放。'
         tool = self.entries[name]
         try:
             params = tool.parse(raw)
         except (ValueError, TypeError, RecursionError):
+            if run:
+                approvals.record(run, op, 'INVALID')
             return '工具失败：参数不符合工具定义，请检查必填项、类型和额外字段。'
+        if name in self.reviewed:
+            if not run or not op:
+                return '工具失败：缺少本地审批通道，未执行。'
+            decision = await approvals.request(run, op, tool, params)
+            if decision != 'APPROVED':
+                return f'工具失败：审批未通过（{decision}），操作未执行，请勿重试。'
+        elif run:
+            approvals.record(run, op, 'AUTO')
+        if run:
+            run.start_tool(op, tool.policy)
         try:
             args = (context,) if tool.contextual else ()
             result = await invoke(tool.handler, *args, **params)

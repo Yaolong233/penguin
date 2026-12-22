@@ -85,7 +85,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
             agent = self.agent(('send', '{}'), extra_tools=[tool], allow_effects=allow)
             await agent.process(AgentRequest('前台', CLI))
             self.assertEqual('send' in self.requests[-1][1], bool(allow))
-            self.assertEqual(len(self.calls), len(allow))
+            self.assertEqual(self.calls, [])  # No interactive approval channel.
         manager = TaskManager(agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         key = manager.key(CLI)
@@ -93,7 +93,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(manager.jobs[task].worker, 2)
         self.assertNotIn('send', self.requests[-1][1])
         self.assertEqual(self.results(), ['工具失败：工具未开放。'])
-        self.assertEqual(self.calls, ['sent'])
+        self.assertEqual(self.calls, [])
 
     async def test_effect_error_stops_batch_and_blocks_retry(self):
         def send():
@@ -106,7 +106,9 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(manager.close)
         key = manager.key(CLI)
         manager.submit(key, 'send')
-        await manager.active[key].worker
+        code = await self.pending(manager, key)
+        manager.control(key, '/approve', code)
+        await asyncio.wait_for(manager.active[key].worker, 2)
         self.assertEqual(self.calls, [1])
         self.assertIn('UNKNOWN', manager.status(key))
         with self.assertRaisesRegex(ValueError, '未知'):
@@ -141,3 +143,116 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('工具失败', first)
         self.assertNotIn('private', first)
         self.assertNotIn('工具失败', second)
+
+    async def pending(self, manager, key):
+        async def wait():
+            while key in manager.active:
+                review = manager.active[key].review
+                if review and not review.response.done():
+                    return review.code
+                await asyncio.sleep(0)
+            self.fail('任务结束前未请求审批')
+
+        return await asyncio.wait_for(wait(), 2)
+
+    def launch(self, *args):
+        def send(text):
+            self.calls.append(text)
+            return 'ok'
+
+        tool = Tool('send', 'mock', send, {'text': 'string'}, ('text',))
+        agent = self.agent(*[('send', v) for v in args], extra_tools=[tool], allow_effects=['send'])
+        self.events = []
+        manager = TaskManager(agent, lambda _, text: self.events.append(text))
+        self.addAsyncCleanup(manager.close)
+        key = manager.key(CLI)
+        manager.submit(key, 'test')
+        return manager, key, manager.active[key].worker
+
+    async def test_approval_is_scoped_single_use_and_each_call_requires_review(self):
+        m, key, worker = self.launch('{"text":"first"}', '{"text":"second"}')
+        code = await self.pending(m, key)
+        self.assertEqual(self.calls, [])
+        self.assertIn('first', m.control(key, '/approvals'))
+        self.assertIn('WAITING_APPROVAL', m.status(key))
+        other = (CLI, self.store.create(CLI, 'other'))
+        for scope, token in [(other, code), (key, ''), (key, 'xxx')]:
+            with self.assertRaises(ValueError):
+                m.control(scope, '/approve', token)
+        m.control(key, '/approve', code)
+        with self.assertRaises(ValueError):
+            m.control(key, '/approve', code)
+        second = await self.pending(m, key)
+        self.assertNotEqual(code, second)
+        self.assertIn('second', m.control(key, '/approvals'))
+        with self.assertRaises(ValueError):
+            m.control(key, '/approve', code)
+        m.control(key, '/deny', second)
+        await asyncio.wait_for(worker, 2)
+        self.assertEqual(self.calls, ['first'])
+        audit = m.control(key, '/audit')
+        self.assertIn('APPROVED · SUCCEEDED', audit)
+        self.assertIn('REJECTED · SKIPPED', audit)
+        self.assertNotIn('first', audit)
+        self.assertNotIn(code, m.control(other, '/audit'))
+        self.assertNotIn(code, str(self.requests))
+
+    async def test_reject_blocks_remaining_sensitive_batch(self):
+        m, key, worker = self.launch('{"text":"a"}', '{"text":"b"}')
+        m.control(key, '/deny', await self.pending(m, key))
+        await asyncio.wait_for(worker, 2)
+        self.assertFalse(self.calls)
+        self.assertIn('BLOCKED', m.control(key, '/audit'))
+
+    async def test_cancel_during_review_never_starts_tool(self):
+        m, key, worker = self.launch('{"text":"a"}')
+        code = await self.pending(m, key)
+        m.control(key, '/pause')
+        await asyncio.wait_for(worker, 2)
+        self.assertIn('CANCELLED · CANCELLED', m.control(key, '/audit'))
+        self.assertNotIn('UNKNOWN', m.status(key))
+        m.control(key, '/continue')
+        new = await self.pending(m, key)
+        self.assertNotEqual(code, new)
+        with self.assertRaises(ValueError):
+            m.control(key, '/approve', code)
+        worker = m.active[key].worker
+        m.control(key, '/stop')
+        await asyncio.wait_for(worker, 2)
+        self.assertFalse(self.calls)
+
+    async def test_expiry_and_oversize_fail_closed(self):
+        with patch('approvals.TIMEOUT', 0.02):
+            m, key, worker = self.launch('{"text":"' + ('x' * 2100) + '"}', '{}', '{"text":"ok"}')
+            await asyncio.wait_for(worker, 2)
+        audit = m.control(key, '/audit')
+        for state in ('OVERSIZE', 'INVALID', 'EXPIRED'):
+            self.assertIn(state, audit)
+        self.assertFalse(self.calls)
+
+    async def test_steering_invalidates_even_just_approved_call(self):
+        m, key, worker = self.launch('{"text":"old"}')
+        m.control(key, '/approve', await self.pending(m, key))
+        m.control(key, '/steer', 'change')
+        await asyncio.sleep(0.02)
+        self.assertFalse(self.calls)
+        self.assertIn('SUPERSEDED', m.control(key, '/audit'))
+        if not worker.done():
+            m.control(key, '/stop')
+        await asyncio.wait_for(worker, 2)
+
+    async def test_sensitive_read_requires_approval(self):
+        (self.root / 'a.md').write_text('abc')
+        agent = self.agent(('read_file', '{"path":"a.md"}'), require_approval=['read_file'])
+        m = TaskManager(agent, lambda *_: None)
+        self.addAsyncCleanup(m.close)
+        key = m.key(CLI)
+        m.submit(key, 'read')
+        code = await self.pending(m, key)
+        m.control(key, '/approve', code)
+        await asyncio.wait_for(m.active[key].worker, 2)
+        self.assertIn('abc', self.results()[0])
+        job = m.background(key, 'read').split()[-1]
+        await asyncio.wait_for(m.jobs[job].worker, 2)
+        self.assertNotIn('read_file', self.requests[-1][1])
+        self.assertIn('DENIED', m.control(key, '/audit', job))

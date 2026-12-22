@@ -156,10 +156,10 @@ class AgentLoop:
                           for message in raw)
         return replace(result, exchanges=exchanges)
 
-    async def _execute(self, name, args, messages, budget, recall, identifier):
+    async def _execute(self, name, args, messages, budget, recall, identifier, op):
         if isinstance(self.execute, ToolRegistry):
             ctx = CallContext(recall, messages, self.tools, self.context.window,
-                              budget.input_scale, self.trace, identifier)
+                              budget.input_scale, self.trace, identifier, op)
             return await self.execute.dispatch(name, args, ctx, invoke)
         return await invoke(self.execute, name, args)
 
@@ -246,13 +246,17 @@ class AgentLoop:
                     self.trace(f'  第 {budget.iterations} 轮 · {name} → 循环保护阻止')
                 else:
                     budget.tools += 1
-                    if run:
+                    if run and not isinstance(self.execute, ToolRegistry):
                         run.start_tool(ops[index],ticket.policy)
-                    observation = await self._execute(name, args, messages, budget, recall, call['id'])
+                    observation = await self._execute(name, args, messages, budget, recall, call['id'],
+                                                      ops[index] if run else None)
                     failed = observation.startswith('工具失败')
                     failures += int(failed)
                     if run:
-                        run.record(ops[index], 'FAILED' if failed else 'SUCCEEDED', observation,
+                        state = 'FAILED' if failed else 'SUCCEEDED'
+                        if run.current_op is None:
+                            state = 'SKIPPED'
+                        run.record(ops[index], state, observation,
                                    f'{recall.key}:{len(raw)}')
                     ref, display = None, observation
                     if recall is not None:
@@ -265,7 +269,7 @@ class AgentLoop:
                         display += '\n[循环提醒] ' + warning
                         self.trace('  ' + warning)
                     state = '失败' if failed else '返回'
-                    self.trace(f'  第 {budget.iterations} 轮 · {name} {args[:160]} → {state} {len(observation)} 字符')
+                    self.trace(f'  第 {budget.iterations} 轮 · {name} → {state} {len(observation)} 字符')
                 if run and (reason or blocked):
                     run.record(ops[index], 'CANCELLED', observation)
                 raw.append(dict(role='tool', tool_call_id=call['id'], content=observation))

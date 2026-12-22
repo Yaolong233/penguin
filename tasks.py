@@ -1,5 +1,6 @@
 """One foreground run per session. Control messages bypass the execution lock."""
 
+import approvals
 import asyncio
 from dataclasses import asdict, dataclass
 import os
@@ -395,6 +396,8 @@ class TaskManager:
     def control(self, key, command, arg=''):
         arg = arg.strip()
         run = self.active.get(key)
+        if command in ('/approvals', '/approve', '/deny', '/audit'):
+            return approvals.control(self, key, command, arg)
         if command == '/bg':
             return self.background(key, arg)
         if command == '/jobs':

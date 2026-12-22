@@ -76,6 +76,8 @@ def initialize(db):
         id TEXT PRIMARY KEY, task TEXT NOT NULL, run TEXT NOT NULL, batch INTEGER NOT NULL,
         call_id TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL,
         result TEXT, model_text TEXT, ref TEXT);
+    CREATE TABLE IF NOT EXISTS tool_decisions(
+        op TEXT PRIMARY KEY, code TEXT, decision TEXT NOT NULL, created REAL NOT NULL, decided REAL);
     CREATE INDEX IF NOT EXISTS ops_by_task ON task_ops(task);
     """)
 
@@ -132,6 +134,9 @@ def recover(db, scope):
                 (final, cause, task, status, pid),
             ).rowcount
             if changed:
+                db.execute("""UPDATE tool_decisions SET decision='CANCELLED',decided=?
+                    WHERE decision='WAITING' AND op IN (SELECT id FROM task_ops WHERE task=?)""",
+                           (time.time(), task))
                 db.execute("UPDATE task_ops SET state='UNKNOWN' WHERE task=? AND state='RUNNING'", (task,))
                 db.execute("UPDATE task_ops SET state='CANCELLED' WHERE task=? AND state='PENDING'", (task,))
                 db.execute(
@@ -156,6 +161,8 @@ class Run:
         self.reason = None
         self.cancel_signal = asyncio.Event()
         self.current_op = None
+        self.review = None
+        self.review_blocked = False
         self.waiting = []
         self.redirected = False
         self.children = set()
@@ -201,6 +208,8 @@ class Run:
         with self.db:
             self.db.execute('INSERT INTO task_inputs VALUES (?,?,?,?)', (mid, self.task, received, text))
         self.waiting.append(text)
+        if self.review and not self.review.response.done():
+            self.review.response.set_result('SUPERSEDED')
         if redirect and self.model and self.phase == 'THINKING':
             self.redirected = True
             self.model.cancel()
