@@ -21,6 +21,9 @@ COMMANDS = {
     '/dismiss',
     '/accept',
     '/relearn',
+    '/consolidate',
+    '/merge',
+    '/sources',
 }
 CATEGORIES = ('偏好', '项目', '事实', '经验')
 MAX_TOKENS = 1000
@@ -107,6 +110,7 @@ class Entry:
     updated: float
     expires: float | None
     learned: bool = False
+    last_hit: float | None = None
 
     def describe(self):
         source = time.strftime('%Y-%m-%d', time.localtime(self.updated))
@@ -125,6 +129,9 @@ def payload(entries):
 
 class MemoryStore:
     def __init__(self, db, scope, *, learning=True):
+        import consolidation
+
+        consolidation.initialize(db)
         self.learning = learning
         self.db, self.scope = db, scope
         db.execute("""CREATE TABLE IF NOT EXISTS long_term_memory(
@@ -226,7 +233,8 @@ class MemoryStore:
     def entries(self):
         rows = self.db.execute(
             """SELECT m.id,m.kind,m.topic,m.value,m.session,m.updated,m.expires,
-                EXISTS(SELECT 1 FROM memory_learning l WHERE l.scope=m.scope AND l.id=m.id AND l.state='learned')
+                EXISTS(SELECT 1 FROM memory_learning l WHERE l.scope=m.scope AND l.id=m.id AND l.state='learned'),
+                (SELECT h.last_hit FROM memory_hits h WHERE h.scope=m.scope AND h.id=m.id)
                 FROM long_term_memory m
             WHERE scope=? ORDER BY updated DESC,rowid DESC""",
             (self.scope,),
@@ -254,7 +262,14 @@ class MemoryStore:
                         raise ValueError(
                             f'已有自动学习的偏好，原记录未变。请核对 /memory，再用 /update {old.id} 新内容'
                         )
-            result = self._write(session, kind, topic, value, uuid4().hex[:10], replace_id)
+            new_id = uuid4().hex[:10]
+            result = self._write(session, kind, topic, value, new_id, replace_id)
+            if replace_id:
+                self.db.execute(
+                    'UPDATE memory_sources SET owner=? WHERE scope=? AND owner=?',
+                    (new_id, self.scope, replace_id),
+                )
+                self.db.execute('DELETE FROM memory_hits WHERE scope=? AND id=?', (self.scope, replace_id))
             self.db.execute(
                 'DELETE FROM memory_proposals WHERE scope=? AND digest=?', (self.scope, fingerprint(value))
             )
@@ -424,6 +439,14 @@ class MemoryStore:
 
     def command(self, session, command, arg):
         arg = arg.strip()
+        if command in ('/consolidate', '/merge', '/sources'):
+            import consolidation
+
+            if command == '/merge':
+                return consolidation.merge(self, session, arg)
+            if command == '/sources':
+                return consolidation.sources(self, arg)
+            return consolidation.report(self, arg)
         if command in ('/candidates', '/accept', '/dismiss', '/relearn'):
             return self._review(session, command, arg)
         if command == '/remember':
@@ -435,6 +458,8 @@ class MemoryStore:
                 if not item:
                     raise ValueError('请用 /memory 核对本工作区的记忆 ID')
                 self.db.execute('DELETE FROM long_term_memory WHERE scope=? AND id=?', (self.scope, arg))
+                self.db.execute('DELETE FROM memory_sources WHERE scope=? AND owner=?', (self.scope, arg))
+                self.db.execute('DELETE FROM memory_hits WHERE scope=? AND id=?', (self.scope, arg))
                 self._ignore(item.value)
                 if item.kind == '偏好':
                     for topic in preferences.covered(item.topic, item.value):
@@ -463,6 +488,24 @@ class MemoryStore:
             raise ValueError('未知记忆命令')
         return '\n'.join(e.describe() for e in items) or '没有匹配的长期记忆。'
 
+    @staticmethod
+    def relevance(item, query, tokens):
+        topic = normalize(item.topic)
+        score = 10 * int(bool(topic and topic in query))
+        return score + 3 * len(tokens & terms(topic)) + len(tokens & terms(item.value))
+
+    def record_hits(self, items, question):
+        if not items or not self.learning:
+            return
+        query = normalize(question)
+        tokens = terms(query[:4096])
+        with self.db:
+            self.db.executemany(
+                """INSERT OR REPLACE INTO memory_hits
+                SELECT scope,id,? FROM long_term_memory WHERE scope=? AND id=?""",
+                [(time.time(), self.scope, e.id) for e in items if self.relevance(e, query, tokens)],
+            )
+
     def select(self, question, limit):
         if limit <= 0:
             return []
@@ -474,14 +517,15 @@ class MemoryStore:
         for item in self.entries():
             if item.expires and item.expires <= now:
                 continue
-            topic = normalize(item.topic)
-            score = 10 * int(bool(topic and topic in query))
-            score += 3 * len(tokens & terms(topic)) + len(tokens & terms(item.value))
+            score = self.relevance(item, query, tokens)
             if item.kind == '项目' and progress:
                 score += 2
             if score or item.kind == '偏好':
-                ranked.append((score, item))
-        ranked.sort(key=lambda pair: (pair[0], pair[1].updated), reverse=True)
+                # Keep direct matches eligible. Do not count default injection as renewed interest.
+                age = max(0, now - (item.last_hit or item.updated))
+                rank = score * (1 - min(0.25, age // (90 * 86400) * 0.1))
+                ranked.append((rank, item))
+        ranked.sort(key=lambda pair: (pair[0], pair[1].last_hit or pair[1].updated), reverse=True)
         selected = []
         defaults = 0
         for score, item in ranked:

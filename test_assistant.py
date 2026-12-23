@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sqlite3
 import threading
 from agent import AgentRequest, CLI, MessageSource
@@ -35,6 +36,23 @@ class Checks(unittest.TestCase):
     def agent(self, session, model=app.chat, **limits):
         return app.make_agent(session, self.ws, model, app.Limits(**limits), lambda _: None,
                               config_dir=self.root / "config")
+
+    def test_buffered_commands_survive_pipe_eof(self):
+        async def collect():
+            lines = []
+            async for line in app.console_lines():
+                lines.append(line)
+                # Let the reader receive EOF before consuming the next buffered command.
+                for _ in range(4):
+                    await asyncio.sleep(0)
+            return lines
+
+        reader, writer = os.pipe()
+        commands = ['/memory', '/consolidate 构建', '/quit']
+        with os.fdopen(reader, encoding='utf-8') as stream, patch('sys.stdin', stream):
+            with os.fdopen(writer, 'w', encoding='utf-8') as pipe:
+                pipe.write('\n'.join(commands) + '\n')
+            self.assertEqual(asyncio.run(collect()), commands)
 
     def test_range(self):
         self.assertEqual(self.ws.find_files('log'), 'log.md')

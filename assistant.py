@@ -27,6 +27,7 @@ from command_tool import command_tool
 from web_tools import web_tools
 from skills import SkillLibrary, skill_tool
 import mcp_client
+import consolidation
 from memory import COMMANDS as MEMORY_COMMANDS
 
 
@@ -222,17 +223,19 @@ async def console_lines():
             yield line.strip()
             await asyncio.sleep(0)
         return
+    # The transport can close stdin at EOF while complete commands are still buffered.
+    terminal, encoding = sys.stdin.isatty(), sys.stdin.encoding or 'utf-8'
     reader = asyncio.StreamReader(limit=4*1024*1024)
     transport,_ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader),sys.stdin)
     try:
         while True:
-            if sys.stdin.isatty():
+            if terminal:
                 print('你 › ',end='',flush=True)
             line = await reader.readline()
             if not line:
                 break
-            yield line.decode(sys.stdin.encoding or 'utf-8').strip()
+            yield line.decode(encoding).strip()
             await asyncio.sleep(0)
     finally:
         transport.close()
@@ -331,6 +334,14 @@ async def interactive(parser, options, limits, context, settings, servers):
         sessions.db.close()
         parser.error(str(exc))
     manager = TaskManager(agent,lambda key,text: show(text),on_result=show_usage)
+    review = None
+
+    async def review_memories(ids):
+        try:
+            show(await consolidation.synthesize(agent.memory, agent.loop, ids))
+        except (ValueError, sqlite3.Error) as exc:
+            show(f'整合建议未完成 · {exc}')
+
     try:
         if options.session is not None:
             name = options.session.strip()
@@ -348,6 +359,7 @@ async def interactive(parser, options, limits, context, settings, servers):
             for server in servers:
                 show(server.status())
         if agent.memory:
+            print('/consolidate [关键词]   /synthesize ID ID   /merge ID ID =最终内容   /sources ID')
             print('/remember [类别] 主题=内容   /memory [关键词]   /update ID 内容   /forget ID   /recall 问题')
             print(('偏好学习已开启' if agent.memory.learning else '偏好学习已暂停') +
                   ' · /candidates   /accept ID   /dismiss ID   /relearn 主题')
@@ -380,6 +392,13 @@ async def interactive(parser, options, limits, context, settings, servers):
                         show(manager.control(key,cmd,arg))
                 elif cmd in ('/approvals', '/approve', '/deny', '/audit'):
                     show(manager.control(key, cmd, arg))
+                elif cmd == '/synthesize':
+                    if not options.online or not agent.memory:
+                        show('模型分析需要 --online 并启用长期记忆。')
+                    elif review and not review.done():
+                        show('上一条整合建议仍在生成。')
+                    else:
+                        review = asyncio.create_task(review_memories(arg))
                 elif cmd in MEMORY_COMMANDS:
                     show(manager.control(key, cmd, arg))
                 elif cmd in ('/skill', '/skills'):
@@ -437,6 +456,9 @@ async def interactive(parser, options, limits, context, settings, servers):
     except (EOFError, KeyboardInterrupt):
         print()
     finally:
+        if review and not review.done():
+            review.cancel()
+            await asyncio.gather(review, return_exceptions=True)
         await manager.close()
         sessions.db.close()
 

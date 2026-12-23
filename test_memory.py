@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import consolidation
 import extraction
 from agent import AgentRequest, CLI, MessageSource, SessionManager
 from assistant import Workspace, make_agent
@@ -438,3 +439,115 @@ class Memories(unittest.IsolatedAsyncioTestCase):
             store.propose('main', [('项目', '企鹅', f'企鹅版本 {i}')])
         self.assertEqual(len(self.command('/candidates').splitlines()), 50)
         self.assertEqual(store.unseen(lines), lines)
+
+    def save_memory(self, text):
+        return self.command('/remember', text).split()[-1]
+
+    def test_local_consolidation_and_provenance(self):
+        a = self.save_memory('经验 构建=先清空缓存')
+        b = self.save_memory('经验 编译=先清空缓存')
+        self.assertIn('内容相同', self.command('/consolidate', '缓存'))
+        self.assertNotIn(a, self.command('/consolidate', '其他'))
+        other = self.start('other')
+        with self.assertRaises(ValueError):
+            other.control(self.key, '/merge', f'{a} {b}')
+        merged = self.command('/merge', f'{a} {b}').split()[-1]
+        c = self.save_memory('经验 调试=检查环境变量')
+        for args in (f'{merged} {c}', f'{a} {c} =bad', f'{c} {c}', f'{merged} {c} =密码=abc'):
+            with self.assertRaises(ValueError):
+                self.command('/merge', args)
+        self.assertEqual(len(self.agent.memory.entries()), 2)
+        self.assertIn(a, self.command('/sources', merged))
+        new = self.command('/merge', f'{merged} {c} =构建前检查配置并清理缓存').split()[-1]
+        self.assertEqual(len(self.agent.memory.entries()), 1)
+        self.assertNotIn('检查环境变量', self.command('/recall', '构建'))
+        self.assertFalse(self.agent.memory.unseen(['检查环境变量']))
+        updated = self.command('/update', new + ' 构建前核对配置').split()[-1]
+        history = self.start().control(self.key, '/sources', updated)
+        for mid in (a, b, c, merged):
+            self.assertIn(mid, history)
+        self.assertNotIn(a, other.control(self.key, '/sources', updated))
+        self.command('/forget', updated)
+        self.assertNotIn(a, self.command('/sources', updated))
+        self.assertEqual(
+            self.agent.sessions.db.execute('SELECT count(*) FROM memory_sources').fetchone()[0], 0
+        )
+
+    def test_conflict_report_and_resolution(self):
+        old = self.save_memory('项目 企鹅=仅支持本地')
+        self.agent.memory.propose('main', [('项目', '企鹅', '企鹅已支持在线问答。')])
+        candidate = self.command('/candidates').split()[0]
+        report = self.command('/consolidate')
+        self.assertIn('同主题候选', report)
+        self.assertIn(candidate, report)
+        self.assertIn('仅支持本地', self.command('/memory'))
+        with self.assertRaises(ValueError):
+            self.command('/merge', f'{old} {candidate} =')
+        self.assertIn(candidate, self.command('/candidates'))
+        new = self.command('/merge', f'{old} {candidate} =支持本地和在线问答').split()[-1]
+        self.assertIn('仅支持本地', self.command('/sources', new))
+        self.assertNotIn(candidate, self.command('/candidates'))
+        self.assertNotIn('仅支持本地', self.command('/memory'))
+        self.assertIn('支持本地和在线问答', self.command('/recall', '企鹅'))
+
+    def test_merge_preserves_expiry_and_rollback(self):
+        a = self.save_memory('事实 办公室=三楼 有效至 2999-01-01')
+        b = self.save_memory('事实 工位=三楼 有效至 2999-01-01')
+        c = self.save_memory('事实 地址=三楼')
+        d = self.save_memory('项目 进度=三楼')
+        for args in [f'{a} {b} =三楼', f'{a} {c} =三楼', f'{c} {d} =三楼']:
+            with self.assertRaises(ValueError):
+                self.command('/merge', args)
+        self.assertEqual(len(self.agent.memory.entries()), 4)
+        self.assertIn('已合并', self.command('/merge', f'{a} {b}'))
+        self.assertEqual(len(self.agent.memory.entries()), 3)
+
+    async def test_aging_counts_only_real_matches(self):
+        mid = self.save_memory('偏好 输出=简洁')
+        with self.agent.sessions.db as db:
+            db.execute('UPDATE long_term_memory SET updated=1')
+        self.command('/recall', '输出')
+        await self.agent.process(AgentRequest('今天天气', CLI))
+        self.assertIn(mid, self.command('/consolidate'))
+        self.assertIsNone(self.agent.memory.entries()[0].last_hit)
+        await self.agent.process(AgentRequest('输出格式', CLI))
+        self.assertNotIn(mid, self.command('/consolidate'))
+        self.assertTrue(self.agent.memory.entries()[0].last_hit)
+
+    async def test_llm_synthesis_is_scoped_read_only_and_stale_safe(self):
+        a = self.save_memory('经验 缓存=先清空缓存')
+        b = self.save_memory('经验 编译=再重新构建')
+        self.save_memory('项目 私密=不应发送')
+
+        async def model(messages, **opts):
+            self.sent.append((messages, opts))
+            obj = dict(relation='互补', reason='前后两步', value='清空缓存后重新构建')
+            return dict(finish_reason='stop', message=dict(content=json.dumps(obj)))
+
+        agent = self.start(model=model).agent
+        suggestion = await consolidation.synthesize(agent.memory, agent.loop, f'{a} {b}')
+        self.assertIn('清空缓存后重新构建', suggestion)
+        self.assertNotIn('不应发送', str(self.sent))
+        self.assertFalse(self.sent[0][1]['tools'])
+        self.assertNotIn('清空缓存后重新构建', self.command('/memory'))
+
+        async def stale(messages, **opts):
+            self.command('/forget', a)
+            return await model(messages, **opts)
+
+        agent.loop.model = stale
+        with self.assertRaisesRegex(ValueError, '版本已变化'):
+            await consolidation.synthesize(agent.memory, agent.loop, f'{a} {b}')
+
+    async def test_llm_conflict_cannot_pick_winner(self):
+        a = self.save_memory('事实 常住地=杭州')
+        b = self.save_memory('事实 居住地=成都')
+
+        async def model(messages, **opts):
+            obj = dict(relation='冲突', reason='城市不同', value='成都')
+            return dict(finish_reason='stop', message=dict(content=json.dumps(obj)))
+
+        agent = self.start(model=model).agent
+        with self.assertRaisesRegex(ValueError, '建议不可用'):
+            await consolidation.synthesize(agent.memory, agent.loop, f'{a} {b}')
+        self.assertEqual(len(self.agent.memory.entries()), 2)

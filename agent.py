@@ -319,9 +319,10 @@ class Agent:
                                        accepted=recall.pending if result.delivered else ())
                     if self.memory and source == CLI and reason == 'completed' and result.delivered:
                         try:
+                            self.memory.record_hits(context.memory.selected, request.content)
                             notice = self.memory.observe(name, question)
                         except (sqlite3.Error, ValueError):
-                            notice = '偏好学习失败，本轮回答已保存。'
+                            notice = '记忆维护失败，本轮回答已保存。'
                         if notice:
                             self.loop.trace(notice)
                         if self.extractor:
