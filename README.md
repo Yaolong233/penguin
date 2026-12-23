@@ -127,6 +127,24 @@ unset ASSISTANT_API_KEY
 
 工作目录限工作区内的非隐藏目录，禁止通过符号链接进入。子进程使用精简环境，不继承模型密钥。工作目录限制无法隔离程序运行权限，项目代码和 Git 配置仍可能访问其他文件或联网。超时、暂停和取消会尝试终止整个进程组，无法撤回已产生的更改，也无法保证停止自行脱离进程组的程序。中断后若执行结果未知，请先核对实际影响。
 
+### 网页读取和搜索
+
+配置好在线模型后运行 `./penguin --online --web`，可以说“读取 https://example.com/，概括正文并附上来源”。网页工具默认关闭，启用后仅供前台逐次审批使用。
+
+按网址读取无需搜索密钥。要搜索网页，启动前另行设置 [Brave Search API](https://api-dashboard.search.brave.com/documentation/services/web-search) 密钥。在 zsh 中可以这样操作。
+
+```zsh
+read -rs 'BRAVE_SEARCH_API_KEY?Brave Search API Key: '
+export BRAVE_SEARCH_API_KEY
+./penguin --online --web
+unset BRAVE_SEARCH_API_KEY
+```
+
+- `web_search` 把查询词发送给 Brave，默认返回 5 条带链接的搜索摘要，可能计费。摘要未经正文核实。
+- `web_fetch` 获取公开 HTTPS 域名的 HTML、纯文本或 Markdown，每页最多 8,000 字符。只允许 443 端口，拒绝非公网及保留地址，不自动跟随跳转。单次请求最多 15 秒，响应和解压后内容均限 2 MiB。无法执行网页脚本或登录。遇到跳转请提供最终网址。
+
+核对审批中的完整网址或搜索词，避免包含密钥、私有路径或敏感资料。工具不使用系统代理环境变量。若代理将域名解析到保留地址，请检查 DNS 设置。网页被标记为不可信资料，仍需警惕其中诱导执行命令、外发数据的内容。查询、网址和返回内容会写入本地任务记录，并可能发给模型服务。
+
 ### 可选的 DeepSeek Flash 联调
 
 运行 `.venv/bin/python test_deepseek.py` 会向 DeepSeek 官方接口发送测试请求，按实际用量计费。脚本读取 `DEEPSEEK_API_KEY`，未设置时在终端隐藏输入。普通单元测试不会调用外部模型。

@@ -24,6 +24,7 @@ from provider import chat, needs_quoted_history, Timeouts
 
 from file_tools import EXT, LIMIT as LIMIT, FileTools, backups, load
 from command_tool import command_tool
+from web_tools import web_tools
 
 
 BUILTINS = [
@@ -169,7 +170,7 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
         if 'read_file' in restricted:
             restricted.add('search_text')
     registry = ToolRegistry([*builtin_tools(workspace), *FileTools(workspace, sessions).tools(),
-                             command_tool(workspace.root), *extra_tools], disabled=disabled,
+                             command_tool(workspace.root), *web_tools(), *extra_tools], disabled=disabled,
                             allow_effects=allow_effects, require_approval=require_approval, policies=policies)
     loop = AgentLoop(model, registry, registry.schemas(), limits, trace, context, summary_model,
                      {**registry.policies, **(policies or {})})
@@ -252,7 +253,16 @@ async def cli():
     parser.add_argument('--disable-tool', action='append', default=[], help='禁用指定模型工具，可重复')
     parser.add_argument('--allow-effect', action='append', default=[], help='授权指定有副作用的前台工具，可重复')
     parser.add_argument('--require-approval', action='append', default=[], help='指定工具执行前逐次审批，可重复')
+    parser.add_argument('--web', action='store_true', help='开放公网网页读取，配置 Brave 密钥后同时开放搜索，逐次审批')
     options = parser.parse_args()
+    if options.web:
+        if not options.online:
+            parser.error('--web 需要 --online')
+        options.allow_effect.append('web_fetch')
+        if os.getenv('BRAVE_SEARCH_API_KEY'):
+            options.allow_effect.append('web_search')
+        else:
+            print('已开启网页读取。未配置 BRAVE_SEARCH_API_KEY，搜索未开启。')
     if options.demo and (options.tool_plugin or options.disable_tool or options.allow_effect or options.require_approval):
         parser.error('离线演示使用固定工具集')
     try:
