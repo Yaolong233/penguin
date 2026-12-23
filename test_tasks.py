@@ -503,3 +503,209 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         await self.m.close()
         self.open(self.busy)
         self.assertEqual(self.command('/result', task), '完成')
+
+    def second_manager(self):
+        sessions = SessionManager(self.root / 'db', self.ws)
+        self.addCleanup(sessions.db.close)
+        agent = make_agent(sessions, self.ws, self.busy, config_dir=self.root / 'none', trace=lambda _: None)
+        manager = TaskManager(agent, lambda *_: None)
+        self.addAsyncCleanup(manager.close)
+        return manager
+
+    async def test_session_selection_belongs_to_terminal(self):
+        self.open(self.busy)
+        other = self.second_manager()
+        other.sessions.create(CLI, 'study')
+        self.assertEqual(self.m.key(CLI), self.key)
+        self.assertEqual(self.second_manager().key(CLI)[1], 'study')
+        self.sessions.create(CLI, 'work')
+        self.assertEqual(other.key(CLI)[1], 'study')
+        self.assertEqual(self.second_manager().key(CLI)[1], 'work')
+
+    async def test_peer_does_not_hold_queue_or_leave_rejected_input(self):
+        self.open(self.busy)
+        other = self.second_manager()
+        self.m.submit(self.key, 'running')
+        await self.wait_for(self.signal)
+        self.command('/queue', 'next')
+        other.startup(self.key)
+        self.assertFalse(self.m.pending(self.key)[0][4])
+        with self.assertRaisesRegex(ValueError, '其他'):
+            other.submit(self.key, 'rejected')
+        for cmd, arg in [('/queue', 'clear'), ('/queue', 'resume'), ('/stop', 'all'), ('/pause', '')]:
+            with self.assertRaises(ValueError):
+                other.control(self.key, cmd, arg)
+        self.assertEqual(len(self.m.pending(self.key)), 1)
+        self.assertEqual(
+            self.db.execute('SELECT text FROM task_inputs').fetchall(), [('running',), ('next',)]
+        )
+        self.wait.set()
+        await self.settle()
+        self.assertEqual([r['content'] for r in self.sessions.recent(CLI)[::2]], ['running', 'next'])
+        other.submit(self.key, 'now available')
+        await other.active[self.key].worker
+
+    async def test_late_message_during_child_join_starts_next_turn(self):
+        from runtime import spawn_child
+
+        finished = asyncio.Event()
+
+        async def model(messages, **opts):
+            self.requests.append(messages.copy())
+            if len(self.requests) == 1:
+                spawn_child(self.wait.wait())
+                finished.set()
+            return answer()
+
+        self.open(model)
+        self.m.submit(self.key, 'first')
+        await self.wait_for(finished)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertIn('已排队', self.m.user_text(self.key, 'late'))
+        with self.assertRaises(ValueError):
+            self.command('/steer', 'too late')
+        self.wait.set()
+        await self.settle()
+        self.assertEqual(len(self.requests), 2)
+        self.assertNotIn('late', str(self.requests[0]))
+        self.assertIn('late', self.requests[1][-1]['content'])
+        self.assertEqual([m['content'] for m in self.sessions.recent(CLI)[::2]], ['first', 'late'])
+
+    async def test_required_child_failure_interrupts_and_optional_warns(self):
+        from runtime import spawn_child
+
+        async def fail():
+            raise ValueError('private detail')
+
+        async def model(messages, **opts):
+            if 'optional' in messages[-1]['content']:
+                spawn_child(fail(), required=False)
+            else:
+                spawn_child(fail())
+            return answer()
+
+        self.open(model)
+        self.m.submit(self.key, 'required')
+        await self.settle()
+        row = self.m.rows(self.key)[0]
+        self.assertEqual((row[1], row[3]), ('INTERRUPTED', 'CHILD_ERROR'))
+        self.assertFalse(self.sessions.recent(CLI))
+        self.m.submit(self.key, 'optional')
+        await self.settle()
+        self.assertEqual(self.m.rows(self.key)[0][1], 'COMPLETED')
+        self.assertIn('可选子任务', str(self.log))
+        self.assertNotIn('private detail', str(self.log))
+
+    async def test_injected_model_malformed_batch_never_planned(self):
+        async def model(messages, **opts):
+            if messages[-1]['role'] == 'tool':
+                return answer()
+            result = tools('find_files', 'find_files')
+            result['message']['tool_calls'][1]['function']['arguments'] = '{'
+            return result
+
+        self.open(model)
+        self.m.submit(self.key, 'broken')
+        await self.settle()
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM task_ops').fetchone()[0], 0)
+        self.assertFalse(self.sessions.recent(CLI))
+
+    async def test_child_timeout_cancels_work_and_does_not_commit(self):
+        from runtime import spawn_child
+
+        cleaned = asyncio.Event()
+
+        async def child():
+            try:
+                await self.wait.wait()
+            finally:
+                cleaned.set()
+
+        async def model(messages, **opts):
+            spawn_child(child())
+            return answer()
+
+        self.open(model, limits=Limits(seconds=0.15))
+        self.m.submit(self.key, 'timeout')
+        await self.settle()
+        self.assertTrue(cleaned.is_set())
+        self.assertEqual(self.m.rows(self.key)[0][3], 'CHILD_TIMEOUT')
+        self.assertEqual(self.sessions.recent(CLI), [])
+
+    async def test_pause_while_joining_cancels_children_and_resumes(self):
+        from runtime import spawn_child
+
+        cleaned = asyncio.Event()
+
+        async def child():
+            try:
+                self.signal.set()
+                await self.wait.wait()
+            finally:
+                cleaned.set()
+
+        async def model(messages, **opts):
+            if not self.signal.is_set():
+                spawn_child(child())
+            return answer()
+
+        self.open(model)
+        self.m.submit(self.key, 'join')
+        await self.wait_for(self.signal)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual(self.m.active[self.key].phase, 'FINALIZING')
+        self.command('/pause')
+        await self.settle()
+        self.assertTrue(cleaned.is_set())
+        self.assertEqual(self.m.rows(self.key)[0][1], 'PAUSED')
+        self.assertFalse(self.sessions.recent(CLI))
+        self.command('/continue')
+        await self.settle()
+        self.assertEqual(self.m.rows(self.key)[0][1], 'COMPLETED')
+
+    async def test_required_failure_stops_later_tool_calls(self):
+        from runtime import spawn_child
+
+        async def fail():
+            raise RuntimeError('private')
+
+        async def model(messages, **opts):
+            spawn_child(fail())
+            await asyncio.sleep(0)
+            return tools('find_files')
+
+        self.open(model)
+        self.m.submit(self.key, 'check')
+        await self.settle()
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM task_ops').fetchone()[0], 0)
+        self.assertEqual(self.m.rows(self.key)[0][3], 'CHILD_ERROR')
+
+    async def test_failed_claim_rolls_back_input_and_task(self):
+        import sqlite3
+
+        self.open(self.busy)
+        with self.db:
+            self.db.execute("""CREATE TRIGGER reject_run BEFORE INSERT ON task_runs
+                            BEGIN SELECT RAISE(ABORT,'test failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.m.submit(self.key, 'not accepted')
+        self.assertFalse(self.m.active)
+        self.assertFalse(self.m.rows(self.key))
+        self.assertFalse(self.db.execute('SELECT * FROM task_inputs').fetchall())
+
+    async def test_reset_rolls_back_history_boundary_if_archive_fails(self):
+        import sqlite3
+
+        self.open(self.busy)
+        self.wait.set()
+        self.m.submit(self.key, 'keep me')
+        await self.settle()
+        with self.db:
+            self.db.execute("""CREATE TRIGGER reject_archive BEFORE UPDATE OF kind ON tasks
+                            BEGIN SELECT RAISE(ABORT,'test failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.m.reset(self.key)
+        self.assertEqual(self.sessions.recent(CLI)[0]['content'], 'keep me')
+        self.assertEqual(self.m.rows(self.key)[0][1], 'COMPLETED')

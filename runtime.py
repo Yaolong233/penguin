@@ -25,14 +25,14 @@ def operation_id():
     return run.current_op if run else None
 
 
-def spawn_child(coro):
-    """Register a cooperative child with this foreground task."""
+def spawn_child(coro, *, required=True):
+    """Required children must finish successfully before the answer can be committed."""
     run = CURRENT_RUN.get()
-    if not run or run.requested:
+    if not run or run.requested or run.children_closed:
         coro.close()
         raise RuntimeError('没有可接收子任务的运行实例')
     child = asyncio.create_task(coro)
-    run.children.add(child)
+    run.children[child] = required
     return child
 
 
@@ -165,12 +165,53 @@ class Run:
         self.review_blocked = False
         self.waiting = []
         self.redirected = False
-        self.children = set()
+        self.consumed = ''
+        self.children = {}
+        self.children_closed = False
         self.started = time.monotonic()
+
+    @property
+    def accepting(self):
+        return not self.requested and not self.children_closed and self.phase != 'FINALIZING'
+
+    def _collect_children(self):
+        for child in list(self.children):
+            if not child.done():
+                continue
+            required = self.children.pop(child)
+            if child.cancelled() or child.exception() is not None:
+                if required:
+                    self.reason = 'CHILD_ERROR'
+                    raise RuntimeError('必要子任务未成功完成，任务已中断。')
+                self.manager.notify(self.key, f'[{self.task}] 可选子任务未成功完成。')
+
+    async def join_children(self):
+        while self.children:
+            timeout = None if self.limits.seconds is None else max(0, self.budget.remaining(True))
+            done, _ = await asyncio.wait(self.children, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            self.check()
+            if not done and self.children:
+                if any(self.children.values()):
+                    self.reason = 'CHILD_TIMEOUT'
+                    raise RuntimeError('等待必要子任务超时，任务已中断。')
+                self.manager.notify(self.key, f'[{self.task}] 可选子任务已超时，正在取消。')
+                await self.close_children()
+        self.children_closed = True
+
+    async def close_children(self):
+        self.children_closed = True
+        if self.children:
+            for child in self.children:
+                child.cancel()
+            await asyncio.gather(*self.children, return_exceptions=True)
+            self.children.clear()
 
     def check(self):
         if self.requested:
             raise asyncio.CancelledError()
+        # Stop at the next safe boundary, before planning another operation.
+        if self.children:
+            self._collect_children()
 
     def update(self):
         if self.budget:
@@ -218,6 +259,7 @@ class Run:
         self.check()
         for text in self.waiting:
             messages.append(dict(role='user', content=text))
+            self.consumed += '\n\n' + text
         self.waiting.clear()
         self.redirected = False
 
@@ -336,6 +378,8 @@ class Run:
         elif error:
             status = 'FAILED' if self.phase == 'PREPARING' else 'INTERRUPTED'
             reason = 'TOOL_ERROR' if self.current_op else 'MODEL_ERROR'
+            if self.reason in ('CHILD_ERROR', 'CHILD_TIMEOUT'):
+                status, reason = 'INTERRUPTED', self.reason
         else:
             status, reason = 'INTERRUPTED', 'SYSTEM_SHUTDOWN'
         with self.db:

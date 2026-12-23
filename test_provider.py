@@ -49,6 +49,8 @@ class Transport(unittest.IsolatedAsyncioTestCase):
 
     async def serve(self, request):
         self.requests.append((request.headers.get('Authorization'), await request.json()))
+        if hasattr(self, 'json_response'):
+            return web.json_response(self.json_response)
         response = web.StreamResponse(headers={'Content-Type': 'text/event-stream'})
         await response.prepare(request)
         self.started.set()
@@ -150,6 +152,33 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         result = await self.agent().process(AgentRequest('q', CLI))
         self.assertEqual(result.stop_reason, 'error')
         self.assertEqual(result.usage.tool_calls, 0)
+
+    async def test_json_bad_batch_fails_before_any_call(self):
+        good = dict(id='a', function=dict(name='find_files', arguments='{}'))
+        for bad in [dict(id='b', function=dict(name='find_files', arguments='{')),
+                    dict(id='b', function=dict(name='find_files', arguments='[]')),
+                    dict(id='b', function=dict(name='', arguments='{}')),
+                    dict(id='b', function=dict(name='find_files', arguments={})),
+                    dict(good, id='b', type='other'), good]:
+            choice = dict(finish_reason='tool_calls', message=dict(tool_calls=[good, bad]))
+            self.json_response = dict(choices=[choice])
+            agent = self.agent()
+            result = await agent.process(AgentRequest('q', CLI))
+            self.assertEqual(result.stop_reason, 'error')
+            self.assertEqual(result.usage.tool_calls, 0)
+            self.assertEqual(agent.sessions.recent(CLI), [])
+
+    async def test_json_requires_one_complete_choice(self):
+        call = dict(id='x', function=dict(name='find_files', arguments='{}'))
+        valid = dict(finish_reason='stop', message=dict(content='ok'))
+        for choices in ([], [valid, valid],
+                        [dict(finish_reason='stop', message=dict(tool_calls=[call]))],
+                        [dict(finish_reason='tool_calls', message=dict(content='partial'))]):
+            self.json_response = dict(choices=choices)
+            with self.assertRaises(ValueError):
+                await self.request()
+        self.json_response = dict(choices=[valid])
+        self.assertEqual((await self.request())['message']['content'], 'ok')
 
     async def test_connect_timeout(self):
         import aiohttp

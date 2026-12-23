@@ -96,7 +96,10 @@ class SessionManager:
     def __init__(self, path, workspace):
         self.root = str(workspace.root)
         self.db = sqlite3.connect(path)
+        self._selected = {}
         with self.db:
+            # Read the migration state under the same write lock as ALTER TABLE.
+            self.db.execute('BEGIN IMMEDIATE')
             self.db.execute('CREATE TABLE IF NOT EXISTS turns(root TEXT, name TEXT, q TEXT, a TEXT)')
             # Existing row IDs (including /reset boundaries) stay unchanged.
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(turns)')}
@@ -140,13 +143,19 @@ class SessionManager:
                                    (scope, session_id)).fetchone():
                 raise ValueError('当前来源下没有这个会话')
             return session_id
-        row = self.db.execute('SELECT name FROM sessions WHERE scope=? AND active=1',
-                              (scope,)).fetchone()
-        if row:
-            return row[0]
-        if 'main' in self.list_sessions(source):
-            return self.switch(source, 'main')
-        return self.create(source, 'main')
+        # The database stores a restart preference, not a live cursor shared by all terminals.
+        if scope not in self._selected:
+            row = self.db.execute('SELECT name FROM sessions WHERE scope=? AND active=1',
+                                  (scope,)).fetchone()
+            if not row:
+                with self.db:
+                    self.db.execute("INSERT OR IGNORE INTO sessions(scope,name) VALUES(?,'main')", (scope,))
+                    self.db.execute("""UPDATE sessions SET active=1 WHERE scope=? AND name='main'
+                        AND NOT EXISTS(SELECT 1 FROM sessions WHERE scope=? AND active=1)""", (scope, scope))
+                    row = self.db.execute('SELECT name FROM sessions WHERE scope=? AND active=1',
+                                          (scope,)).fetchone()
+            self._selected[scope] = row[0]
+        return self._selected[scope]
 
     def create(self, source, name=None):
         name = uuid4().hex[:10] if name is None else name.strip()
@@ -158,6 +167,7 @@ class SessionManager:
                                    (scope, name)).rowcount:
                 raise ValueError('该会话已存在，请用 /switch 切换')
             self._activate(scope, name)
+        self._selected[scope] = name
         return name
 
     def _activate(self, scope, name):
@@ -167,13 +177,18 @@ class SessionManager:
         self.resolve(source, name)
         with self.db:
             self._activate(self.scope(source), name)
+        self._selected[self.scope(source)] = name
         return name
 
     def reset(self, source):
         name = self.resolve(source)
         with self.db:
-            self.db.execute('''UPDATE sessions SET after_turn=(SELECT COALESCE(MAX(rowid),0)
-                               FROM turns) WHERE scope=? AND name=?''', (self.scope(source), name))
+            self.mark_reset(source, name)
+
+    def mark_reset(self, source, name):
+        # Caller owns the transaction, including any task archival.
+        self.db.execute('''UPDATE sessions SET after_turn=(SELECT COALESCE(MAX(rowid),0)
+                           FROM turns) WHERE scope=? AND name=?''', (self.scope(source), name))
 
     def history(self, source, session_id=None, *, full=False, limit=6, recall=None, after=0, turns=None):
         name = self.resolve(source, session_id)
@@ -310,13 +325,15 @@ class Agent:
                 self.loop.trace(context.describe(self.loop.tools))
                 recall.context = context
                 result = await self.loop.run(context.messages, budget, recall=recall, run=run)
-                if run and run.children:
-                    await asyncio.gather(*run.children,return_exceptions=True)
+                if run:
+                    # Close steering synchronously, before joining children yields control.
+                    run.at('FINALIZING')
+                    await run.join_children()
                 text, reason = result.text, result.stop_reason
                 if run:
                     run.check()
                 if budget.iterations:
-                    question = run.inputs() if run else request.content
+                    question = run.consumed if run else request.content
                     self.sessions.save(source, name, question,
                                        text, result.exchanges, commit=(lambda: run.completed(result)) if run else None,
                                        delivered=result.delivered, result_key=recall.key,

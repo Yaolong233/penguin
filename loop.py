@@ -6,6 +6,7 @@ import math
 
 from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
 from loop_guard import LoopGuard, DEFAULT
+from provider import validate_choice
 from runtime import REASONS
 from tool_registry import CallContext, ToolRegistry
 
@@ -204,17 +205,14 @@ class AgentLoop:
             if budget.remaining(True) <= 0:
                 reason = '时间'
                 break
-            msg = choice['message']
+            # Injected model callables may not use the built-in HTTP transport.
+            msg = validate_choice(choice)['message']
             calls = msg.get('tool_calls') or []
             if not calls:
                 if run and run.waiting:
                     messages.append(dict(role='assistant',content=self.answer(choice)))
                     continue
                 return Result(self.answer(choice))
-            if choice.get('finish_reason') not in ('stop', 'tool_calls'):
-                raise ValueError('模型回复未正常结束，已停止。')
-            if len(calls) > 5 or len({c['id'] for c in calls}) != len(calls):
-                raise ValueError('调用过多或 ID 重复')
             reply = dict(role='assistant', content=msg.get('content'), tool_calls=calls)
             if msg.get('reasoning_content'):
                 reply['reasoning_content'] = msg['reasoning_content']

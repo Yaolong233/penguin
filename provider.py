@@ -22,6 +22,47 @@ class Timeouts:
             raise ValueError('模型超时时间必须是有限正数')
 
 
+def _invalid_constant(value):
+    raise ValueError('工具参数包含非 JSON 数字')
+
+
+def validate_choice(choice):
+    """Check the entire response envelope before dispatch. Tool schemas remain per-call."""
+    if not isinstance(choice, dict) or not isinstance(choice.get('message'), dict):
+        raise ValueError('模型响应缺少消息')
+    msg = choice['message']
+    calls = msg.get('tool_calls')
+    if calls is None:
+        calls = []
+    if not isinstance(calls, list) or len(calls) > 5:
+        raise ValueError('工具调用列表无效或超过上限')
+    if choice.get('finish_reason') != ('tool_calls' if calls else 'stop'):
+        raise ValueError('模型回复未正常结束，已停止。')
+    content = msg.get('content')
+    if content is not None and not isinstance(content, str):
+        raise ValueError('模型消息正文无效')
+    if not calls and not (content and content.strip()):
+        raise ValueError('模型没有返回有效答案')
+    seen = set()
+    for call in calls:
+        if not isinstance(call, dict) or call.get('type', 'function') != 'function':
+            raise ValueError('不支持的工具调用类型')
+        identifier = call.get('id')
+        if not isinstance(identifier, str) or not identifier.strip() or identifier in seen:
+            raise ValueError('工具调用 ID 无效或重复')
+        seen.add(identifier)
+        fn = call.get('function')
+        if not isinstance(fn, dict) or not isinstance(fn.get('name'), str) or not fn['name'].strip():
+            raise ValueError('工具名称无效')
+        raw = fn.get('arguments')
+        try:
+            if not isinstance(raw, str) or not isinstance(json.loads(raw, parse_constant=_invalid_constant), dict):
+                raise ValueError
+        except (ValueError, RecursionError) as exc:
+            raise ValueError('工具参数必须是完整的 JSON 对象，整批未执行。') from exc
+    return choice
+
+
 class Completion:
     def __init__(self):
         self.text = []
@@ -77,15 +118,10 @@ class Completion:
         if self.calls:
             if self.finish != 'tool_calls' or sorted(self.calls) != list(range(len(self.calls))):
                 raise ValueError('模型工具调用未完整结束')
-            calls = [self.calls[i] for i in range(len(self.calls))]
-            for call in calls:
-                fn = call['function']
-                if not call['id'] or not fn['name'] or not isinstance(json.loads(fn['arguments']), dict):
-                    raise ValueError('工具调用不完整')
-            message['tool_calls'] = calls
+            message['tool_calls'] = [self.calls[i] for i in range(len(self.calls))]
             if self.reasoning:
                 message['reasoning_content'] = ''.join(self.reasoning)
-        return dict(message=message, finish_reason=self.finish, usage=self.usage)
+        return validate_choice(dict(message=message, finish_reason=self.finish, usage=self.usage))
 
 
 async def events(lines):
@@ -157,7 +193,12 @@ async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), mod
                     raise ValueError(f'模型请求失败，HTTP {response.status}')
                 if response.content_type == 'application/json':
                     data = await asyncio.wait_for(response.json(), remaining())
-                    return dict(data['choices'][0], usage=data.get('usage'))
+                    if not isinstance(data, dict) or 'error' in data:
+                        raise ValueError('模型服务返回错误')
+                    choices = data.get('choices')
+                    if not isinstance(choices, list) or len(choices) != 1:
+                        raise ValueError('需要一份完整的模型回复')
+                    return dict(validate_choice(choices[0]), usage=data.get('usage'))
                 stream = events(response.content)
                 completion = Completion()
                 while True:
