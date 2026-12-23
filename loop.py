@@ -79,6 +79,8 @@ class AgentLoop:
                 messages = await recall.compactor.prepare(self, recall.context, messages, suffix, budget)
                 if reason := budget.reason(before_model=True):
                     raise CapacityExceeded(reason)
+            if recall.context.memory.refresh():
+                messages = recall.context.render() + suffix
         if run:
             run.check()
             if run.waiting and not final:

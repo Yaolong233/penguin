@@ -11,6 +11,7 @@ from weakref import WeakValueDictionary
 from budget import ExecutionBudget, estimate_tokens
 from recall import ToolRecall
 from protection import Protection, initialize
+from memory import MAX_TOKENS, MemoryStore
 from compaction import Compactor, init_search, load_checkpoint
 
 
@@ -228,7 +229,8 @@ class SessionManager:
 
 
 class Agent:
-    def __init__(self, sessions, loop, builder, previews=None):
+    def __init__(self, sessions, loop, builder, previews=None, *, memory_enabled=True):
+        self.memory = MemoryStore(sessions.db, sessions.scope(CLI)) if memory_enabled else None
         self.previews = previews
         self.sessions = sessions
         self.loop = loop
@@ -263,6 +265,16 @@ class Agent:
             if evidence:
                 context.messages[:] = context.render()
                 context.sizes['会话证据'] = estimate_tokens(evidence)
+        if self.memory and request.source == CLI:
+            # Load only after reserving room for the question, history, evidence and response.
+            limit = MAX_TOKENS
+            if window:
+                used = estimate_tokens(dict(messages=context.messages, tools=self.loop.tools))
+                limit = int((window - min(4096, window // 5)) / 1.1) - used - 64
+            context.memory.attach(self.memory, request.content, limit)
+            if context.memory.selected:
+                context.messages[:] = context.render()
+                context.sizes['长期记忆'] = estimate_tokens(context.memory.data())
         if recall is not None:
             recall.compactor = Compactor(self.sessions.db, scope, name, previous, summary, history, turns,
                                          protection, evidence)

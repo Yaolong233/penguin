@@ -1,5 +1,5 @@
 """Build one stable system prefix and one ephemeral context per user turn."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import os
@@ -12,6 +12,7 @@ from agent import AgentRequest, CLI
 from budget import estimate_tokens
 from loop import invoke
 from skills import SkillTurn
+from memory import MemoryView
 
 
 SYSTEM = """你是个人助手 🐧（Penguin）。用用户的语言回答。涉及工作区事实时先查找并阅读相关文件，
@@ -83,6 +84,7 @@ class Context:
     sizes: dict[str, int]
     render: Callable[..., list[dict]]
     skills: SkillTurn | None = None
+    memory: MemoryView = field(default_factory=MemoryView)
 
     def describe(self, tools):
         parts = {**self.sizes, '工具定义': estimate_tokens(tools)}
@@ -102,7 +104,7 @@ class ContextBuilder:
             ContextProvider('环境', runtime),
             *providers,
         )
-        names = {'技能', '核心规则', '未完成任务', '历史', '历史摘要', '会话证据', '当前问题', '工具定义'}
+        names = {'长期记忆', '技能', '核心规则', '未完成任务', '历史', '历史摘要', '会话证据', '当前问题', '工具定义'}
         for provider in self.providers:
             if not provider.name or provider.name in names or provider.zone not in ('system', 'turn'):
                 raise ValueError('上下文来源名称重复、为空或区域无效')
@@ -140,12 +142,16 @@ class ContextBuilder:
         if summary:
             sizes['历史摘要'] = estimate_tokens(summary)
 
+        memory = MemoryView()
+
         def render(rows=history, state=summary, quotes=evidence):
             data = background.copy()
             if state:
                 data['历史摘要'] = state
             if quotes:
                 data['会话证据'] = quotes
+            if memory.selected:
+                data['长期记忆'] = memory.data()
             if self.quote_history and rows:
                 data['历史'] = rows
                 rows = []
@@ -155,4 +161,4 @@ class ContextBuilder:
             return [dict(role='system', content='\n\n'.join(system)),
                     *[dict(m) for m in rows], dict(role='user', content=current)]
 
-        return Context(render(), sizes, render, skills)
+        return Context(render(), sizes, render, skills, memory)

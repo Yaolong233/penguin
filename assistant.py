@@ -27,6 +27,7 @@ from command_tool import command_tool
 from web_tools import web_tools
 from skills import SkillLibrary, skill_tool
 import mcp_client
+from memory import COMMANDS as MEMORY_COMMANDS
 
 
 BUILTINS = [
@@ -159,7 +160,7 @@ def show_history(sessions, detail):
 
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
                *, config_dir=None, providers=(), previews=None, summary_model=None, policies=None,
-               extra_tools=(), disabled=(), allow_effects=(), require_approval=(), skills_enabled=True):
+               extra_tools=(), disabled=(), allow_effects=(), require_approval=(), skills_enabled=True, memory_enabled=True):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
     online = model is chat or (isinstance(model, partial) and model.func is chat)
@@ -179,7 +180,7 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
                             allow_effects=allow_effects, require_approval=require_approval, policies=policies)
     loop = AgentLoop(model, registry, registry.schemas(), limits, trace, context, summary_model,
                      {**registry.policies, **(policies or {})})
-    return Agent(sessions, loop, builder, previews)
+    return Agent(sessions, loop, builder, previews, memory_enabled=memory_enabled)
 
 
 async def ask(agent, question):
@@ -261,6 +262,7 @@ async def cli():
     parser.add_argument('--web', action='store_true', help='开放公网网页读取，配置 Brave 密钥后同时开放搜索，逐次审批')
     parser.add_argument('--mcp', help='可信本地 MCP 服务 JSON 配置的绝对路径')
     parser.add_argument('--no-skills', action='store_true', help='关闭技能目录、手动使用和模型自动选择')
+    parser.add_argument('--no-memory', action='store_true', help='本次关闭长期记忆读写，保留会话历史')
     options = parser.parse_args()
     if options.web:
         if not options.online:
@@ -319,7 +321,8 @@ async def interactive(parser, options, limits, context, settings, servers):
         agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model,
                            trace=trace, extra_tools=[*load_plugins(options.tool_plugin), *external],
                            disabled=options.disable_tool, allow_effects=options.allow_effect,
-                           require_approval=options.require_approval, skills_enabled=not options.no_skills)
+                           require_approval=options.require_approval, skills_enabled=not options.no_skills,
+                           memory_enabled=not options.no_memory)
     except ValueError as exc:
         sessions.db.close()
         parser.error(str(exc))
@@ -340,6 +343,8 @@ async def interactive(parser, options, limits, context, settings, servers):
             show('/mcp 查看服务状态。MCP 工具需要逐次审批。')
             for server in servers:
                 show(server.status())
+        if agent.memory:
+            print('/remember [类别] 主题=内容   /memory [关键词]   /update ID 内容   /forget ID   /recall 问题')
         if agent.builder.skills:
             print('/skills   /skill 名称 [任务]')
             for warning in agent.builder.skills.warnings:
@@ -366,6 +371,8 @@ async def interactive(parser, options, limits, context, settings, servers):
                     else:
                         show(manager.control(key,cmd,arg))
                 elif cmd in ('/approvals', '/approve', '/deny', '/audit'):
+                    show(manager.control(key, cmd, arg))
+                elif cmd in MEMORY_COMMANDS:
                     show(manager.control(key, cmd, arg))
                 elif cmd in ('/skill', '/skills'):
                     library = agent.builder.skills

@@ -4,10 +4,12 @@ import approvals
 import asyncio
 from dataclasses import asdict, dataclass
 import os
+import re
 import time
 from uuid import uuid4
 
-from agent import AgentRequest, MessageSource
+from agent import AgentRequest, MessageSource, CLI
+from memory import COMMANDS as MEMORY_COMMANDS
 from runtime import (
     Run,
     encode,
@@ -111,6 +113,9 @@ class TaskManager:
 
     def user_text(self, key, text, *, online=True, message_id=None):
         """Interpret direct user input before channel buffering or model dispatch."""
+        remember = re.fullmatch(r'(?:请|帮我)?记住[：:,，]\s*(.+)', text.strip())
+        if key[0] == CLI and remember:
+            return self.control(key, '/remember', remember[1])
         phrase = text.strip().rstrip('。！!').removeprefix('请').strip()
         command = next((cmd for cmd, phrases in CONTROL_PHRASES.items() if phrase in phrases), None)
         if phrase.rstrip('？?') in CONTROL_PHRASES['/status']:
@@ -395,6 +400,10 @@ class TaskManager:
 
     def control(self, key, command, arg=''):
         arg = arg.strip()
+        if command in MEMORY_COMMANDS:
+            if key[0] != CLI or not self.agent.memory:
+                raise ValueError('当前来源未启用长期记忆')
+            return self.agent.memory.command(key[1], command, arg)
         run = self.active.get(key)
         if command in ('/approvals', '/approve', '/deny', '/audit'):
             return approvals.control(self, key, command, arg)
