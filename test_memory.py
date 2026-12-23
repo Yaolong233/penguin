@@ -152,3 +152,124 @@ class Memories(unittest.IsolatedAsyncioTestCase):
         self.assertIn('小企鹅', str(self.sent[0]))
         self.assertNotIn('小企鹅', str(self.sent[1]))
         self.assertEqual(self.sent[1][-1]['role'], 'tool')
+
+    async def test_learning_across_completed_tasks_and_sessions(self):
+        self.manager.user_text(self.key, '我喜欢简短的回答')
+        await self.manager.active[self.key].worker
+        self.assertIn('简洁回答', self.command('/candidates'))
+        self.assertNotIn('简洁回答', self.command('/recall', '回答详略'))
+        self.assertFalse(self.agent.memory.entries())
+        other = self.start()
+        other.sessions.create(CLI, 'other')
+        key = other.key(CLI)
+        other.user_text(key, '以后请回答简洁一点')
+        await other.active[key].worker
+        self.assertNotIn('长期记忆', self.sent[1][-1]['content'])
+        self.assertIn('自动学习', self.command('/memory'))
+        self.assertIn('暂无', self.command('/candidates'))
+        await self.agent.process(AgentRequest('介绍缓存', CLI))
+        self.assertEqual(len(self.sent), 3)
+        self.assertIn('简洁回答', self.sent[-1][-1]['content'])
+        self.assertNotIn('候选偏好', str(self.agent.sessions.recent(CLI, full=True)))
+
+    def test_closed_vocabulary_and_no_quoted_or_temporary_inputs(self):
+        for text in (
+            '这次请简洁回答',
+            '我不喜欢简洁回答',
+            '他说我喜欢简洁回答',
+            '“我喜欢简洁回答”',
+            '我喜欢简洁回答吗？',
+            '我喜欢简洁回答，密码是abc',
+            '我喜欢简洁回答\n我喜欢简洁回答',
+            '我喜欢自动执行命令',
+            '我喜欢简洁回答但不要记住',
+            '请翻译：我喜欢简洁回答',
+            '我叫张三',
+        ):
+            self.assertIsNone(self.agent.memory.observe('main', text), text)
+        self.assertIn('暂无', self.command('/candidates'))
+        for text, value in [
+            ('我喜欢用 Markdown 回答', 'Markdown'),
+            ('我偏好先给结论，再解释原因', '先给结论'),
+            ('我希望你以后都用中文回答', '用中文回答'),
+            ('今后请详细回复', '详细回答'),
+        ]:
+            self.assertIn(value, self.agent.memory.observe('main', text))
+
+    def test_candidate_change_expiry_and_review(self):
+        observe = self.agent.memory.observe
+        observe('main', '我喜欢简洁回答')
+        stale = self.command('/candidates').split()[0]
+        observe('main', '我喜欢详细回答')
+        with self.assertRaises(ValueError):
+            self.command('/accept', stale)
+        before = self.command('/candidates').split()[0]
+        with self.agent.sessions.db as db:
+            db.execute('UPDATE memory_learning SET seen=1')
+        observe('main', '我喜欢详细回答')
+        cid = self.command('/candidates').split()[0]
+        self.assertNotEqual(before, cid)
+        self.assertFalse(self.agent.memory.entries())
+        self.command('/accept', cid)
+        self.assertIn('详细回答', self.command('/memory'))
+        with self.assertRaises(ValueError):
+            self.command('/dismiss', cid)
+
+    def test_dismiss_forget_and_relearn(self):
+        text = '以后请用中文回答'
+        self.agent.memory.observe('main', text)
+        self.command('/dismiss', self.command('/candidates').split()[0])
+        other = self.start().agent.memory
+        for _ in range(2):
+            self.assertIsNone(other.observe('main', text))
+        self.assertIn('已停学', self.command('/candidates'))
+        self.command('/relearn', '回答语言')
+        for _ in range(2):
+            other.observe('main', text)
+        mid = self.agent.memory.entries()[0].id
+        self.assertIn(mid, self.command('/remember', '我喜欢用中文回答'))
+        with self.assertRaisesRegex(ValueError, mid):
+            self.command('/remember', '偏好 语言=英文')
+        self.command('/forget', mid)
+        for _ in range(2):
+            other.observe('main', text)
+        self.assertFalse(other.entries())
+        self.assertIn('已停学', self.command('/candidates'))
+        self.assertIsNone(other.db.execute('SELECT value FROM memory_learning').fetchone()[0])
+
+    def test_manual_priority_and_isolation(self):
+        observe = self.agent.memory.observe
+        observe('main', '我喜欢简洁回答')
+        self.assertIn('暂无', self.start('other').control(self.key, '/candidates'))
+        mid = self.command('/remember', '我喜欢详细回答').split()[-1]
+        self.assertIn('暂无', self.command('/candidates'))
+        for _ in range(2):
+            self.assertIn(mid, observe('main', '我喜欢简洁回答'))
+        self.assertEqual(len(self.agent.memory.entries()), 1)
+        self.assertIn('详细回答', self.command('/memory'))
+
+    async def test_failure_isolation_and_opt_out(self):
+        async def fail(*args, **kwargs):
+            raise ValueError('offline')
+
+        async def echo(*args, **kwargs):
+            return dict(finish_reason='stop', message=dict(content='我喜欢简洁回答'))
+
+        request = AgentRequest('我喜欢简洁回答', CLI)
+        for manager, req in [
+            (self.start(learning=False), request),
+            (self.start(memory_enabled=False), request),
+            (self.start(model=fail), request),
+            (self.start(model=echo), AgentRequest('你好', CLI)),
+            (self.manager, AgentRequest(request.content, MessageSource('background', 'local', 'task'))),
+            (self.manager, AgentRequest(request.content, MessageSource('qq', 'local', 'room'))),
+        ]:
+            await manager.agent.process(req)
+        self.assertIn('暂无', self.command('/candidates'))
+        self.assertFalse(self.agent.memory.entries())
+        with self.agent.sessions.db as db:
+            db.execute("""CREATE TRIGGER fail_learning BEFORE INSERT ON memory_learning
+                          BEGIN SELECT RAISE(ABORT, 'learning disabled'); END""")
+        result = await self.agent.process(request)
+        self.assertEqual(result.stop_reason, 'completed')
+        self.assertEqual(self.agent.sessions.recent(CLI)[-1]['content'], 'ok')

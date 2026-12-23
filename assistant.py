@@ -160,7 +160,8 @@ def show_history(sessions, detail):
 
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
                *, config_dir=None, providers=(), previews=None, summary_model=None, policies=None,
-               extra_tools=(), disabled=(), allow_effects=(), require_approval=(), skills_enabled=True, memory_enabled=True):
+               extra_tools=(), disabled=(), allow_effects=(), require_approval=(), skills_enabled=True,
+               memory_enabled=True, learning=True):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
     online = model is chat or (isinstance(model, partial) and model.func is chat)
@@ -180,7 +181,7 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
                             allow_effects=allow_effects, require_approval=require_approval, policies=policies)
     loop = AgentLoop(model, registry, registry.schemas(), limits, trace, context, summary_model,
                      {**registry.policies, **(policies or {})})
-    return Agent(sessions, loop, builder, previews, memory_enabled=memory_enabled)
+    return Agent(sessions, loop, builder, previews, memory_enabled=memory_enabled, learning=learning)
 
 
 async def ask(agent, question):
@@ -262,6 +263,7 @@ async def cli():
     parser.add_argument('--web', action='store_true', help='开放公网网页读取，配置 Brave 密钥后同时开放搜索，逐次审批')
     parser.add_argument('--mcp', help='可信本地 MCP 服务 JSON 配置的绝对路径')
     parser.add_argument('--no-skills', action='store_true', help='关闭技能目录、手动使用和模型自动选择')
+    parser.add_argument('--no-learning', action='store_true', help='暂停自动学习，保留记忆召回和手动管理')
     parser.add_argument('--no-memory', action='store_true', help='本次关闭长期记忆读写，保留会话历史')
     options = parser.parse_args()
     if options.web:
@@ -322,7 +324,7 @@ async def interactive(parser, options, limits, context, settings, servers):
                            trace=trace, extra_tools=[*load_plugins(options.tool_plugin), *external],
                            disabled=options.disable_tool, allow_effects=options.allow_effect,
                            require_approval=options.require_approval, skills_enabled=not options.no_skills,
-                           memory_enabled=not options.no_memory)
+                           memory_enabled=not options.no_memory, learning=not options.no_learning)
     except ValueError as exc:
         sessions.db.close()
         parser.error(str(exc))
@@ -336,7 +338,7 @@ async def interactive(parser, options, limits, context, settings, servers):
                 sessions.create(CLI, name)
         show(f'🐧 Penguin · 工作区 {ws.root} · 会话 {sessions.resolve(CLI)}')
         print('/files [关键词]   /read 路径   /context   /summary   /constraints   /history [--full]   /new [名称]   /list   /switch 名称   /reset   /quit')
-        print('已启用模型。个人配置、运行环境、问题、会话历史、摘要和工具结果可发送到配置端点。' if options.online
+        print('已启用模型。个人配置、运行环境、问题、会话历史、摘要、召回的记忆和工具结果可发送到配置端点。' if options.online
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
         print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')
         if servers:
@@ -345,6 +347,8 @@ async def interactive(parser, options, limits, context, settings, servers):
                 show(server.status())
         if agent.memory:
             print('/remember [类别] 主题=内容   /memory [关键词]   /update ID 内容   /forget ID   /recall 问题')
+            print(('偏好学习已开启' if agent.memory.learning else '偏好学习已暂停') +
+                  ' · /candidates   /accept ID   /dismiss ID   /relearn 主题')
         if agent.builder.skills:
             print('/skills   /skill 名称 [任务]')
             for warning in agent.builder.skills.warnings:

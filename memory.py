@@ -1,4 +1,4 @@
-"""Explicit user memories shared across local CLI sessions of one workspace."""
+"""User memories shared across local CLI sessions of one workspace."""
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -8,8 +8,19 @@ import unicodedata
 from uuid import uuid4
 
 from budget import estimate_tokens
+import preferences
 
-COMMANDS = {'/remember', '/memory', '/update', '/forget', '/recall'}
+COMMANDS = {
+    '/remember',
+    '/memory',
+    '/update',
+    '/forget',
+    '/recall',
+    '/candidates',
+    '/dismiss',
+    '/accept',
+    '/relearn',
+}
 CATEGORIES = ('偏好', '项目', '事实', '经验')
 MAX_TOKENS = 1000
 MAX_ITEMS = 8
@@ -89,10 +100,13 @@ class Entry:
     session: str
     updated: float
     expires: float | None
+    learned: bool = False
 
     def describe(self):
         source = time.strftime('%Y-%m-%d', time.localtime(self.updated))
         flag = ' · 已过期' if self.expires and self.expires <= time.time() else ''
+        if self.learned:
+            flag += ' · 自动学习'
         return f'{self.id} · {self.kind} · {self.topic + " = " if self.topic else ""}{self.value} · {self.session} · {source}{flag}'
 
     def payload(self):
@@ -104,7 +118,8 @@ def payload(entries):
 
 
 class MemoryStore:
-    def __init__(self, db, scope):
+    def __init__(self, db, scope, *, learning=True):
+        self.learning = learning
         self.db, self.scope = db, scope
         db.execute("""CREATE TABLE IF NOT EXISTS long_term_memory(
             scope TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,topic TEXT NOT NULL,
@@ -112,15 +127,48 @@ class MemoryStore:
             topic_key TEXT NOT NULL, value_key TEXT NOT NULL,
             PRIMARY KEY(scope,id), UNIQUE(scope,kind,topic_key))""")
 
+        db.execute("""CREATE TABLE IF NOT EXISTS memory_learning(
+            scope TEXT NOT NULL,topic TEXT NOT NULL,state TEXT NOT NULL,
+            id TEXT,value TEXT,session TEXT,seen REAL,
+            PRIMARY KEY(scope,topic), UNIQUE(scope,id))""")
+
     def entries(self):
         rows = self.db.execute(
-            """SELECT id,kind,topic,value,session,updated,expires FROM long_term_memory
+            """SELECT m.id,m.kind,m.topic,m.value,m.session,m.updated,m.expires,
+                EXISTS(SELECT 1 FROM memory_learning l WHERE l.scope=m.scope AND l.id=m.id AND l.state='learned')
+                FROM long_term_memory m
             WHERE scope=? ORDER BY updated DESC,rowid DESC""",
             (self.scope,),
         )
         return [Entry(*row) for row in rows]
 
     def write(self, session, kind, topic, value, replace_id=None):
+        with self.db:
+            keys = preferences.covered(topic, value) if kind == '偏好' else set()
+            if keys:
+                self._prune()
+                for old in self.entries():
+                    if old.learned and old.topic in keys and old.id != replace_id:
+                        if not replace_id and (
+                            old.value == value or preferences.extract(value) == (old.topic, old.value)
+                        ):
+                            return '已记住，无需重复保存 · ' + old.id
+                        raise ValueError(
+                            f'已有自动学习的偏好，原记录未变。请核对 /memory，再用 /update {old.id} 新内容'
+                        )
+            result = self._write(session, kind, topic, value, uuid4().hex[:10], replace_id)
+            for key in keys:
+                self.db.execute(
+                    "DELETE FROM memory_learning WHERE scope=? AND topic=? AND state='pending'",
+                    (self.scope, key),
+                )
+            if replace_id:
+                self.db.execute(
+                    'DELETE FROM memory_learning WHERE scope=? AND id=?', (self.scope, replace_id)
+                )
+            return result
+
+    def _write(self, session, kind, topic, value, new_id, replace_id=None):
         if not normalize(value) or len(value) > 500 or len(topic) > 64 or not (topic + value).isprintable():
             raise ValueError('内容需要 1–500 个可显示字符，主题最多 64 个字符')
         if SECRET.search(normalize(topic + '=' + value)):
@@ -128,47 +176,159 @@ class MemoryStore:
         until = expiry(value)
         key = 'topic:' + normalize(topic) if topic else 'free:' + normalize(value)
         value_key = normalize(value)
-        new_id = uuid4().hex[:10]
-        with self.db:
-            if replace_id:
-                # The ID identifies the exact version the user saw. Roll back on conflict.
-                changed = self.db.execute(
-                    'DELETE FROM long_term_memory WHERE scope=? AND id=?', (self.scope, replace_id)
-                )
-                if not changed.rowcount:
-                    raise ValueError('该记忆已变化，请重新查看 /memory')
-            row = self.db.execute(
-                """INSERT INTO long_term_memory VALUES(?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT DO NOTHING""",
-                (self.scope, new_id, kind, topic, value, session, time.time(), until, key, value_key),
+        if replace_id:
+            # The ID identifies the exact version the user saw. Roll back on conflict.
+            changed = self.db.execute(
+                'DELETE FROM long_term_memory WHERE scope=? AND id=?', (self.scope, replace_id)
             )
-            if not row.rowcount:
-                conflict = self.db.execute(
-                    """SELECT id,value_key FROM long_term_memory
-                    WHERE scope=? AND kind=? AND topic_key=?""",
-                    (self.scope, kind, key),
-                ).fetchone()
-                if not replace_id and conflict and conflict[1] == value_key:
-                    return '已记住，无需重复保存 · ' + conflict[0]
-                if conflict:
-                    raise ValueError(
-                        f'存在冲突，原记录未变。请核对 /memory，再用 /update {conflict[0]} 新内容'
-                    )
-                raise ValueError('未能保存记忆，请重试')
+            if not changed.rowcount:
+                raise ValueError('该记忆已变化，请重新查看 /memory')
+        row = self.db.execute(
+            """INSERT INTO long_term_memory VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT DO NOTHING""",
+            (self.scope, new_id, kind, topic, value, session, time.time(), until, key, value_key),
+        )
+        if not row.rowcount:
+            conflict = self.db.execute(
+                """SELECT id,value_key FROM long_term_memory
+                WHERE scope=? AND kind=? AND topic_key=?""",
+                (self.scope, kind, key),
+            ).fetchone()
+            if not replace_id and conflict and conflict[1] == value_key:
+                return '已记住，无需重复保存 · ' + conflict[0]
+            if conflict:
+                raise ValueError(f'存在冲突，原记录未变。请核对 /memory，再用 /update {conflict[0]} 新内容')
+            raise ValueError('未能保存记忆，请重试')
         return ('已更新长期记忆 · ' if replace_id else '已记住 · ') + new_id
+
+    def _prune(self):
+        # Acquire SQLite's write lock before checking for a concurrent promotion or dismissal.
+        self.db.execute(
+            "DELETE FROM memory_learning WHERE scope=? AND state='pending' AND seen<=?",
+            (self.scope, time.time() - 30 * 86400),
+        )
+
+    def _block(self, topic):
+        self.db.execute(
+            """INSERT INTO memory_learning(scope,topic,state)
+                           VALUES(?,?,'blocked') ON CONFLICT(scope,topic) DO UPDATE SET
+                           state='blocked',id=NULL,value=NULL,session=NULL,seen=NULL""",
+            (self.scope, topic),
+        )
+
+    def _existing(self, topic):
+        return next(
+            (
+                e
+                for e in self.entries()
+                if e.kind == '偏好' and topic in preferences.covered(e.topic, e.value)
+            ),
+            None,
+        )
+
+    def _promote(self, session, topic, value, automatic):
+        mid = uuid4().hex[:10]
+        self._write(session, '偏好', topic, value, mid)
+        if automatic:
+            self.db.execute(
+                """UPDATE memory_learning SET state='learned',id=?,value=NULL,session=NULL,seen=NULL
+                            WHERE scope=? AND topic=?""",
+                (mid, self.scope, topic),
+            )
+        else:
+            self.db.execute('DELETE FROM memory_learning WHERE scope=? AND topic=?', (self.scope, topic))
+        label = '已自动记住' if automatic else '已确认偏好'
+        return f'{label} · {topic} = {value} · /forget {mid}'
+
+    def observe(self, session, text):
+        pair = preferences.extract(text) if self.learning else None
+        if not pair:
+            return
+        topic, value = pair
+        with self.db:
+            self._prune()
+            row = self.db.execute(
+                'SELECT state,value FROM memory_learning WHERE scope=? AND topic=?', (self.scope, topic)
+            ).fetchone()
+            if row and row[0] == 'blocked':
+                return
+            old = self._existing(topic)
+            if old:
+                if old.value != value and preferences.extract(old.value) != pair:
+                    return f'{topic}已有记录，未自动修改。请核对 /memory {old.id}，需要时用 /update {old.id} 新内容'
+                return
+            if row == ('pending', value):
+                return self._promote(session, topic, value, True)
+            cid = uuid4().hex[:10]
+            self.db.execute(
+                """INSERT INTO memory_learning VALUES(?,?,'pending',?,?,?,?)
+                ON CONFLICT(scope,topic) DO UPDATE SET id=excluded.id,value=excluded.value,
+                session=excluded.session,seen=excluded.seen,state='pending'""",
+                (self.scope, topic, cid, value, session, time.time()),
+            )
+            return f'候选偏好 · {topic} = {value} · 再次表达后自动保存，也可 /accept {cid} 或 /dismiss {cid}'
+
+    def _review(self, session, command, arg):
+        with self.db:
+            self._prune()
+            if command == '/candidates':
+                rows = self.db.execute(
+                    """SELECT topic,state,id,value,session FROM memory_learning
+                                  WHERE scope=? AND state!='learned' ORDER BY topic""",
+                    (self.scope,),
+                )
+                return (
+                    '\n'.join(
+                        f'{topic} · 已停学 · /relearn {topic}'
+                        if state == 'blocked'
+                        else f'{cid} · {topic} = {value} · {source}'
+                        for topic, state, cid, value, source in rows
+                    )
+                    or '暂无候选偏好。'
+                )
+            if command == '/relearn':
+                if not self.db.execute(
+                    "DELETE FROM memory_learning WHERE scope=? AND topic=? AND state='blocked'",
+                    (self.scope, arg),
+                ).rowcount:
+                    raise ValueError('请用 /candidates 核对已停学的主题')
+                return f'已允许重新学习 · {arg}'
+            row = self.db.execute(
+                "SELECT topic,value FROM memory_learning WHERE scope=? AND id=? AND state='pending'",
+                (self.scope, arg),
+            ).fetchone()
+            if not row:
+                raise ValueError('请用 /candidates 核对候选 ID')
+            topic, value = row
+            if command == '/dismiss':
+                self._block(topic)
+                return f'已忽略并停止学习 · {topic}'
+            if self._existing(topic):
+                raise ValueError('已有偏好，请用 /memory 核对')
+            return self._promote(session, topic, value, False)
 
     def command(self, session, command, arg):
         arg = arg.strip()
+        if command in ('/candidates', '/accept', '/dismiss', '/relearn'):
+            return self._review(session, command, arg)
         if command == '/remember':
             return self.write(session, *parse(arg))
         if command == '/forget':
             with self.db:
-                changed = self.db.execute(
-                    'DELETE FROM long_term_memory WHERE scope=? AND id=?', (self.scope, arg)
-                )
-            if not changed.rowcount:
-                raise ValueError('请用 /memory 核对本工作区的记忆 ID')
-            return '已从长期记忆删除。历史问答及已发送的内容不受影响。'
+                self._prune()
+                item = next((e for e in self.entries() if e.id == arg), None)
+                if not item:
+                    raise ValueError('请用 /memory 核对本工作区的记忆 ID')
+                self.db.execute('DELETE FROM long_term_memory WHERE scope=? AND id=?', (self.scope, arg))
+                if item.kind == '偏好':
+                    for topic in preferences.covered(item.topic, item.value):
+                        self._block(topic)
+            note = (
+                '对应主题已暂停学习，可用 /candidates 查看。'
+                if item.kind == '偏好' and preferences.covered(item.topic, item.value)
+                else ''
+            )
+            return '已从长期记忆删除。历史问答及已发送的内容不受影响。' + note
         if command == '/update':
             target, _, value = arg.partition(' ')
             item = next((e for e in self.entries() if e.id == target), None)

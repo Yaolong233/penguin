@@ -229,8 +229,8 @@ class SessionManager:
 
 
 class Agent:
-    def __init__(self, sessions, loop, builder, previews=None, *, memory_enabled=True):
-        self.memory = MemoryStore(sessions.db, sessions.scope(CLI)) if memory_enabled else None
+    def __init__(self, sessions, loop, builder, previews=None, *, memory_enabled=True, learning=True):
+        self.memory = MemoryStore(sessions.db, sessions.scope(CLI), learning=learning) if memory_enabled else None
         self.previews = previews
         self.sessions = sessions
         self.loop = loop
@@ -310,10 +310,18 @@ class Agent:
                 if run:
                     run.check()
                 if budget.iterations:
-                    self.sessions.save(source, name, run.inputs() if run else request.content,
+                    question = run.inputs() if run else request.content
+                    self.sessions.save(source, name, question,
                                        text, result.exchanges, commit=(lambda: run.completed(result)) if run else None,
                                        delivered=result.delivered, result_key=recall.key,
                                        accepted=recall.pending if result.delivered else ())
+                    if self.memory and source == CLI and reason == 'completed' and result.delivered:
+                        try:
+                            notice = self.memory.observe(name, question)
+                        except (sqlite3.Error, ValueError):
+                            notice = '偏好学习失败，本轮回答已保存。'
+                        if notice:
+                            self.loop.trace(notice)
                 elif run:
                     with run.db:
                         run.completed(result)
