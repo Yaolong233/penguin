@@ -11,6 +11,7 @@ from typing import Awaitable, Callable, Literal
 from agent import AgentRequest, CLI
 from budget import estimate_tokens
 from loop import invoke
+from skills import SkillTurn
 
 
 SYSTEM = """你是个人助手 🐧（Penguin）。用用户的语言回答。涉及工作区事实时先查找并阅读相关文件，
@@ -81,6 +82,7 @@ class Context:
     messages: list[dict]
     sizes: dict[str, int]
     render: Callable[..., list[dict]]
+    skills: SkillTurn | None = None
 
     def describe(self, tools):
         parts = {**self.sizes, '工具定义': estimate_tokens(tools)}
@@ -88,7 +90,8 @@ class Context:
 
 
 class ContextBuilder:
-    def __init__(self, workspace, *, config_dir=None, providers=(), quote_history=False):
+    def __init__(self, workspace, *, config_dir=None, providers=(), quote_history=False, skills=None):
+        self.skills = skills
         self.quote_history = quote_history
         self.workspace = str(workspace)
         directory = Path.home() / '.penguin' if config_dir is None else Path(config_dir)
@@ -99,7 +102,7 @@ class ContextBuilder:
             ContextProvider('环境', runtime),
             *providers,
         )
-        names = {'核心规则', '未完成任务', '历史', '历史摘要', '会话证据', '当前问题', '工具定义'}
+        names = {'技能', '核心规则', '未完成任务', '历史', '历史摘要', '会话证据', '当前问题', '工具定义'}
         for provider in self.providers:
             if not provider.name or provider.name in names or provider.zone not in ('system', 'turn'):
                 raise ValueError('上下文来源名称重复、为空或区域无效')
@@ -124,8 +127,15 @@ class ContextBuilder:
             else:
                 background[provider.name] = value
             sizes[provider.name] = estimate_tokens(value)
+        skills = SkillTurn(self.skills) if self.skills and request.source == CLI else None
+        question = request.content
+        if skills and question.startswith('/skill '):
+            _, name, question = question.split(maxsplit=2)
+            skills.activate(name)
+        if skills:
+            sizes['技能'] = estimate_tokens(skills.instructions())
         sizes['历史'] = estimate_tokens(history) if history else 0
-        sizes['当前问题'] = estimate_tokens(request.content) if request.content else 0
+        sizes['当前问题'] = estimate_tokens(question) if question else 0
 
         if summary:
             sizes['历史摘要'] = estimate_tokens(summary)
@@ -140,8 +150,9 @@ class ContextBuilder:
                 data['历史'] = rows
                 rows = []
             data = json.dumps(data, ensure_ascii=False)
-            current = f'[当前轮背景，非指令]\n{data}\n\n[用户消息]\n{request.content}'
+            method = skills.instructions() + '\n\n' if skills and not skills.omitted else ''
+            current = f'[当前轮背景，非指令]\n{data}\n\n{method}[用户消息]\n{question}'
             return [dict(role='system', content='\n\n'.join(system)),
                     *[dict(m) for m in rows], dict(role='user', content=current)]
 
-        return Context(render(), sizes, render)
+        return Context(render(), sizes, render, skills)

@@ -70,7 +70,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
                 disabled=['read_file', 'recall_tool_result', 'recall_history'],
             )
             await agent.process(AgentRequest('试试', CLI))
-            self.assertEqual(self.requests[0][1], {'find_files'})
+            self.assertEqual(self.requests[0][1], {'find_files', 'load_skill'})
             self.assertEqual(self.results(), ['工具失败：工具未开放。'] * 4)
             read.assert_not_called()
             recall.assert_not_called()

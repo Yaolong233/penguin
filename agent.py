@@ -247,6 +247,13 @@ class Agent:
         protection.filter_summary(summary, protection.old)
         evidence = []
         context = await self.builder.build(request, name, history, summary, evidence, recovery)
+        if window and context.skills and not context.skills.active:
+            # Preserve unread evidence before spending the last tokens on optional discovery.
+            base = estimate_tokens(dict(messages=context.messages, tools=self.loop.tools))
+            if base * 1.1 >= window:
+                context.skills.omitted = True
+                context.sizes.pop('技能', None)
+                context.messages[:] = context.render()
         if previous:
             available = protection.limit
             if window:

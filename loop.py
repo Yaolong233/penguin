@@ -63,6 +63,10 @@ class AgentLoop:
 
     async def request(self, messages, budget, final=False, recall=None, run=None):
         tools = [] if final else self.tools
+        if recall is not None:
+            skills = recall.context.skills
+            if not skills or skills.active or skills.omitted:
+                tools = [t for t in tools if t['function']['name'] != 'load_skill']
         if not final and (warning := budget.warning()):
             self.trace(warning)
             messages = [*messages, dict(role='user', content=warning)]

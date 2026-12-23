@@ -25,6 +25,7 @@ from provider import chat, needs_quoted_history, Timeouts
 from file_tools import EXT, LIMIT as LIMIT, FileTools, backups, load
 from command_tool import command_tool
 from web_tools import web_tools
+from skills import SkillLibrary, skill_tool
 import mcp_client
 
 
@@ -158,20 +159,23 @@ def show_history(sessions, detail):
 
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
                *, config_dir=None, providers=(), previews=None, summary_model=None, policies=None,
-               extra_tools=(), disabled=(), allow_effects=(), require_approval=()):
+               extra_tools=(), disabled=(), allow_effects=(), require_approval=(), skills_enabled=True):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
     online = model is chat or (isinstance(model, partial) and model.func is chat)
     if online and context.window is None and os.getenv('ASSISTANT_MODEL') == 'deepseek-flash':
         context = ContextBudget(1_000_000)
-    builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers,
-                             quote_history=online and needs_quoted_history())
     disabled, require_approval = set(disabled), set(require_approval)
+    if not skills_enabled:
+        disabled.add('load_skill')
+    skills = None if 'load_skill' in disabled else SkillLibrary(config_dir)
+    builder = ContextBuilder(workspace.root, config_dir=config_dir, providers=providers, skills=skills,
+                             quote_history=online and needs_quoted_history())
     for restricted in (disabled, require_approval):
         if 'read_file' in restricted:
             restricted.add('search_text')
     registry = ToolRegistry([*builtin_tools(workspace), *FileTools(workspace, sessions).tools(),
-                             command_tool(workspace.root), *web_tools(), *extra_tools], disabled=disabled,
+                             command_tool(workspace.root), *web_tools(), skill_tool(), *extra_tools], disabled=disabled,
                             allow_effects=allow_effects, require_approval=require_approval, policies=policies)
     loop = AgentLoop(model, registry, registry.schemas(), limits, trace, context, summary_model,
                      {**registry.policies, **(policies or {})})
@@ -256,6 +260,7 @@ async def cli():
     parser.add_argument('--require-approval', action='append', default=[], help='指定工具执行前逐次审批，可重复')
     parser.add_argument('--web', action='store_true', help='开放公网网页读取，配置 Brave 密钥后同时开放搜索，逐次审批')
     parser.add_argument('--mcp', help='可信本地 MCP 服务 JSON 配置的绝对路径')
+    parser.add_argument('--no-skills', action='store_true', help='关闭技能目录、手动使用和模型自动选择')
     options = parser.parse_args()
     if options.web:
         if not options.online:
@@ -284,7 +289,7 @@ async def cli():
             ws = Workspace(root)
             sessions = SessionManager(':memory:', ws)
             try:
-                agent = make_agent(sessions, ws, demo, limits, context=context, config_dir=root / '.penguin')
+                agent = make_agent(sessions, ws, demo, limits, context=context, config_dir=root / '.penguin',skills_enabled=False)
                 await ask(agent, '读书会什么时候开始？')
             finally:
                 sessions.db.close()
@@ -314,7 +319,7 @@ async def interactive(parser, options, limits, context, settings, servers):
         agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model,
                            trace=trace, extra_tools=[*load_plugins(options.tool_plugin), *external],
                            disabled=options.disable_tool, allow_effects=options.allow_effect,
-                           require_approval=options.require_approval)
+                           require_approval=options.require_approval, skills_enabled=not options.no_skills)
     except ValueError as exc:
         sessions.db.close()
         parser.error(str(exc))
@@ -335,6 +340,10 @@ async def interactive(parser, options, limits, context, settings, servers):
             show('/mcp 查看服务状态。MCP 工具需要逐次审批。')
             for server in servers:
                 show(server.status())
+        if agent.builder.skills:
+            print('/skills   /skill 名称 [任务]')
+            for warning in agent.builder.skills.warnings:
+                show(warning)
         print('/backups   /tools [工具名]   /bg 任务内容   /jobs   /result ID')
         print('/approvals   /approve 编号   /deny 编号   /audit [任务ID]')
         def startup(automatic=False):
@@ -358,6 +367,14 @@ async def interactive(parser, options, limits, context, settings, servers):
                         show(manager.control(key,cmd,arg))
                 elif cmd in ('/approvals', '/approve', '/deny', '/audit'):
                     show(manager.control(key, cmd, arg))
+                elif cmd in ('/skill', '/skills'):
+                    library = agent.builder.skills
+                    if not library:
+                        show('技能已关闭。')
+                    elif cmd == '/skills':
+                        show(library.describe())
+                    else:
+                        show(library.command(manager,key,arg,options.online))
                 elif cmd == '/backups':
                     show(backups(manager,key))
                 elif cmd == '/mcp':
