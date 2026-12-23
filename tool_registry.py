@@ -89,8 +89,14 @@ class Tool:
         except (TypeError, ValueError) as exc:
             raise ValueError(f'{self.name} 执行函数与参数定义不匹配') from exc
 
+    def available(self):
+        return True
+
     def schema(self):
         return schema(self.name, self.description, self.fields, self.required)
+
+    def describe_parameters(self):
+        return [f'  {k} ({v}) {"必填" if k in self.required else "可选"}' for k, v in self.fields.items()]
 
     def parse(self, raw):
         args = json.loads(raw, object_pairs_hook=unique_object)
@@ -156,7 +162,7 @@ class ToolRegistry:
 
     def allowed(self, name):
         tool = self.entries.get(name)
-        if not tool or name in self.disabled:
+        if not tool or name in self.disabled or not tool.available():
             return False
         run = CURRENT_RUN.get()
         background = run and run.context_key != run.key
@@ -181,14 +187,14 @@ class ToolRegistry:
             if name and name != key:
                 continue
             state = '已禁用' if key in self.disabled else '未授权' if not self.allowed(key) else '已启用'
+            if not tool.available():
+                state = '不可用'
             risk = '有副作用，仅前台' if tool.policy.side_effect else '只读'
             if key in self.reviewed:
                 risk += '，逐次审批'
             lines.append(f'{key} · {state} · {risk} · {tool.description}')
             if name:
-                lines.extend(
-                    f'  {k} ({v}) {"必填" if k in tool.required else "可选"}' for k, v in tool.fields.items()
-                )
+                lines.extend(tool.describe_parameters())
         return '\n'.join(lines)
 
     async def dispatch(self, name, raw, context, invoke):

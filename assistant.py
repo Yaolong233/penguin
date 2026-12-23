@@ -25,6 +25,7 @@ from provider import chat, needs_quoted_history, Timeouts
 from file_tools import EXT, LIMIT as LIMIT, FileTools, backups, load
 from command_tool import command_tool
 from web_tools import web_tools
+import mcp_client
 
 
 BUILTINS = [
@@ -254,6 +255,7 @@ async def cli():
     parser.add_argument('--allow-effect', action='append', default=[], help='授权指定有副作用的前台工具，可重复')
     parser.add_argument('--require-approval', action='append', default=[], help='指定工具执行前逐次审批，可重复')
     parser.add_argument('--web', action='store_true', help='开放公网网页读取，配置 Brave 密钥后同时开放搜索，逐次审批')
+    parser.add_argument('--mcp', help='可信本地 MCP 服务 JSON 配置的绝对路径')
     options = parser.parse_args()
     if options.web:
         if not options.online:
@@ -263,7 +265,7 @@ async def cli():
             options.allow_effect.append('web_search')
         else:
             print('已开启网页读取。未配置 BRAVE_SEARCH_API_KEY，搜索未开启。')
-    if options.demo and (options.tool_plugin or options.disable_tool or options.allow_effect or options.require_approval):
+    if options.demo and (options.mcp or options.tool_plugin or options.disable_tool or options.allow_effect or options.require_approval):
         parser.error('离线演示使用固定工具集')
     try:
         limits = Limits(iterations=options.max_iterations, tools=options.max_tools,
@@ -287,6 +289,17 @@ async def cli():
             finally:
                 sessions.db.close()
         return
+    try:
+        async with mcp_client.connect(options.mcp) as servers:
+            await interactive(parser, options, limits, context, settings, servers)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+async def interactive(parser, options, limits, context, settings, servers):
+    external = [tool for server in servers for tool in server.tools]
+    options.allow_effect.extend(tool.name for server in servers for tool in server.tools
+                                if tool.original in server.allow)
     ws = Workspace(options.workspace)
     path = Path(__file__).resolve().with_name('.sessions.sqlite3')
     sessions = SessionManager(path, ws)
@@ -299,7 +312,7 @@ async def cli():
 
     try:
         agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model,
-                           trace=trace, extra_tools=load_plugins(options.tool_plugin),
+                           trace=trace, extra_tools=[*load_plugins(options.tool_plugin), *external],
                            disabled=options.disable_tool, allow_effects=options.allow_effect,
                            require_approval=options.require_approval)
     except ValueError as exc:
@@ -318,6 +331,10 @@ async def cli():
         print('已启用模型。个人配置、运行环境、问题、会话历史、摘要和工具结果可发送到配置端点。' if options.online
               else '本地模式。启用自然语言问答请配置模型并添加 --online。')
         print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')
+        if servers:
+            show('/mcp 查看服务状态。MCP 工具需要逐次审批。')
+            for server in servers:
+                show(server.status())
         print('/backups   /tools [工具名]   /bg 任务内容   /jobs   /result ID')
         print('/approvals   /approve 编号   /deny 编号   /audit [任务ID]')
         def startup(automatic=False):
@@ -343,6 +360,8 @@ async def cli():
                     show(manager.control(key, cmd, arg))
                 elif cmd == '/backups':
                     show(backups(manager,key))
+                elif cmd == '/mcp':
+                    show('\n'.join(server.status() for server in servers) or '没有配置 MCP 服务。')
                 elif cmd == '/tools':
                     show(agent.loop.execute.describe(arg.strip()))
                 elif cmd == '/files':

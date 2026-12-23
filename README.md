@@ -84,6 +84,31 @@ unset ASSISTANT_API_KEY
 - 未指定策略的插件工具默认视为有副作用。用 `--allow-effect 工具名` 允许本地前台任务申请调用，每次执行前仍需批准。禁用优先于授权。
 - 上述启动参数均可重复。在线模式下工具定义、调用参数和结果可能发送给模型服务。
 
+### 接入本地 MCP 工具
+
+支持通过标准输入输出（stdio）启动本地服务。仅启用 MCP 时需要安装 JSON Schema 校验库。在虚拟环境中运行 `python -m pip install 'jsonschema>=4.23,<5'`，或在项目根目录运行 `uv pip install --python .venv/bin/python 'jsonschema>=4.23,<5'`。
+
+把配置保存在工作区以外的可信位置，例如 `~/.penguin/mcp.json`。下面假设你已安装一个提供 `lookup` 的本地服务，请将程序、参数和工具名替换为实际值。
+
+```json
+{
+  "mcpServers": {
+    "notes": {
+      "command": "/absolute/path/to/notes-server",
+      "args": [],
+      "allow": ["lookup"],
+      "timeout": 30
+    }
+  }
+}
+```
+
+- 先用 `./penguin --mcp "$HOME/.penguin/mcp.json"` 检查连接，无需调用模型。输入 `/mcp` 查看状态，`/tools` 查看工具名，`/tools mcp_notes__lookup` 查看参数。省略 `allow` 可以只发现工具。确认后将服务原始工具名加入 `allow`。
+- 用 `./penguin --online --mcp "$HOME/.penguin/mcp.json"` 开始问答。只有明确开放的工具会提供给模型。每次调用都需前台审批，`--disable-tool mcp_notes__lookup` 可禁用指定工具。超时默认 30 秒，允许 1 到 300 秒。断开或收到工具变更通知后，请重启企鹅重新发现。
+- 配置文件路径必须是绝对路径。服务以配置文件所在目录为工作目录，程序使用绝对路径或 PATH 中的名称。默认仅继承 HOME、PATH、LANG、TMPDIR，可通过服务配置的 `env` 对象显式提供其他字符串变量。避免把密钥放入命令行参数或提交配置文件。
+
+**只启动可信服务。** 加载配置就会启动程序，服务拥有当前用户权限。审批控制企鹅发出的工具调用，无法限制服务自身的行为。已开放的工具定义、调用参数和返回文本可能发送至模型。不同会话共享同一服务进程。取消会发送停止通知，无法保证服务已停止或撤销操作。结果未知时请核验实际影响。
+
 ### 审批工具调用
 
 要在模型读取文件前核对路径，可使用 `./penguin --online --require-approval read_file`。这也会要求内容搜索逐次审批，其他工具及历史记录仍按各自规则使用。所有需要审批的工具都禁止后台调用。
@@ -242,6 +267,7 @@ unset BRAVE_SEARCH_API_KEY
 | `/approvals` | 核对当前待审批请求 |
 | `/approve 编号`、`/deny 编号` | 单次批准或拒绝 |
 | `/audit [任务ID]` | 查看工具审批和执行结果 |
+| `/mcp` | 查看本地 MCP 服务连接和工具数量 |
 | `/tools [工具名]` | 查看工具列表或指定工具的参数和权限 |
 | `/files [关键词]` | 列出文件或按路径筛选 |
 | `/read 相对路径` | 读取文件开头的内容 |
