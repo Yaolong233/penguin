@@ -551,3 +551,24 @@ class Memories(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, '建议不可用'):
             await consolidation.synthesize(agent.memory, agent.loop, f'{a} {b}')
         self.assertEqual(len(self.agent.memory.entries()), 2)
+
+    async def test_semantic_hit_only_records_after_successful_cli_turn(self):
+        from embeddings import LocalEmbeddings
+
+        encoder = LocalEmbeddings('fake')
+        calls = []
+
+        async def request(texts):
+            calls.append(texts)
+            return [dict(index=i, embedding=[1, 0]) for i in range(len(texts))]
+
+        encoder.request = request
+        self.save_memory('事实 菜单=素食')
+        agent = self.start(encoder=encoder).agent
+        await agent.process(AgentRequest('午饭怎么安排', MessageSource('background', 'me', 'task')))
+        self.assertFalse(calls)
+        await agent.process(AgentRequest('午饭怎么安排', CLI))
+        self.assertIn('素食', self.sent[-1][-1]['content'])
+        self.assertNotIn('向量 1.00', self.sent[-1][-1]['content'])
+        self.assertTrue(self.agent.memory.entries()[0].last_hit)
+        self.assertEqual(len(calls), 1)

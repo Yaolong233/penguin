@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from budget import estimate_tokens
 import preferences
+import embeddings
 
 COMMANDS = {
     '/remember',
@@ -123,15 +124,60 @@ class Entry:
         return {'类别': self.kind, '主题': self.topic, '内容': self.value}
 
 
+# Small offline vocabulary. It only signals relevance, never infers a preference's polarity.
+CONCEPTS = (
+    ('简洁', '简短', '精简', '简明', '长话短说', '啰嗦', '冗长', '言简意赅'),
+    (
+        '回答方式',
+        '表达方式',
+        '平时喜欢',
+        '平时的方式',
+        '我的风格',
+        '沟通风格',
+        '回答详略',
+        '冗长',
+        '简洁回答',
+        '简短回答',
+        '详细回答',
+        '先给结论',
+    ),
+    ('常住地', '居住地', '住在', '住哪', '定居', '生活在哪'),
+    ('通勤', '上班路上', '上下班', '去公司', '去单位'),
+    ('编程语言', '开发语言', '写代码', '写程序'),
+    ('出行', '旅行', '旅游', '出差'),
+    ('开会', '会议', '例会'),
+    ('报错', '故障', '异常', '出错', '排错'),
+    ('文档', '说明书', '使用手册'),
+    ('备份', '留副本', '保留副本'),
+)
+
+
+def concepts_in(text):
+    return {i for i, phrases in enumerate(CONCEPTS) if any(p in text for p in phrases)}
+
+
+@dataclass(frozen=True)
+class Hit:
+    item: Entry
+    score: float
+    direct: bool
+    reason: str
+
+
+def preview(hits):
+    return '\n'.join(f'{h.item.describe()} · 匹配依据「{h.reason}」' for h in hits) or '没有匹配的长期记忆。'
+
+
 def payload(entries):
     return {'使用规则': NOTE, '条目': [e.payload() for e in entries]}
 
 
 class MemoryStore:
-    def __init__(self, db, scope, *, learning=True):
+    def __init__(self, db, scope, *, learning=True, encoder=None):
         import consolidation
 
         consolidation.initialize(db)
+        self.encoder = encoder
         self.learning = learning
         self.db, self.scope = db, scope
         db.execute("""CREATE TABLE IF NOT EXISTS long_term_memory(
@@ -140,6 +186,7 @@ class MemoryStore:
             topic_key TEXT NOT NULL, value_key TEXT NOT NULL,
             PRIMARY KEY(scope,id), UNIQUE(scope,kind,topic_key))""")
 
+        embeddings.initialize(db)
         db.execute("""CREATE TABLE IF NOT EXISTS memory_learning(
             scope TEXT NOT NULL,topic TEXT NOT NULL,state TEXT NOT NULL,
             id TEXT,value TEXT,session TEXT,seen REAL,
@@ -483,58 +530,92 @@ class MemoryStore:
                 if normalize(arg) in normalize(f'{e.id} {e.kind} {e.topic} {e.value}')
             ]
         elif command == '/recall':
-            items = self.select(arg, MAX_TOKENS)
+            return preview(self.rank(self.active(), arg, MAX_TOKENS, {}))
         else:
             raise ValueError('未知记忆命令')
         return '\n'.join(e.describe() for e in items) or '没有匹配的长期记忆。'
 
-    @staticmethod
-    def relevance(item, query, tokens):
-        topic = normalize(item.topic)
-        score = 10 * int(bool(topic and topic in query))
-        return score + 3 * len(tokens & terms(topic)) + len(tokens & terms(item.value))
-
-    def record_hits(self, items, question):
+    def record_hits(self, items):
         if not items or not self.learning:
             return
-        query = normalize(question)
-        tokens = terms(query[:4096])
         with self.db:
             self.db.executemany(
                 """INSERT OR REPLACE INTO memory_hits
-                SELECT scope,id,? FROM long_term_memory WHERE scope=? AND id=?""",
-                [(time.time(), self.scope, e.id) for e in items if self.relevance(e, query, tokens)],
+                SELECT scope,id,? FROM long_term_memory WHERE scope=? AND id=?
+                AND (expires IS NULL OR expires>?)""",
+                [(time.time(), self.scope, e.id, time.time()) for e in items],
             )
 
-    def select(self, question, limit):
+    def active(self):
+        now = time.time()
+        return [e for e in self.entries() if not e.expires or e.expires > now]
+
+    async def search(self, question, limit, trace, timeout=3):
         if limit <= 0:
             return []
-        query = normalize(question)
-        tokens = terms(query[:4096])
+        items = self.active()
+        similarities = {}
+        if self.encoder and items and question.strip():
+            similarities = await self.encoder.scores(self, question, items, timeout, trace)
+            # Re-read after yielding control. Never use stale versions or add new ones mid-turn.
+            original = {e.id for e in items}
+            items = [e for e in self.active() if e.id in original]
+        return self.rank(items, question, limit, similarities)
+
+    def select(self, question, limit):
+        return [hit.item for hit in self.rank(self.active(), question, limit, {})]
+
+    def rank(self, items, question, limit, similarities):
+        if limit <= 0:
+            return []
+        query = normalize(question)[:4096]
+        tokens = terms(query)
+        concepts = concepts_in(query)
         progress = bool(re.search('进度|进展|继续|做到哪|下一步', query))
         ranked = []
         now = time.time()
-        for item in self.entries():
-            if item.expires and item.expires <= now:
-                continue
-            score = self.relevance(item, query, tokens)
+        for item in items:
+            topic = normalize(item.topic)
+            score = 0
+            reasons = []
+            if topic and topic in query:
+                # Even after 25% aging, an exact topic outranks a non-topic match (at most 20).
+                score += 28
+                reasons.append('主题')
+            common = tokens & terms(topic)
+            body = tokens & terms(item.value)
+            if common or body:
+                score += min(7, 3 * len(common) + len(body))
+                reasons.append('关键词')
+            related = concepts & concepts_in(normalize(item.topic + ' ' + item.value))
+            if related:
+                score += min(5, 3 * len(related))
+                reasons.append('相关表达')
+            similarity = similarities.get(item.id)
+            if similarity is not None:
+                score += 6 * similarity
+                reasons.append(f'向量 {similarity:.2f}')
+            direct = bool(reasons)
             if item.kind == '项目' and progress:
                 score += 2
-            if score or item.kind == '偏好':
-                # Keep direct matches eligible. Do not count default injection as renewed interest.
-                age = max(0, now - (item.last_hit or item.updated))
-                rank = score * (1 - min(0.25, age // (90 * 86400) * 0.1))
-                ranked.append((rank, item))
-        ranked.sort(key=lambda pair: (pair[0], pair[1].last_hit or pair[1].updated), reverse=True)
+                reasons.append('项目进度')
+            if not score:
+                if item.kind != '偏好':
+                    continue
+                reasons.append('默认偏好')
+            age = max(0, now - (item.last_hit or item.updated))
+            weight = 1 - min(0.25, age // (90 * 86400) * 0.1)
+            ranked.append(Hit(item, score * weight, direct, '、'.join(reasons)))
+        ranked.sort(key=lambda h: (h.score, h.item.last_hit or h.item.updated), reverse=True)
         selected = []
         defaults = 0
-        for score, item in ranked:
-            if not score and defaults >= 3:
+        for hit in ranked:
+            if not hit.score and defaults >= 3:
                 continue
-            if estimate_tokens(payload([*selected, item])) > limit:
+            if estimate_tokens(payload([h.item for h in selected] + [hit.item])) > limit:
                 continue
-            selected.append(item)
-            defaults += int(not score)
+            selected.append(hit)
+            defaults += int(not hit.score)
             if len(selected) >= MAX_ITEMS:
                 break
         return selected
@@ -559,10 +640,17 @@ class MemoryView:
         self.store = None
         self.selected = []
         self.changed = False
+        self.matched = set()
 
-    def attach(self, store, question, limit):
+    async def attach(self, store, question, limit, trace, timeout):
         self.store = store
-        self.selected = store.select(question, min(MAX_TOKENS, limit))
+        hits = await store.search(question, min(MAX_TOKENS, limit), trace, timeout)
+        self.selected = [h.item for h in hits]
+        self.matched = {h.item.id for h in hits if h.direct}
+
+    def record_hits(self):
+        if self.store:
+            self.store.record_hits([e for e in self.selected if e.id in self.matched])
 
     def refresh(self):
         if self.selected:

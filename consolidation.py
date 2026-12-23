@@ -73,7 +73,7 @@ def report(store, keyword):
         if e.expires and e.expires <= now:
             add('已过期', e)
         elif now - (e.last_hit or e.updated) >= STALE:
-            add('至少 90 天未按关键词命中', e)
+            add('至少 90 天未直接命中', e)
         if len(issues) >= 20:
             break
     if not issues and len(active) <= 200:

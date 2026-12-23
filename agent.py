@@ -230,8 +230,11 @@ class SessionManager:
 
 
 class Agent:
-    def __init__(self, sessions, loop, builder, previews=None, *, memory_enabled=True, learning=True, llm_memory=False):
-        self.memory = MemoryStore(sessions.db, sessions.scope(CLI), learning=learning) if memory_enabled else None
+    def __init__(self, sessions, loop, builder, previews=None, *, memory_enabled=True,
+                 learning=True, llm_memory=False, encoder=None):
+        self.memory = None
+        if memory_enabled:
+            self.memory = MemoryStore(sessions.db, sessions.scope(CLI), learning=learning, encoder=encoder)
         self.extractor = Extractor(self.memory, loop) if llm_memory and self.memory and learning else None
         self.previews = previews
         self.sessions = sessions
@@ -239,7 +242,7 @@ class Agent:
         self.builder = builder
         self._locks = WeakValueDictionary()
 
-    async def build_context(self, request, name, recall=None, recovery=None):
+    async def build_context(self, request, name, recall=None, recovery=None, budget=None):
         scope = self.sessions.scope(request.source)
         previous, summary = load_checkpoint(self.sessions.db, scope, name)
         turns = []
@@ -273,7 +276,8 @@ class Agent:
             if window:
                 used = estimate_tokens(dict(messages=context.messages, tools=self.loop.tools))
                 limit = int((window - min(4096, window // 5)) / 1.1) - used - 64
-            context.memory.attach(self.memory, request.content, limit)
+            timeout = min(3, budget.remaining() / 4) if budget else 3
+            await context.memory.attach(self.memory, request.content, limit, self.loop.trace, timeout)
             if context.memory.selected:
                 context.messages[:] = context.render()
                 context.sizes['长期记忆'] = estimate_tokens(context.memory.data())
@@ -302,7 +306,7 @@ class Agent:
                     run.at('PREPARING')
                     with run.db:
                         run.db.execute('UPDATE task_runs SET result_key=? WHERE id=?',(recall.key,run.id))
-                context = await self.build_context(request, name, recall, run.snapshot() if run else None)
+                context = await self.build_context(request, name, recall, run.snapshot() if run else None, budget)
                 self.loop.trace(context.describe(self.loop.tools))
                 recall.context = context
                 result = await self.loop.run(context.messages, budget, recall=recall, run=run)
@@ -319,7 +323,7 @@ class Agent:
                                        accepted=recall.pending if result.delivered else ())
                     if self.memory and source == CLI and reason == 'completed' and result.delivered:
                         try:
-                            self.memory.record_hits(context.memory.selected, request.content)
+                            context.memory.record_hits()
                             notice = self.memory.observe(name, question)
                         except (sqlite3.Error, ValueError):
                             notice = '记忆维护失败，本轮回答已保存。'

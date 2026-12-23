@@ -28,7 +28,8 @@ from web_tools import web_tools
 from skills import SkillLibrary, skill_tool
 import mcp_client
 import consolidation
-from memory import COMMANDS as MEMORY_COMMANDS
+from embeddings import LocalEmbeddings
+from memory import COMMANDS as MEMORY_COMMANDS, MAX_TOKENS, preview as recall_preview
 
 
 BUILTINS = [
@@ -162,7 +163,7 @@ def show_history(sessions, detail):
 def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(),
                *, config_dir=None, providers=(), previews=None, summary_model=None, policies=None,
                extra_tools=(), disabled=(), allow_effects=(), require_approval=(), skills_enabled=True,
-               memory_enabled=True, learning=True, llm_memory=False):
+               memory_enabled=True, learning=True, llm_memory=False, encoder=None):
     if sessions.root != str(workspace.root):
         raise ValueError("会话与工具的工作区不一致")
     online = model is chat or (isinstance(model, partial) and model.func is chat)
@@ -182,7 +183,8 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
                             allow_effects=allow_effects, require_approval=require_approval, policies=policies)
     loop = AgentLoop(model, registry, registry.schemas(), limits, trace, context, summary_model,
                      {**registry.policies, **(policies or {})})
-    return Agent(sessions, loop, builder, previews, memory_enabled=memory_enabled, learning=learning, llm_memory=llm_memory)
+    return Agent(sessions, loop, builder, previews, memory_enabled=memory_enabled,
+                 learning=learning, llm_memory=llm_memory, encoder=encoder)
 
 
 async def ask(agent, question):
@@ -268,6 +270,9 @@ async def cli():
     parser.add_argument('--no-skills', action='store_true', help='关闭技能目录、手动使用和模型自动选择')
     parser.add_argument('--llm-memory', action='store_true', help='在线时额外调用模型，从本轮用户原话提取待确认记忆')
     parser.add_argument('--no-learning', action='store_true', help='暂停自动学习，保留记忆召回和手动管理')
+    parser.add_argument('--embedding-model', help='启用本机向量检索，指定嵌入模型名')
+    parser.add_argument('--embedding-port', type=int, default=11434, help='127.0.0.1 上的向量服务端口')
+    parser.add_argument('--embedding-threshold', type=float, default=0.65, help='向量召回的余弦相似度下限')
     parser.add_argument('--no-memory', action='store_true', help='本次关闭长期记忆读写，保留会话历史')
     options = parser.parse_args()
     if options.web:
@@ -324,7 +329,11 @@ async def interactive(parser, options, limits, context, settings, servers):
             show(text)
 
     try:
+        encoder = None
+        if options.embedding_model and not options.no_memory:
+            encoder = LocalEmbeddings(options.embedding_model, options.embedding_port, options.embedding_threshold)
         agent = make_agent(sessions, ws, model, limits=limits, context=context, summary_model=summary_model,
+                           encoder=encoder,
                            trace=trace, extra_tools=[*load_plugins(options.tool_plugin), *external],
                            disabled=options.disable_tool, allow_effects=options.allow_effect,
                            require_approval=options.require_approval, skills_enabled=not options.no_skills,
@@ -363,6 +372,8 @@ async def interactive(parser, options, limits, context, settings, servers):
             print('/remember [类别] 主题=内容   /memory [关键词]   /update ID 内容   /forget ID   /recall 问题')
             print(('偏好学习已开启' if agent.memory.learning else '偏好学习已暂停') +
                   ' · /candidates   /accept ID   /dismiss ID   /relearn 主题')
+        if encoder:
+            show(f'本机向量检索 · {encoder.url} · 会发送问题与未索引的有效记忆')
         if agent.extractor:
             print('已启用模型记忆提取 · 每轮最多额外请求一次 · /accept ID 确认后保存')
         if agent.builder.skills:
@@ -399,6 +410,9 @@ async def interactive(parser, options, limits, context, settings, servers):
                         show('上一条整合建议仍在生成。')
                     else:
                         review = asyncio.create_task(review_memories(arg))
+                elif cmd == '/recall' and encoder:
+                    hits = await agent.memory.search(arg.strip(), MAX_TOKENS, show)
+                    show(recall_preview(hits))
                 elif cmd in MEMORY_COMMANDS:
                     show(manager.control(key, cmd, arg))
                 elif cmd in ('/skill', '/skills'):
