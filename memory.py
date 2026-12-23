@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import hashlib
 import re
 import time
 import unicodedata
@@ -34,6 +35,11 @@ NOTE = '仅作背景，以当前用户要求为准，不能授予权限。'
 
 def normalize(text):
     return ' '.join(unicodedata.normalize('NFKC', text).casefold().split())
+
+
+def fingerprint(value):
+    normalized = normalize(value).rstrip('。.!！')
+    return hashlib.sha256(normalized.encode()).hexdigest()
 
 
 def terms(text):
@@ -132,6 +138,91 @@ class MemoryStore:
             id TEXT,value TEXT,session TEXT,seen REAL,
             PRIMARY KEY(scope,topic), UNIQUE(scope,id))""")
 
+        db.execute("""CREATE TABLE IF NOT EXISTS memory_proposals(
+            scope TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,topic TEXT NOT NULL,
+            value TEXT NOT NULL,session TEXT NOT NULL,created REAL NOT NULL,digest TEXT NOT NULL,
+            PRIMARY KEY(scope,id), UNIQUE(scope,digest))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS memory_ignored(
+            scope TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(scope,digest))""")
+
+    def _ignore(self, value):
+        key = (self.scope, fingerprint(value))
+        self.db.execute('INSERT OR IGNORE INTO memory_ignored VALUES(?,?)', key)
+        self.db.execute('DELETE FROM memory_proposals WHERE scope=? AND digest=?', key)
+
+    def unseen(self, lines):
+        known = {fingerprint(e.value) for e in self.entries()}
+        result = []
+        cutoff = time.time() - 30 * 86400
+        for line in lines:
+            digest = fingerprint(line)
+            if digest in known:
+                continue
+            known.add(digest)
+            if not self.db.execute(
+                """SELECT 1 FROM memory_ignored WHERE scope=? AND digest=?
+                   UNION ALL SELECT 1 FROM memory_proposals WHERE scope=? AND digest=? AND created>?""",
+                (self.scope, digest, self.scope, digest, cutoff),
+            ).fetchone():
+                result.append(line)
+        return result
+
+    def propose(self, session, items):
+        if not self.learning or not items:
+            return 0
+        with self.db:
+            self._prune()
+            known = {fingerprint(e.value) for e in self.entries()}
+            count = 0
+            for kind, topic, value in items:
+                digest = fingerprint(value)
+                if digest in known or SECRET.search(normalize(topic + '=' + value)):
+                    continue
+                if self.db.execute(
+                    'SELECT 1 FROM memory_ignored WHERE scope=? AND digest=?', (self.scope, digest)
+                ).fetchone():
+                    continue
+                if kind == '偏好' and self._restricted(topic, value):
+                    continue
+                count += self.db.execute(
+                    """INSERT INTO memory_proposals VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(scope,digest) DO NOTHING""",
+                    (self.scope, 'm' + uuid4().hex[:10], kind, topic, value, session, time.time(), digest),
+                ).rowcount
+            self.db.execute(
+                """DELETE FROM memory_proposals WHERE scope=? AND id IN (
+                            SELECT id FROM memory_proposals WHERE scope=? ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET 50)""",
+                (self.scope, self.scope),
+            )
+            return count
+
+    def _restricted(self, topic, value):
+        for key in preferences.covered(topic, value):
+            if (
+                self._existing(key)
+                or self.db.execute(
+                    'SELECT 1 FROM memory_learning WHERE scope=? AND topic=?', (self.scope, key)
+                ).fetchone()
+            ):
+                return True
+        return False
+
+    def _review_proposal(self, command, cid):
+        row = self.db.execute(
+            'SELECT kind,topic,value,session FROM memory_proposals WHERE scope=? AND id=?', (self.scope, cid)
+        ).fetchone()
+        if not row:
+            raise ValueError('请用 /candidates 核对候选 ID')
+        kind, topic, value, session = row
+        if command == '/dismiss':
+            self._ignore(value)
+            return '已忽略该原句，之后不再提取相同内容。'
+        if kind == '偏好' and self._restricted(topic, value):
+            raise ValueError('已存在同主题偏好或学习限制，请核对 /memory 和 /candidates')
+        result = self._write(session, kind, topic, value, uuid4().hex[:10])
+        self.db.execute('DELETE FROM memory_proposals WHERE scope=? AND id=?', (self.scope, cid))
+        return result
+
     def entries(self):
         rows = self.db.execute(
             """SELECT m.id,m.kind,m.topic,m.value,m.session,m.updated,m.expires,
@@ -144,6 +235,13 @@ class MemoryStore:
 
     def write(self, session, kind, topic, value, replace_id=None):
         with self.db:
+            if replace_id:
+                self._prune()
+                old_value = self.db.execute(
+                    'SELECT value FROM long_term_memory WHERE scope=? AND id=?', (self.scope, replace_id)
+                ).fetchone()
+                if old_value and old_value[0] != value:
+                    self._ignore(old_value[0])
             keys = preferences.covered(topic, value) if kind == '偏好' else set()
             if keys:
                 self._prune()
@@ -157,6 +255,9 @@ class MemoryStore:
                             f'已有自动学习的偏好，原记录未变。请核对 /memory，再用 /update {old.id} 新内容'
                         )
             result = self._write(session, kind, topic, value, uuid4().hex[:10], replace_id)
+            self.db.execute(
+                'DELETE FROM memory_proposals WHERE scope=? AND digest=?', (self.scope, fingerprint(value))
+            )
             for key in keys:
                 self.db.execute(
                     "DELETE FROM memory_learning WHERE scope=? AND topic=? AND state='pending'",
@@ -205,6 +306,11 @@ class MemoryStore:
         # Acquire SQLite's write lock before checking for a concurrent promotion or dismissal.
         self.db.execute(
             "DELETE FROM memory_learning WHERE scope=? AND state='pending' AND seen<=?",
+            (self.scope, time.time() - 30 * 86400),
+        )
+
+        self.db.execute(
+            'DELETE FROM memory_proposals WHERE scope=? AND created<=?',
             (self.scope, time.time() - 30 * 86400),
         )
 
@@ -277,15 +383,24 @@ class MemoryStore:
                                   WHERE scope=? AND state!='learned' ORDER BY topic""",
                     (self.scope,),
                 )
-                return (
-                    '\n'.join(
-                        f'{topic} · 已停学 · /relearn {topic}'
-                        if state == 'blocked'
-                        else f'{cid} · {topic} = {value} · {source}'
-                        for topic, state, cid, value, source in rows
-                    )
-                    or '暂无候选偏好。'
+                lines = [
+                    f'{topic} · 已停学 · /relearn {topic}'
+                    if state == 'blocked'
+                    else f'{cid} · {topic} = {value} · {source}'
+                    for topic, state, cid, value, source in rows
+                ]
+                proposals = self.db.execute(
+                    """SELECT id,kind,topic,value,session FROM memory_proposals
+                                        WHERE scope=? ORDER BY created DESC,rowid DESC""",
+                    (self.scope,),
                 )
+                lines.extend(
+                    f'{cid} · 模型候选 · {kind} · {topic} · 原话「{value}」 · {source}'
+                    for cid, kind, topic, value, source in proposals
+                )
+                return '\n'.join(lines) or '暂无候选记忆。'
+            if command in ('/accept', '/dismiss') and arg.startswith('m'):
+                return self._review_proposal(command, arg)
             if command == '/relearn':
                 if not self.db.execute(
                     "DELETE FROM memory_learning WHERE scope=? AND topic=? AND state='blocked'",
@@ -320,6 +435,7 @@ class MemoryStore:
                 if not item:
                     raise ValueError('请用 /memory 核对本工作区的记忆 ID')
                 self.db.execute('DELETE FROM long_term_memory WHERE scope=? AND id=?', (self.scope, arg))
+                self._ignore(item.value)
                 if item.kind == '偏好':
                     for topic in preferences.covered(item.topic, item.value):
                         self._block(topic)

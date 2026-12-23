@@ -11,6 +11,7 @@ from weakref import WeakValueDictionary
 from budget import ExecutionBudget, estimate_tokens
 from recall import ToolRecall
 from protection import Protection, initialize
+from extraction import Extractor
 from memory import MAX_TOKENS, MemoryStore
 from compaction import Compactor, init_search, load_checkpoint
 
@@ -229,8 +230,9 @@ class SessionManager:
 
 
 class Agent:
-    def __init__(self, sessions, loop, builder, previews=None, *, memory_enabled=True, learning=True):
+    def __init__(self, sessions, loop, builder, previews=None, *, memory_enabled=True, learning=True, llm_memory=False):
         self.memory = MemoryStore(sessions.db, sessions.scope(CLI), learning=learning) if memory_enabled else None
+        self.extractor = Extractor(self.memory, loop) if llm_memory and self.memory and learning else None
         self.previews = previews
         self.sessions = sessions
         self.loop = loop
@@ -322,6 +324,8 @@ class Agent:
                             notice = '偏好学习失败，本轮回答已保存。'
                         if notice:
                             self.loop.trace(notice)
+                        if self.extractor:
+                            self.extractor.submit(name, question, budget)
                 elif run:
                     with run.db:
                         run.completed(result)

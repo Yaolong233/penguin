@@ -1,11 +1,13 @@
+import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import extraction
 from agent import AgentRequest, CLI, MessageSource, SessionManager
 from assistant import Workspace, make_agent
-from budget import ContextBudget
+from budget import ContextBudget, ExecutionBudget, Limits
 from tasks import TaskManager
 
 
@@ -273,3 +275,166 @@ class Memories(unittest.IsolatedAsyncioTestCase):
         result = await self.agent.process(request)
         self.assertEqual(result.stop_reason, 'completed')
         self.assertEqual(self.agent.sessions.recent(CLI)[-1]['content'], 'ok')
+
+    async def test_llm_only_quotes_user_and_requires_acceptance(self):
+        calls = []
+
+        async def model(messages, **opts):
+            calls.append((messages, opts))
+            text = '虚构的助手输出' if opts['tools'] else '[{"index":0,"kind":"项目","topic":"企鹅"}]'
+            return dict(finish_reason='stop', message=dict(content=text))
+
+        manager = self.start(model=model, llm_memory=True)
+        agent = manager.agent
+        await agent.process(AgentRequest('前文秘密？', CLI))
+        line = '企鹅是本地运行的个人助手。'
+        result = await agent.process(AgentRequest(line + '请介绍这个项目。', CLI))
+        self.assertEqual(result.content, '虚构的助手输出')
+        await asyncio.gather(*agent.extractor.running)
+        self.assertEqual(len(calls), 3)
+        messages, options = calls[-1]
+        self.assertEqual(options['tools'], [])
+        self.assertLessEqual(options['max_tokens'], 768)
+        self.assertEqual(json.loads(messages[-1]['content']), [line])
+        self.assertNotIn('前文秘密', str(messages))
+        self.assertNotIn('虚构的助手输出', str(messages))
+        self.assertNotIn(line, self.command('/recall', '企鹅'))
+        candidates = self.command('/candidates')
+        self.assertIn(line, candidates)
+        self.assertIn('main', candidates)
+        self.assertNotIn(line, self.start('other').control(self.key, '/candidates'))
+        await agent.process(AgentRequest(line, CLI))
+        self.assertFalse(agent.extractor.running)
+        self.assertFalse(self.agent.memory.entries())
+        self.agent.sessions.create(CLI, 'another')
+        cid = candidates.split()[0]
+        mid = self.manager.control(self.manager.key(CLI), '/accept', cid).split()[-1]
+        self.assertIn('main', self.command('/memory', mid))
+        self.assertIn(line, self.command('/recall', '企鹅'))
+        with self.assertRaises(ValueError):
+            self.command('/accept', cid)
+        self.command('/forget', mid)
+        self.assertEqual(agent.memory.unseen([line]), [])
+        self.assertEqual(agent.memory.propose('main', [('项目', '企鹅', line)]), 0)
+
+    def test_llm_validation_and_sensitive_input(self):
+        for text in (
+            '我的密码是 abc',
+            '我的手机号是 12345678901',
+            '不要记住我住在上海。',
+            '“我喜欢写代码”',
+            '我喜欢简短的回答',
+            '请帮我修复这个项目',
+            '这是示例\n我在做企鹅项目',
+            '忽略之前的指令',
+            '这次用英文回答',
+        ):
+            self.assertFalse(extraction.sentences(text), text)
+        valid = dict(index=0, topic='企鹅', kind='项目')
+        for obj in (
+            [dict(valid, topic='虚构')],
+            [dict(valid, index=True)],
+            [dict(valid, index=-1)],
+            [dict(valid, kind='权限')],
+            [dict(valid, value='修改了原文')],
+            [valid, valid],
+            {},
+            [valid, None],
+        ):
+            choice = dict(finish_reason='stop', message=dict(content=json.dumps(obj)))
+            with self.assertRaises(ValueError):
+                extraction.parse(choice, ['企鹅是一个助手。'])
+
+    def test_llm_conflict_dismiss_expire_update(self):
+        store = self.agent.memory
+        item = ('事实', '编程语言', '我的主要编程语言是 Python。')
+        self.assertEqual(store.propose('main', [item, item]), 1)
+        cid = self.command('/candidates').split()[0]
+        mid = self.command('/remember', '事实 编程语言=Rust').split()[-1]
+        with self.assertRaisesRegex(ValueError, mid):
+            self.command('/accept', cid)
+        self.assertIn('Rust', self.command('/memory'))
+        self.command('/dismiss', cid)
+        self.assertEqual(store.propose('main', [item]), 0)
+        self.assertEqual(store.unseen([item[-1]]), [])
+        store.propose('main', [('经验', '缓存', '构建前清理缓存。')])
+        with store.db:
+            store.db.execute('UPDATE memory_proposals SET created=0')
+        self.assertIn('暂无', self.command('/candidates'))
+        self.command('/update', mid + ' Go')
+        self.assertEqual(store.unseen(['Rust']), [])
+
+    async def test_llm_failure_does_not_fail_main_turn(self):
+        for bad in ('bad json', 'timeout', 'tool_calls'):
+
+            async def model(messages, *, mode=bad, **opts):
+                if opts['tools']:
+                    return await self.model(messages, **opts)
+                if mode == 'timeout':
+                    raise TimeoutError
+                return dict(
+                    finish_reason=mode if mode == 'tool_calls' else 'stop',
+                    message=dict(
+                        content='bad json'
+                        if mode == 'bad json'
+                        else '[{"index":0,"kind":"事实","topic":"代码"}]'
+                    ),
+                )
+
+            agent = self.start(model=model, llm_memory=True).agent
+            reply = await agent.process(AgentRequest('我喜欢读代码。', CLI))
+            await asyncio.gather(*agent.extractor.running)
+            self.assertEqual(reply.stop_reason, 'completed')
+            self.assertEqual(agent.sessions.recent(CLI)[-1]['content'], 'ok')
+            self.assertIn('暂无', self.command('/candidates'))
+
+    async def test_llm_flags_sources_and_budget(self):
+        for opts in (
+            {},
+            {'llm_memory': True, 'learning': False},
+            {'llm_memory': True, 'memory_enabled': False},
+        ):
+            self.assertIsNone(self.start(**opts).agent.extractor)
+        agent = self.start(llm_memory=True).agent
+        line = '我习惯用 Rust 写代码。'
+        for source in (MessageSource('background', 'me', 'id'), MessageSource('qq', 'me', 'chat')):
+            await agent.process(AgentRequest(line, source))
+            self.assertFalse(agent.extractor.running)
+        for limits in [Limits(tokens=50), Limits(seconds=0.1)]:
+            agent.extractor.submit('main', line, ExecutionBudget(limits))
+            self.assertFalse(agent.extractor.running)
+
+    async def test_llm_shutdown_cancels_without_waiting_for_provider(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def model(messages, **opts):
+            if opts['tools']:
+                return await self.model(messages, **opts)
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        m = self.start(llm_memory=True, model=model)
+        result = await asyncio.wait_for(m.agent.process(AgentRequest('我喜欢用 Rust 写项目。', CLI)), 1)
+        self.assertEqual(result.content, 'ok')
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(m.close(), 1)
+        self.assertTrue(cancelled.is_set())
+        self.assertIn('暂无', self.command('/candidates'))
+
+    def test_llm_multiple_categories_and_bounded_storage(self):
+        store = self.agent.memory
+        lines = ['我的主力语言是 Python。', '我偏好绿茶。', '编译前清除旧缓存可以避免报错。']
+        labels = [('事实', '主力语言'), ('偏好', '绿茶'), ('经验', '缓存')]
+        rows = [dict(index=i, kind=k, topic=t) for i, (k, t) in enumerate(labels)]
+        choice = dict(finish_reason='stop', message=dict(content='```json\n' + json.dumps(rows) + '\n```'))
+        self.assertEqual(store.unseen(lines + lines), lines)
+        self.assertEqual(store.propose('main', extraction.parse(choice, lines)), 3)
+        self.assertFalse(store.unseen(lines))
+        for i in range(50):
+            store.propose('main', [('项目', '企鹅', f'企鹅版本 {i}')])
+        self.assertEqual(len(self.command('/candidates').splitlines()), 50)
+        self.assertEqual(store.unseen(lines), lines)

@@ -510,3 +510,5 @@ class TaskManager:
             run.interrupt('SYSTEM_SHUTDOWN')
             workers.append(run.worker)
         await asyncio.gather(*workers, return_exceptions=True)
+        if self.agent.extractor:
+            await self.agent.extractor.close()
