@@ -135,7 +135,11 @@ def stop_group(proc):
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    proc.wait()
+    finally:
+        # Always reap the leader, even if the process-group probe failed.
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
 
 
 def execute(directory, argv, deadline, cancel):

@@ -4,11 +4,11 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent import CLI, SessionManager
 from assistant import Workspace, make_agent
-from command_tool import plan, OUTPUT_LIMIT
+from command_tool import plan, OUTPUT_LIMIT, stop_group
 from tasks import TaskManager
 
 
@@ -110,6 +110,15 @@ sys.exit(3)
         self.assertIn('省略', result)
         self.assertIn('end', result)
         self.assertLess(len(result), OUTPUT_LIMIT + 100)
+
+    def test_group_probe_failure_still_reaps_leader(self):
+        proc = Mock(pid=123)
+        proc.poll.return_value = None
+        with patch('command_tool.os.killpg', side_effect=[None, PermissionError()]):
+            with self.assertRaises(PermissionError):
+                stop_group(proc)
+        proc.kill.assert_called_once()
+        proc.wait.assert_called_once()
 
     async def test_timeout_and_next_command(self):
         (self.root / 'slow.py').write_text('import time; time.sleep(40)')
