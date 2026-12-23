@@ -264,6 +264,7 @@ def welcome(agent, ws, servers, online):
         if online
         else '本地模式。启用自然语言问答请配置模型并添加 --online。'
     )
+    print('/deliveries   /retry 回复ID')
     print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')
     if servers:
         show('/mcp 查看服务状态。MCP 工具需要逐次审批。')

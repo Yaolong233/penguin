@@ -3,7 +3,9 @@
 import asyncio
 from contextvars import ContextVar
 import json
+import logging
 import os
+import sqlite3
 import time
 from uuid import uuid4
 
@@ -11,6 +13,7 @@ from budget import Limits
 from loop_guard import POLICIES, DEFAULT
 
 
+TOOL_ACCESS = ContextVar('penguin_tool_access', default=None)
 CURRENT_RUN = ContextVar('penguin_run', default=None)
 
 
@@ -81,7 +84,7 @@ def policy_for(agent, name):
     return (agent.loop.policies or {}).get(name, POLICIES.get(name, DEFAULT))
 
 
-def recover(db, scope):
+def recover(db, scope, *, notify_interruption=False):
     # Never take over another live CLI process.
     for task, status, pid, reason in db.execute(
         """SELECT id,status,pid,reason FROM tasks
@@ -105,6 +108,11 @@ def recover(db, scope):
                 (final, cause, task, status, pid),
             ).rowcount
             if changed:
+                if notify_interruption and final == 'INTERRUPTED':
+                    db.execute("""INSERT INTO deliveries(id,task,scope,session,body)
+                        SELECT r.id,t.id,t.scope,t.session,? FROM task_runs r JOIN tasks t ON t.id=r.task
+                        WHERE r.task=? AND r.reason IS NULL ORDER BY r.rowid DESC LIMIT 1""",
+                        ('任务意外中断，未自动重跑，请联系助手所有者检查运行记录。', task))
                 db.execute("""UPDATE tool_decisions SET decision='CANCELLED',decided=?
                     WHERE decision='WAITING' AND op IN (SELECT id FROM task_ops WHERE task=?)""",
                            (time.time(), task))
@@ -219,6 +227,9 @@ class Run:
     def add(self, text, redirect, mid, received):
         with self.db:
             self.db.execute('INSERT INTO task_inputs VALUES (?,?,?,?)', (mid, self.task, received, text))
+        self.append_committed(text, redirect)
+
+    def append_committed(self, text, redirect):
         self.waiting.append(text)
         if self.review and not self.review.response.done():
             self.review.response.set_result('SUPERSEDED')
@@ -338,6 +349,7 @@ class Run:
     def completed(self, result):
         status = 'COMPLETED' if result.stop_reason == 'completed' else 'INTERRUPTED'
         self.finish(status, self.reason or 'NORMAL', result.text)
+        self.manager.stage_reply(self, result)
 
     def ended(self, error=False):
         if self.requested == 'USER_STOP':
@@ -355,6 +367,12 @@ class Run:
             status, reason = 'INTERRUPTED', 'SYSTEM_SHUTDOWN'
         with self.db:
             self.finish(status, reason)
+            if self.manager.remote and self.requested not in ('USER_STOP', 'USER_PAUSE'):
+                try:
+                    self.manager.stage_reply(self, '任务未完成，请联系助手所有者检查运行记录。')
+                except sqlite3.Error:
+                    # A broken outbox must not roll back the interruption itself.
+                    logging.exception('无法登记任务中断通知')
 
     def snapshot(self):
         # Reconstruct from the journal, without replaying tool plans as commands.

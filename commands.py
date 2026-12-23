@@ -141,7 +141,16 @@ class LocalCommands:
     def _tools(self, key, cmd, arg):
         manager, show = self.manager, self.emit
         ws, servers, agent = self.workspace, self.servers, manager.agent
-        if cmd == '/backups':
+        if cmd == '/deliveries':
+            rows = manager.outbox.outstanding(manager.owner(key))
+            show(
+                '\n'.join(f'{mid} · {state} · 已尝试 {count} 次' for mid, state, count in rows)
+                or '当前会话没有待显示的回复。'
+            )
+        elif cmd == '/retry':
+            if not manager.retry_local(key, arg.strip()):
+                show('未能重新显示，请用 /deliveries 核对当前会话的回复 ID 和状态。')
+        elif cmd == '/backups':
             show(backups(manager, key))
         elif cmd == '/mcp':
             show('\n'.join(server.status() for server in servers) or '没有配置 MCP 服务。')

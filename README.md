@@ -63,6 +63,10 @@ unset ASSISTANT_API_KEY
 
 退出后重新打开同一工作区和会话，默认只提示未完成任务。使用 `--online --auto-resume` 可尝试恢复最近 24 小时内因退出或崩溃中断的最新任务，每个任务最多自动恢复 3 次。仅在可恢复任务唯一、队列为空、工具均为可安全重试的只读工具且没有未知操作结果时自动恢复。手动暂停的任务需手动继续。
 
+### 回复补发
+
+终端未能显示已完成的回复时，切回原会话，用 `/deliveries` 列出待显示的回复，再用 `/retry 回复ID` 重新显示。补发只读取已保存的结果，不会再次调用模型或工具。重置会话会取消尚未发出的回复。
+
 ### 后台任务
 
 在线模式下输入 `/bg 阅读 plan.md 和 update.md，整理最终安排并标明出处`，即可继续前台聊天。后台任务共享工作区，使用独立的对话历史与预算，不加载终端个人配置、技能或长期记忆。请在任务里写清目标和文件名。每个进程最多同时运行两个后台任务，模型用量分别计算。
@@ -420,3 +424,26 @@ unset BRAVE_SEARCH_API_KEY
 | `/switch 名称` | 切换到已有会话 |
 | `/reset` | 重置当前会话上下文，旧问答仍保存在本地，但不再进入历史和模型请求 |
 | `/quit` | 退出 |
+
+## 接入消息渠道
+
+目前提供 Python 接口 `gateway.Gateway`，尚未内置微信、QQ 或飞书登录和收发功能。可用 `python -m unittest test_gateway` 在本地验证模拟渠道。
+
+每个渠道账号使用独立的可信适配器。适配器的 `verify` 必须验证平台原始事件、接收账号、发送者和会话归属，验证通过后返回 `Incoming`。仅登记的私聊可用，群聊和未知来源会被拒绝。远程文本不执行本地命令。默认不开放工具，只有显式列入 `read_access` 的私聊可以使用已启用且无需审批的文件查找、搜索、读取和本会话历史检索工具。
+
+在已有助手、适配器和事件流的异步程序中使用以下接口。
+
+```python
+from agent import MessageSource
+from gateway import Gateway
+
+peer = MessageSource(adapter.channel, user_id, chat_id, account=adapter.account)
+async with Gateway(agent, adapter, peers=[peer]) as gateway:
+    async for raw in events:
+        accepted = await gateway.receive(raw)
+        # 成功返回后才向平台确认收到，重复事件沿用原 input_id。
+```
+
+同一工作区、渠道账号、发送者与会话下的事件 ID 只接收一次。请让适配器在平台重投时提供同一 ID。消息先写入本地数据库，再等待合并。重启后，已接收但尚未执行的消息会继续处理，执行中断的任务不会自动重跑。
+
+回复按会话顺序发送。适配器的 `send(source, reply)` 应使用 `reply.id` 作为幂等键，在平台确认后返回非空回执。发送失败会从 1 秒开始退避重试，间隔最长 5 分钟，期间该会话后续回复会等待。若平台不支持幂等发送，回执丢失时可能重复显示。平台标识、事件 ID、待发送正文和回执均保存在本地明文数据库中。确认后会清除待发送正文，任务与会话历史仍保留。

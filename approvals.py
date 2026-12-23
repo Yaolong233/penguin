@@ -72,7 +72,9 @@ async def request(run, op, tool, params, change=''):
     run.review = review
     decision = 'CANCELLED'
     try:
-        run.manager.notify(run.key, review.describe())
+        if run.manager.notify(run.key, review.describe()) is False:
+            decision = 'UNAVAILABLE'
+            return decision
         try:
             response = await asyncio.wait_for(review.response, duration)
         except asyncio.TimeoutError:

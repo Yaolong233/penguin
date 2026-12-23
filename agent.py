@@ -12,6 +12,7 @@ from budget import ExecutionBudget, estimate_tokens
 from recall import ToolRecall
 from protection import Protection
 from storage import open_database, transaction
+from runtime import TOOL_ACCESS
 from extraction import Extractor
 from memory import MAX_TOKENS, MemoryStore
 from compaction import Compactor, load_checkpoint
@@ -23,8 +24,11 @@ class MessageSource:
     user_id: str
     chat_id: str
     chat_type: str = 'private'
+    account: str = ''
 
     def __post_init__(self):
+        if not isinstance(self.account, str) or (self.account and not self.account.strip()):
+            raise ValueError('渠道账号无效')
         for value in (self.channel, self.user_id, self.chat_id, self.chat_type):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError('消息来源信息不完整')
@@ -103,7 +107,10 @@ class SessionManager:
         # Legacy CLI turns use an absolute path. Other keys always start with '['.
         if source == CLI:
             return self.root
-        return json.dumps([self.root, source.channel, source.user_id, source.chat_id, source.chat_type])
+        parts = [self.root, source.channel, source.user_id, source.chat_id, source.chat_type]
+        if source.account:
+            parts.append(source.account)
+        return json.dumps(parts)
 
     def list_sessions(self, source):
         rows = self.db.execute('SELECT name FROM sessions WHERE scope=? ORDER BY rowid',
@@ -277,6 +284,20 @@ class Agent:
         return context
 
     async def process(self, request, *, run=None):
+        access = frozenset()
+        if run and run.context_key[0] != request.source:
+            raise ValueError('请求来源与任务不一致')
+        if request.source == CLI or (run and run.key[0] == CLI):
+            access = None
+        elif run and run.key == run.context_key and request.source.chat_type == 'private':
+            access = run.manager.grants.get(request.source, frozenset())
+        token = TOOL_ACCESS.set(access)
+        try:
+            return await self._process(request, run=run)
+        finally:
+            TOOL_ACCESS.reset(token)
+
+    async def _process(self, request, *, run):
         budget = ExecutionBudget(run.limits if run else self.loop.limits)
         if run:
             run.budget = budget

@@ -1,0 +1,108 @@
+"""Authenticated private-message boundary. Platform SDKs live in trusted adapters."""
+
+import asyncio
+from dataclasses import dataclass
+from functools import partial
+import logging
+import sqlite3
+from typing import Protocol
+
+from agent import MessageSource
+from channel_io import Acceptance, Reply
+from tasks import TaskManager
+
+
+@dataclass(frozen=True)
+class Incoming:
+    source: MessageSource
+    event_id: str
+    text: str
+
+
+class Adapter(Protocol):
+    channel: str
+    account: str
+
+    async def verify(self, raw: object) -> Incoming | None:
+        """Authenticate the original event and its sender, account and conversation."""
+        ...
+
+    async def send(self, source: MessageSource, reply: Reply) -> str:
+        """Use reply.id as idempotency key. Return the platform receipt after confirmation."""
+        ...
+
+
+READ_TOOLS = frozenset({'find_files', 'read_file', 'search_text', 'recall_history', 'recall_tool_result'})
+
+
+class Gateway:
+    """One adapter account. Only configured private peers can submit or receive messages."""
+
+    def __init__(self, agent, adapter: Adapter, peers, *, read_access=(), channels=None):
+        self.adapter = adapter
+        self.peers = frozenset(peers)
+        readers = frozenset(read_access)
+        if not readers <= self.peers:
+            raise ValueError('读取权限必须属于已登记的私聊')
+        for source in self.peers:
+            if (
+                source.channel in ('cli', 'background', 'cron')
+                or source.chat_type != 'private'
+                or not source.account
+                or source.account != adapter.account
+                or source.channel != adapter.channel
+            ):
+                raise ValueError('仅支持当前渠道账号已验证的私聊')
+        grants = {source: READ_TOOLS for source in readers}
+        self.manager = TaskManager(agent, lambda *_: None, channels, remote=True, grants=grants)
+        self.keys = {source: self.manager.key(source) for source in self.peers}
+        self.workers = []
+
+    async def receive(self, raw: object) -> Acceptance:
+        event = await self.adapter.verify(raw)
+        if not isinstance(event, Incoming) or event.source not in self.peers:
+            raise PermissionError('未验证或未授权的消息来源')
+        key = self.keys[event.source]
+        # Remote text cannot invoke local commands, approvals, or task controls.
+        return self.manager.inbox.accept(key, event.event_id, event.text, self.manager.channel(key))
+
+    def recover(self):
+        for key in self.keys.values():
+            self.manager.recover_channel(key)
+
+    async def deliver(self, source):
+        key = self.keys[source]
+        return await self.manager.outbox.deliver(self.manager.owner(key), partial(self.adapter.send, source))
+
+    async def _serve(self, source):
+        key = self.keys[source]
+        loop = asyncio.get_running_loop()
+        check_peer = loop.time() + 30
+        while not self.manager.closing:
+            try:
+                if loop.time() >= check_peer:
+                    self.manager.recover_channel(key)
+                    check_peer = loop.time() + 30
+                else:
+                    self.manager.inbox.recover(key)
+                if await self.deliver(source):
+                    continue
+            except sqlite3.Error:
+                logging.exception('渠道存储暂时不可用')
+            await asyncio.sleep(0.5)
+
+    async def __aenter__(self):
+        if self.workers or self.manager.closing:
+            raise RuntimeError('渠道已运行或关闭')
+        self.recover()
+        self.workers = [asyncio.create_task(self._serve(source)) for source in self.peers]
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.close()
+
+    async def close(self):
+        for worker in self.workers:
+            worker.cancel()
+        await asyncio.gather(*self.workers, return_exceptions=True)
+        await self.manager.close()

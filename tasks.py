@@ -1,6 +1,8 @@
 """One foreground run per session. Control messages bypass the execution lock."""
 
 import approvals
+import logging
+from channel_io import Inbox, Outbox
 import asyncio
 from dataclasses import asdict, dataclass
 import os
@@ -54,9 +56,11 @@ MAX_BACKGROUND = 2
 
 
 class TaskManager:
-    def __init__(self, agent, notify, channels=None, *, on_result=None):
+    def __init__(self, agent, notify, channels=None, *, on_result=None, remote=False, grants=None):
         self.on_result = on_result
-        self.agent, self.notify = agent, notify
+        self.agent, self._notify = agent, notify
+        self.remote = remote
+        self.grants = grants or {}
         self.sessions = agent.sessions
         self.db = self.sessions.db
         self.channels = {**CHANNELS, **(channels or {})}
@@ -65,6 +69,43 @@ class TaskManager:
         self.buffers = {}
         self.closing = False
         self.seen = set()
+        self.inbox = Inbox(self)
+        self.outbox = Outbox(self.db)
+
+    def notify(self, key, text):
+        try:
+            return self._notify(key, text) is not False
+        except Exception as exc:
+            logging.warning('通知失败 (%s)', type(exc).__name__)
+            return False
+
+    def channel(self, key):
+        return self.channels.get(key[0].channel, Channel())
+
+    def stage_reply(self, run, result):
+        if self.remote:
+            body = result if isinstance(result, str) else result.text
+        else:
+            background = run.context_key != run.key
+            label = f'[{run.key[1]} · {"后台 " if background else ""}{run.task}]'
+            body = f'{label} {self._result_message(run, result.text, result.stop_reason, background)}'
+        self.outbox.stage(run, body)
+
+    def _notify_result(self, run, result, label, background):
+        if self.remote:
+            return
+        if result.stop_reason in ('cancelled', 'error'):
+            self.notify(
+                run.key,
+                f'{label} {self._result_message(run, result.content, result.stop_reason, background)}',
+            )
+            return
+        self.retry_local(run.key, run.id)
+
+    def retry_local(self, key, delivery):
+        if self.remote:
+            raise ValueError('外部渠道需要平台回执')
+        return self.outbox.local(self.owner(key), delivery, lambda body: self.notify(key, body))
 
     def key(self, source, session=None):
         return source, self.sessions.resolve(source, session)
@@ -80,7 +121,11 @@ class TaskManager:
         ).fetchall()
 
     def pending(self, key):
-        return [r for r in reversed(self.rows(key)) if r[1] == 'PENDING']
+        return self.db.execute(
+            """SELECT id,status,phase,reason,held,updated,retries FROM tasks
+            WHERE scope=? AND session=? AND kind='foreground' AND status='PENDING' ORDER BY rowid""",
+            self.owner(key),
+        ).fetchall()
 
     def hold(self, key, value, *, startup=False):
         with transaction(self.db, immediate=True):
@@ -159,7 +204,12 @@ class TaskManager:
     def _spoken_control(self, key, command, online):
         if command == '/continue' and not online:
             return '恢复任务需要 --online。'
-        if command in ('/pause', '/stop') and key not in self.active and key not in self.buffers:
+        if (
+            command in ('/pause', '/stop')
+            and key not in self.active
+            and key not in self.buffers
+            and key not in self.inbox.timers
+        ):
             return '当前没有正在执行的任务。可用 /status 查看已保存的任务。'
         if command == '/continue' and key in self.active:
             return '当前任务仍在处理，输入 /status 查看进度。'
@@ -168,7 +218,12 @@ class TaskManager:
     def submit(self, key, text, *, mode=None, message_id=None):
         if self.closing or not text.strip():
             raise ValueError('任务入口已关闭或内容为空')
-        channel = self.channels.get(key[0].channel, Channel())
+        channel = self.channel(key)
+        if key[0] != CLI:
+            receipt = self.inbox.accept(
+                key, uuid4().hex if message_id is None else message_id, text, channel, mode
+            )
+            return '已接收 ' + receipt.input_id
         part = (message_id or uuid4().hex, time.time(), text)
         if mode is None and channel.quiet:
             loop = asyncio.get_running_loop()
@@ -184,6 +239,8 @@ class TaskManager:
         return self._route(key, [part], mode or channel.mode)
 
     def flush(self, key):
+        if key[0] != CLI:
+            return self.inbox.flush(key)
         if key in self.buffers:
             parts, _, timer = self.buffers.pop(key)
             timer.cancel()
@@ -285,20 +342,20 @@ class TaskManager:
         run.worker = asyncio.create_task(self._drive(run))
 
     @staticmethod
-    def _result_message(run, result, background):
+    def _result_message(run, content, stop_reason, background):
         if run.requested:
             message = {
                 'USER_STOP': '已取消，已完成的操作未回滚。',
                 'USER_PAUSE': '已暂停，可用 /continue 恢复。',
             }.get(run.requested, '已保存进度。')
         else:
-            message = result.content
-            if result.stop_reason != 'completed':
+            message = content
+            if stop_reason != 'completed':
                 message += '\n任务中断，可用 /status 检查进度。'
         if background:
             if run.requested == 'USER_PAUSE':
                 message = f'已暂停，可用 /continue {run.task} 恢复。'
-            elif result.stop_reason == 'completed':
+            elif stop_reason == 'completed':
                 message = f'已完成，用 /result {run.task} 查看结果。'
             elif not run.requested:
                 message = f'任务未完成，用 /status {run.task} 检查进度。'
@@ -319,8 +376,7 @@ class TaskManager:
             if result.stop_reason in ('cancelled', 'error'):
                 await run.close_children()
                 run.ended(result.stop_reason == 'error')
-            message = self._result_message(run, result, background)
-            self.notify(key, f'{label} {message}')
+            self._notify_result(run, result, label, background)
             if self.on_result and not run.requested and not background:
                 self.on_result(result)
         except asyncio.CancelledError:
@@ -412,7 +468,14 @@ class TaskManager:
         self._start(key, task, extra, automatic, background=bool(job))
         return '继续任务 ' + task
 
+    def recover_channel(self, key):
+        recover(self.db, self.owner(key)[0], notify_interruption=self.remote)
+        self.inbox.recover(key)
+
     def startup(self, key, automatic=False):
+        if key[0] != CLI:
+            self.recover_channel(key)
+            return ''
         if key in self.seen or key in self.active:
             return ''
         self.seen.add(key)
@@ -520,6 +583,18 @@ class TaskManager:
         raise ValueError('该后台任务未在本进程运行')
 
     def _interrupt_buffer(self, key, command, run):
+        if key[0] != CLI:
+            self.inbox.cancel_timer(key)
+            if command == '/pause':
+                self.inbox.flush(key, hold=True)
+            else:
+                with transaction(self.db):
+                    self.db.execute(
+                        """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
+                        WHERE scope=? AND session=? AND status='BUFFERED'""",
+                        self.owner(key),
+                    )
+            return
         if key in self.buffers:
             parts, _, timer = self.buffers.pop(key)
             timer.cancel()
@@ -572,15 +647,23 @@ class TaskManager:
             self.db.execute(
                 """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
                    WHERE scope=? AND session=? AND kind!='archived'
-                   AND status IN ('PENDING','PAUSED','INTERRUPTED')""",
+                   AND status IN ('PENDING','PAUSED','INTERRUPTED','BUFFERED')""",
                 self.owner(key),
             )
             self.db.execute("UPDATE tasks SET kind='archived' WHERE scope=? AND session=?", self.owner(key))
+            self.db.execute(
+                """UPDATE deliveries SET state='CANCELLED', lease=NULL
+                WHERE scope=? AND session=? AND state IN ('RETRY','PENDING','SENDING')""",
+                self.owner(key),
+            )
+        self.inbox.cancel_timer(key)
         if key in self.buffers:
             self.buffers.pop(key)[2].cancel()
 
     async def close(self):
         self.closing = True
+        for key in list(self.inbox.timers):
+            self.inbox.cancel_timer(key)
         for key, (parts, _, timer) in list(self.buffers.items()):
             timer.cancel()
             self._enqueue(key, parts, True)
@@ -590,5 +673,5 @@ class TaskManager:
             run.interrupt('SYSTEM_SHUTDOWN')
             workers.append(run.worker)
         await asyncio.gather(*workers, return_exceptions=True)
-        if self.agent.extractor:
+        if self.agent.extractor and not self.remote:
             await self.agent.extractor.close()

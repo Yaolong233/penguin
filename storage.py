@@ -148,7 +148,21 @@ def _version_one(db):
     _memory_schema(db)
 
 
-MIGRATIONS = (_version_one,)
+def _version_two(db):
+    # A platform event is unique within a workspace, account, conversation and sender.
+    db.execute("""CREATE TABLE channel_events(
+        scope TEXT NOT NULL, event TEXT NOT NULL, input_id TEXT NOT NULL UNIQUE,
+        PRIMARY KEY(scope,event))""")
+    db.execute("""CREATE UNIQUE INDEX one_buffer ON tasks(scope,session)
+        WHERE status='BUFFERED' AND kind='foreground'""")
+    db.execute("""CREATE TABLE deliveries(
+        id TEXT PRIMARY KEY, task TEXT NOT NULL, scope TEXT NOT NULL, session TEXT NOT NULL,
+        body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'PENDING', attempts INTEGER NOT NULL DEFAULT 0,
+        due REAL NOT NULL DEFAULT 0, lease TEXT, receipt TEXT, error TEXT)""")
+    db.execute('CREATE INDEX deliveries_by_route ON deliveries(scope,session,state,due)')
+
+
+MIGRATIONS = (_version_one, _version_two)
 
 
 def open_database(path):

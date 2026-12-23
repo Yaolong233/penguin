@@ -11,7 +11,7 @@ import runpy
 from types import MappingProxyType
 
 from loop_guard import ToolPolicy
-from runtime import CURRENT_RUN
+from runtime import CURRENT_RUN, TOOL_ACCESS
 
 
 TYPES = {'string': (str,), 'integer': (int,), 'number': (int, float), 'boolean': (bool,)}
@@ -181,6 +181,9 @@ class ToolRegistry:
         self.policies = {name: t.policy for name, t in self.entries.items()}
 
     def allowed(self, name):
+        access = TOOL_ACCESS.get()
+        if access is not None and (name not in access or name in self.reviewed):
+            return False
         tool = self.entries.get(name)
         if not tool or name in self.disabled or not tool.available():
             return False
