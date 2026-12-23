@@ -23,6 +23,7 @@ from tool_registry import Tool, ToolRegistry, load_plugins, schema
 from provider import chat, needs_quoted_history, Timeouts
 
 from file_tools import EXT, LIMIT as LIMIT, FileTools, backups, load
+from command_tool import command_tool
 
 
 BUILTINS = [
@@ -168,7 +169,7 @@ def make_agent(sessions, workspace, model=chat, limits=Limits(), trace=show, con
         if 'read_file' in restricted:
             restricted.add('search_text')
     registry = ToolRegistry([*builtin_tools(workspace), *FileTools(workspace, sessions).tools(),
-                             *extra_tools], disabled=disabled,
+                             command_tool(workspace.root), *extra_tools], disabled=disabled,
                             allow_effects=allow_effects, require_approval=require_approval, policies=policies)
     loop = AgentLoop(model, registry, registry.schemas(), limits, trace, context, summary_model,
                      {**registry.policies, **(policies or {})})

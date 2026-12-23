@@ -217,7 +217,7 @@ class ToolRegistry:
                 except (OSError, ValueError, TypeError) as exc:
                     approvals.record(run, op, 'INVALID')
                     reason = str(exc) if type(exc) is ValueError else '请核对路径、权限及文本格式'
-                    return f'工具失败：{reason}，未写入。'
+                    return f'工具失败：{reason}，未执行。'
             decision = await approvals.request(run, op, tool, params, change.preview if change else '')
             if decision != 'APPROVED':
                 return f'工具失败：审批未通过（{decision}），操作未执行，请勿重试。'
