@@ -212,7 +212,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             policy = ToolPolicy(side_effect=side_effect, normalize_result=lambda _: 'stable')
             agent = self.agent(model, policies={'read_file':policy})
             results = iter(['z'*512+prefix, 'z'*512+('changed' if not side_effect else prefix)])
-            agent.loop.execute = lambda *_: next(results)
+            agent.loop.execute = lambda *_, results=results: next(results)
             await agent.process(self.req)
             self.assertIn('z'*512, self.calls[-1][-1]['content'])
 

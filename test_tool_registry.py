@@ -8,7 +8,7 @@ from agent import AgentRequest, CLI, SessionManager
 from assistant import Workspace, make_agent
 from loop_guard import ToolPolicy
 from tasks import TaskManager
-from tool_registry import Tool, ToolRegistry, load_plugins
+from tool_registry import Tool, ToolResult, ToolRegistry, load_plugins
 
 
 class RegistryTests(unittest.IsolatedAsyncioTestCase):
@@ -37,6 +37,36 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
 
     def results(self):
         return [m['content'] for m in self.requests[-1][0] if m['role'] == 'tool']
+
+    async def test_explicit_outcomes_override_text_and_legacy_strings_still_work(self):
+        def response(n):
+            return [
+                ToolResult('工具失败案例汇总'),
+                ToolResult('service unavailable', failed=True),
+                '工具失败：旧插件',
+            ][n]
+
+        tool = Tool(
+            'response', 'mock', response, {'n': 'integer'}, ('n',), policy=ToolPolicy(side_effect=False)
+        )
+        agent = self.agent(
+            ('response', '{"n":0}'), ('response', '{"n":1}'), ('response', '{"n":2}'), extra_tools=[tool]
+        )
+        manager = TaskManager(agent, lambda *_: None)
+        self.addAsyncCleanup(manager.close)
+        key = manager.key(CLI)
+        manager.submit(key, 'test')
+        await manager.active[key].worker
+        rows = manager.db.execute('SELECT state,result FROM task_ops ORDER BY rowid').fetchall()
+        self.assertEqual(
+            rows,
+            [
+                ('SUCCEEDED', '工具失败案例汇总'),
+                ('FAILED', 'service unavailable'),
+                ('FAILED', '工具失败：旧插件'),
+            ],
+        )
+        self.assertEqual(self.results(), [text for _, text in rows])
 
     async def test_real_plugin_and_strict_parameters(self):
         path = Path(__file__).resolve().with_name('date_tools.py')

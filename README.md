@@ -102,6 +102,8 @@ description: 从会议记录中提取决议、待办和未解决的问题。
 # 试问“请用 shift_date 计算 2024-02-28 往后一天是星期几”
 ```
 
+插件处理函数可以返回字符串，旧插件以「工具失败」开头的返回值会被视为失败。也可以从 `tool_registry` 导入 `ToolResult`，用 `ToolResult("工具失败案例汇总")` 表示成功，用 `ToolResult("service unavailable", failed=True)` 表示失败。显式状态优先于正文。
+
 插件文件须使用绝对路径，导出 `TOOLS` 列表，写法见 `date_tools.py`。只加载你信任的 Python 文件。插件在启动时即会执行，拥有当前进程的权限。工具的只读声明由插件提供，程序没有为插件设置沙箱。
 
 - `--disable-tool read_file` 同时禁止模型调用读取和内容搜索工具。仍可手动使用 `/read`，历史中的文件内容也可能进入模型上下文。

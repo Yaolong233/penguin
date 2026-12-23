@@ -1,0 +1,169 @@
+"""SQLite schema and transaction boundaries shared by the local assistant."""
+
+from contextlib import contextmanager
+import sqlite3
+
+
+@contextmanager
+def transaction(db, *, immediate=False):
+    """A claim must commit before launching a worker. Never nest those writes."""
+    if db.in_transaction:
+        if immediate:
+            raise ValueError('任务领取和数据库升级需要独立事务')
+        db.execute('SAVEPOINT penguin_write')
+        try:
+            yield
+        except BaseException:
+            db.execute('ROLLBACK TO penguin_write')
+            raise
+        finally:
+            db.execute('RELEASE penguin_write')
+        return
+    with db:
+        db.execute('BEGIN IMMEDIATE' if immediate else 'BEGIN')
+        yield
+
+
+def _sessions(db):
+    db.execute('CREATE TABLE IF NOT EXISTS turns(root TEXT, name TEXT, q TEXT, a TEXT)')
+    # Existing row IDs (including /reset boundaries) stay unchanged.
+    columns = {row[1] for row in db.execute('PRAGMA table_info(turns)')}
+    if 'created_at' not in columns:
+        db.execute('ALTER TABLE turns ADD COLUMN created_at REAL')
+    db.execute("""CREATE TABLE IF NOT EXISTS checkpoints(
+        scope TEXT NOT NULL, name TEXT NOT NULL, first_turn INTEGER NOT NULL,
+        last_turn INTEGER NOT NULL, summary TEXT NOT NULL,
+        PRIMARY KEY(scope,name,last_turn))""")
+    if 'exchanges' not in columns:
+        db.execute("ALTER TABLE turns ADD COLUMN exchanges TEXT NOT NULL DEFAULT '[]'")
+    if 'result_key' not in columns:
+        db.execute('ALTER TABLE turns ADD COLUMN result_key TEXT')
+    if 'delivered' not in columns:
+        db.execute('ALTER TABLE turns ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0')
+    db.execute('UPDATE turns SET result_key=lower(hex(randomblob(16))) WHERE result_key IS NULL')
+    db.execute('CREATE UNIQUE INDEX IF NOT EXISTS turns_key ON turns(result_key)')
+    db.execute("""CREATE TABLE IF NOT EXISTS sessions(
+        scope TEXT, name TEXT, active INTEGER DEFAULT 0, after_turn INTEGER DEFAULT 0,
+        PRIMARY KEY(scope, name))""")
+    db.execute('CREATE INDEX IF NOT EXISTS turns_by_session ON turns(root,name)')
+    db.execute(
+        'INSERT OR IGNORE INTO sessions(scope,name) SELECT root,name FROM turns GROUP BY root,name ORDER BY min(rowid)'
+    )
+
+
+def _constraints(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS session_constraints(
+        scope TEXT NOT NULL, name TEXT NOT NULL, source INTEGER NOT NULL,
+        id TEXT NOT NULL, quote TEXT NOT NULL, priority INTEGER NOT NULL,
+        related TEXT NOT NULL, status TEXT NOT NULL, changed_by TEXT, expires REAL,
+        PRIMARY KEY(scope,name,id))""")
+
+
+def _tasks(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS tasks(
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, session TEXT NOT NULL,
+        status TEXT NOT NULL, phase TEXT, reason TEXT, outcome TEXT DEFAULT 'UNKNOWN',
+        kind TEXT DEFAULT 'foreground', parent TEXT, limits_json TEXT NOT NULL,
+        updated REAL NOT NULL, pid INTEGER, retries INTEGER DEFAULT 0, version INTEGER DEFAULT 1,
+        answer TEXT, guard TEXT, held INTEGER DEFAULT 0)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS tasks_by_scope ON tasks(scope,session,status)""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_foreground ON tasks(scope,session)
+        WHERE status IN ('RUNNING','PAUSING','CANCELLING') AND kind='foreground'""")
+    db.execute("""CREATE TABLE IF NOT EXISTS task_inputs(
+        id TEXT PRIMARY KEY, task TEXT NOT NULL, received REAL NOT NULL, text TEXT NOT NULL)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS inputs_by_task ON task_inputs(task)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS task_runs(
+        id TEXT PRIMARY KEY, task TEXT NOT NULL, started REAL NOT NULL, elapsed REAL DEFAULT 0,
+        iterations INTEGER DEFAULT 0, calls INTEGER DEFAULT 0, tools INTEGER DEFAULT 0,
+        tokens INTEGER DEFAULT 0, incomplete INTEGER DEFAULT 0, reason TEXT, result_key TEXT)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS runs_by_task ON task_runs(task)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS task_ops(
+        id TEXT PRIMARY KEY, task TEXT NOT NULL, run TEXT NOT NULL, batch INTEGER NOT NULL,
+        call_id TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL,
+        result TEXT, model_text TEXT, ref TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS tool_decisions(
+        op TEXT PRIMARY KEY, code TEXT, decision TEXT NOT NULL, created REAL NOT NULL, decided REAL)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS ops_by_task ON task_ops(task)""")
+
+
+def _files(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS file_backups(
+        id TEXT PRIMARY KEY, task TEXT, path TEXT, original BLOB, after_hash TEXT, created REAL)""")
+
+
+def ensure_memory_schema(db):
+    """Support standalone MemoryStore connections outside the application."""
+    with transaction(db):
+        _memory_schema(db)
+
+
+def _memory_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_hits(
+        scope TEXT NOT NULL,id TEXT NOT NULL,last_hit REAL NOT NULL,PRIMARY KEY(scope,id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_sources(
+        scope TEXT NOT NULL,owner TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,
+        topic TEXT NOT NULL,value TEXT NOT NULL,session TEXT NOT NULL,updated REAL NOT NULL,
+        PRIMARY KEY(scope,owner,id))""")
+
+    db.execute("""CREATE TABLE IF NOT EXISTS long_term_memory(
+        scope TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,topic TEXT NOT NULL,
+        value TEXT NOT NULL,session TEXT NOT NULL,updated REAL NOT NULL,expires REAL,
+        topic_key TEXT NOT NULL, value_key TEXT NOT NULL,
+        PRIMARY KEY(scope,id), UNIQUE(scope,kind,topic_key))""")
+
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_learning(
+        scope TEXT NOT NULL,topic TEXT NOT NULL,state TEXT NOT NULL,
+        id TEXT,value TEXT,session TEXT,seen REAL,
+        PRIMARY KEY(scope,topic), UNIQUE(scope,id))""")
+
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_proposals(
+        scope TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,topic TEXT NOT NULL,
+        value TEXT NOT NULL,session TEXT NOT NULL,created REAL NOT NULL,digest TEXT NOT NULL,
+        PRIMARY KEY(scope,id), UNIQUE(scope,digest))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_ignored(
+        scope TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(scope,digest))""")
+
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_vectors(
+        scope TEXT NOT NULL,provider TEXT NOT NULL,id TEXT NOT NULL,vector BLOB NOT NULL,
+        PRIMARY KEY(scope,provider,id))""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS remove_memory_vectors AFTER DELETE ON long_term_memory
+        BEGIN DELETE FROM memory_vectors WHERE scope=OLD.scope AND id=OLD.id; END""")
+
+
+def init_search(db):
+    # Only index archived turns. Some system SQLite builds omit FTS5/trigram.
+    try:
+        db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING
+            fts5(q,a,exchanges,content='',tokenize='trigram')""")
+    except sqlite3.OperationalError as exc:
+        if 'no such module' not in str(exc) and 'tokenizer' not in str(exc):
+            raise
+
+
+def _version_one(db):
+    _sessions(db)
+    _constraints(db)
+    _tasks(db)
+    _files(db)
+    _memory_schema(db)
+
+
+MIGRATIONS = (_version_one,)
+
+
+def open_database(path):
+    db = sqlite3.connect(path)
+    try:
+        with transaction(db, immediate=True):
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if not 0 <= version <= len(MIGRATIONS):
+                raise ValueError(f'无法打开数据库版本 {version}，请检查企鹅版本')
+            for index in range(version, len(MIGRATIONS)):
+                MIGRATIONS[index](db)
+                db.execute(f'PRAGMA user_version = {index + 1}')
+            # FTS availability depends on the current SQLite build.
+            init_search(db)
+        return db
+    except BaseException:
+        db.close()
+        raise

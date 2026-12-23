@@ -3,7 +3,6 @@ import asyncio
 import json
 import math
 import time
-import sqlite3
 
 from budget import estimate_tokens
 from loop import invoke
@@ -37,16 +36,6 @@ def load_checkpoint(db, scope, name):
         WHERE c.scope=? AND c.name=? AND c.first_turn>s.after_turn
         ORDER BY c.last_turn DESC LIMIT 1""", (scope, name)).fetchone()
     return (row[0], validate(row[1])) if row else (0, {})
-
-
-def init_search(db):
-    # Only index archived turns. Some system SQLite builds omit FTS5/trigram.
-    try:
-        db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING
-            fts5(q,a,exchanges,content='',tokenize='trigram')""")
-    except sqlite3.OperationalError as exc:
-        if 'no such module' not in str(exc) and 'tokenizer' not in str(exc):
-            raise
 
 
 def has_search(db):

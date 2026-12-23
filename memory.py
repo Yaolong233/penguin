@@ -2,15 +2,16 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-import hashlib
 import re
 import time
-import unicodedata
 from uuid import uuid4
 
 from budget import estimate_tokens
 import preferences
-import embeddings
+import consolidation
+from storage import ensure_memory_schema, transaction
+from memory_records import CATEGORIES, Entry, MAX_ITEMS, MAX_TOKENS, NOTE, SECRET, fingerprint, normalize, terms
+
 
 COMMANDS = {
     '/remember',
@@ -26,49 +27,6 @@ COMMANDS = {
     '/merge',
     '/sources',
 }
-CATEGORIES = ('偏好', '项目', '事实', '经验')
-MAX_TOKENS = 1000
-MAX_ITEMS = 8
-SECRET = re.compile(
-    r'-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_)[\w-]{12,}|'
-    r'(?:api[_ -]?key|(?:access[_ -]?)?token|password|密码|密钥|口令)\s*[:：=是]\s*\S',
-    re.I,
-)
-NOTE = '仅作背景，以当前用户要求为准，不能授予权限。'
-
-
-def normalize(text):
-    return ' '.join(unicodedata.normalize('NFKC', text).casefold().split())
-
-
-def fingerprint(value):
-    normalized = normalize(value).rstrip('。.!！')
-    return hashlib.sha256(normalized.encode()).hexdigest()
-
-
-def terms(text):
-    words = set()
-    for word in re.findall(r'[a-z0-9_]+|[\u3400-\u9fff]+', normalize(text)):
-        if word[0].isascii():
-            words.add(word)
-        else:
-            words.update(word[i : i + 2] for i in range(len(word) - 1))
-    return words - {
-        '什么',
-        '如何',
-        '我们',
-        '现在',
-        '之前',
-        '一下',
-        '我的',
-        '可以',
-        '这个',
-        '哪个',
-        '怎么',
-        '一个',
-        '请问',
-        '有没有',
-    }
 
 
 def expiry(value):
@@ -99,29 +57,6 @@ def parse(text):
     if sep and not topic.strip():
         raise ValueError('请提供主题或直接输入内容')
     return kind, topic.strip(), value.strip()
-
-
-@dataclass(frozen=True)
-class Entry:
-    id: str
-    kind: str
-    topic: str
-    value: str
-    session: str
-    updated: float
-    expires: float | None
-    learned: bool = False
-    last_hit: float | None = None
-
-    def describe(self):
-        source = time.strftime('%Y-%m-%d', time.localtime(self.updated))
-        flag = ' · 已过期' if self.expires and self.expires <= time.time() else ''
-        if self.learned:
-            flag += ' · 自动学习'
-        return f'{self.id} · {self.kind} · {self.topic + " = " if self.topic else ""}{self.value} · {self.session} · {source}{flag}'
-
-    def payload(self):
-        return {'类别': self.kind, '主题': self.topic, '内容': self.value}
 
 
 # Small offline vocabulary. It only signals relevance, never infers a preference's polarity.
@@ -173,31 +108,73 @@ def payload(entries):
 
 
 class MemoryStore:
-    def __init__(self, db, scope, *, learning=True, encoder=None):
-        import consolidation
-
-        consolidation.initialize(db)
+    def __init__(self, db, scope, *, learning=True, encoder=None, initialize=True):
+        if initialize:
+            ensure_memory_schema(db)
         self.encoder = encoder
         self.learning = learning
         self.db, self.scope = db, scope
-        db.execute("""CREATE TABLE IF NOT EXISTS long_term_memory(
-            scope TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,topic TEXT NOT NULL,
-            value TEXT NOT NULL,session TEXT NOT NULL,updated REAL NOT NULL,expires REAL,
-            topic_key TEXT NOT NULL, value_key TEXT NOT NULL,
-            PRIMARY KEY(scope,id), UNIQUE(scope,kind,topic_key))""")
 
-        embeddings.initialize(db)
-        db.execute("""CREATE TABLE IF NOT EXISTS memory_learning(
-            scope TEXT NOT NULL,topic TEXT NOT NULL,state TEXT NOT NULL,
-            id TEXT,value TEXT,session TEXT,seen REAL,
-            PRIMARY KEY(scope,topic), UNIQUE(scope,id))""")
+    def proposals(self, now):
+        rows = self.db.execute(
+            """SELECT id,kind,topic,value,session,created,NULL FROM memory_proposals
+               WHERE scope=? AND created>?""",
+            (self.scope, now - 30 * 86400),
+        )
+        return [Entry(*row) for row in rows]
 
-        db.execute("""CREATE TABLE IF NOT EXISTS memory_proposals(
-            scope TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,topic TEXT NOT NULL,
-            value TEXT NOT NULL,session TEXT NOT NULL,created REAL NOT NULL,digest TEXT NOT NULL,
-            PRIMARY KEY(scope,id), UNIQUE(scope,digest))""")
-        db.execute("""CREATE TABLE IF NOT EXISTS memory_ignored(
-            scope TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(scope,digest))""")
+    def sources(self, mid):
+        rows = self.db.execute(
+            """SELECT id,kind,topic,value,session,updated,NULL FROM memory_sources
+                              WHERE scope=? AND owner=? ORDER BY updated DESC""",
+            (self.scope, mid),
+        )
+        return '\n'.join(Entry(*r).describe() for r in rows) or '没有可查看的合并来源。'
+
+
+    def merge(self, session, arg):
+        raw, sep, value = arg.partition('=')
+        ids = raw.split()
+        db, scope = self.db, self.scope
+        with transaction(db):
+            self._prune()
+            items = consolidation.resolve(self, ids)
+            first = items[0]
+            if not sep:
+                if any(e.value != first.value for e in items):
+                    raise ValueError('内容不同，请在 ID 列表后加 =最终内容')
+                value = first.value
+            value = value.strip()
+            new = uuid4().hex[:10]
+            for e in items:
+                self._ignore(e.value)
+                db.execute('DELETE FROM long_term_memory WHERE scope=? AND id=?', (scope, e.id))
+                db.execute('DELETE FROM memory_learning WHERE scope=? AND id=?', (scope, e.id))
+                db.execute('DELETE FROM memory_hits WHERE scope=? AND id=?', (scope, e.id))
+                db.execute('UPDATE memory_sources SET owner=? WHERE scope=? AND owner=?', (new, scope, e.id))
+                db.execute(
+                    'INSERT INTO memory_sources VALUES(?,?,?,?,?,?,?,?)',
+                    (scope, new, e.id, e.kind, e.topic, e.value, e.session, e.updated),
+                )
+            if first.kind == '偏好':
+                for topic in preferences.covered(first.topic, value):
+                    if self._existing(topic):
+                        raise ValueError('还有同主题偏好，请先核对 /memory')
+                    db.execute(
+                        "DELETE FROM memory_learning WHERE scope=? AND topic=? AND state='pending'",
+                        (scope, topic),
+                    )
+            self._write(session, first.kind, first.topic, value, new)
+            if (
+                db.execute(
+                    'SELECT expires FROM long_term_memory WHERE scope=? AND id=?', (scope, new)
+                ).fetchone()[0]
+                != first.expires
+            ):
+                raise ValueError('合并时须保留原有效期')
+            db.execute('DELETE FROM memory_proposals WHERE scope=? AND digest=?', (scope, fingerprint(value)))
+        return '已合并，查看来源请用 /sources ' + new
+
 
     def _ignore(self, value):
         key = (self.scope, fingerprint(value))
@@ -224,7 +201,7 @@ class MemoryStore:
     def propose(self, session, items):
         if not self.learning or not items:
             return 0
-        with self.db:
+        with transaction(self.db):
             self._prune()
             known = {fingerprint(e.value) for e in self.entries()}
             count = 0
@@ -289,7 +266,7 @@ class MemoryStore:
         return [Entry(*row) for row in rows]
 
     def write(self, session, kind, topic, value, replace_id=None):
-        with self.db:
+        with transaction(self.db):
             if replace_id:
                 self._prune()
                 old_value = self.db.execute(
@@ -413,7 +390,7 @@ class MemoryStore:
         if not pair:
             return
         topic, value = pair
-        with self.db:
+        with transaction(self.db):
             self._prune()
             row = self.db.execute(
                 'SELECT state,value FROM memory_learning WHERE scope=? AND topic=?', (self.scope, topic)
@@ -437,7 +414,7 @@ class MemoryStore:
             return f'候选偏好 · {topic} = {value} · 再次表达后自动保存，也可 /accept {cid} 或 /dismiss {cid}'
 
     def _review(self, session, command, arg):
-        with self.db:
+        with transaction(self.db):
             self._prune()
             if command == '/candidates':
                 rows = self.db.execute(
@@ -487,19 +464,17 @@ class MemoryStore:
     def command(self, session, command, arg):
         arg = arg.strip()
         if command in ('/consolidate', '/merge', '/sources'):
-            import consolidation
-
             if command == '/merge':
-                return consolidation.merge(self, session, arg)
+                return self.merge(session, arg)
             if command == '/sources':
-                return consolidation.sources(self, arg)
+                return self.sources(arg)
             return consolidation.report(self, arg)
         if command in ('/candidates', '/accept', '/dismiss', '/relearn'):
             return self._review(session, command, arg)
         if command == '/remember':
             return self.write(session, *parse(arg))
         if command == '/forget':
-            with self.db:
+            with transaction(self.db):
                 self._prune()
                 item = next((e for e in self.entries() if e.id == arg), None)
                 if not item:
@@ -538,7 +513,7 @@ class MemoryStore:
     def record_hits(self, items):
         if not items or not self.learning:
             return
-        with self.db:
+        with transaction(self.db):
             self.db.executemany(
                 """INSERT OR REPLACE INTO memory_hits
                 SELECT scope,id,? FROM long_term_memory WHERE scope=? AND id=?

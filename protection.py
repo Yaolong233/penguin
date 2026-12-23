@@ -17,14 +17,6 @@ priority 为 0 行动限制、1 决策纠正、2 目标要求、3 偏好、4 普
 可引用本批更早片段或已有证据。提问、假设、临时例外不撤销旧要求。禁止推断授权。"""
 
 
-def initialize(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS session_constraints(
-        scope TEXT NOT NULL, name TEXT NOT NULL, source INTEGER NOT NULL,
-        id TEXT NOT NULL, quote TEXT NOT NULL, priority INTEGER NOT NULL,
-        related TEXT NOT NULL, status TEXT NOT NULL, changed_by TEXT, expires REAL,
-        PRIMARY KEY(scope,name,id))""")
-
-
 @dataclass(frozen=True)
 class Item:
     source: int

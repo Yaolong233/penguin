@@ -53,35 +53,6 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def initialize(db):
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS tasks(
-        id TEXT PRIMARY KEY, scope TEXT NOT NULL, session TEXT NOT NULL,
-        status TEXT NOT NULL, phase TEXT, reason TEXT, outcome TEXT DEFAULT 'UNKNOWN',
-        kind TEXT DEFAULT 'foreground', parent TEXT, limits_json TEXT NOT NULL,
-        updated REAL NOT NULL, pid INTEGER, retries INTEGER DEFAULT 0, version INTEGER DEFAULT 1,
-        answer TEXT, guard TEXT, held INTEGER DEFAULT 0);
-    CREATE INDEX IF NOT EXISTS tasks_by_scope ON tasks(scope,session,status);
-    CREATE UNIQUE INDEX IF NOT EXISTS one_foreground ON tasks(scope,session)
-        WHERE status IN ('RUNNING','PAUSING','CANCELLING') AND kind='foreground';
-    CREATE TABLE IF NOT EXISTS task_inputs(
-        id TEXT PRIMARY KEY, task TEXT NOT NULL, received REAL NOT NULL, text TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS inputs_by_task ON task_inputs(task);
-    CREATE TABLE IF NOT EXISTS task_runs(
-        id TEXT PRIMARY KEY, task TEXT NOT NULL, started REAL NOT NULL, elapsed REAL DEFAULT 0,
-        iterations INTEGER DEFAULT 0, calls INTEGER DEFAULT 0, tools INTEGER DEFAULT 0,
-        tokens INTEGER DEFAULT 0, incomplete INTEGER DEFAULT 0, reason TEXT, result_key TEXT);
-    CREATE INDEX IF NOT EXISTS runs_by_task ON task_runs(task);
-    CREATE TABLE IF NOT EXISTS task_ops(
-        id TEXT PRIMARY KEY, task TEXT NOT NULL, run TEXT NOT NULL, batch INTEGER NOT NULL,
-        call_id TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL,
-        result TEXT, model_text TEXT, ref TEXT);
-    CREATE TABLE IF NOT EXISTS tool_decisions(
-        op TEXT PRIMARY KEY, code TEXT, decision TEXT NOT NULL, created REAL NOT NULL, decided REAL);
-    CREATE INDEX IF NOT EXISTS ops_by_task ON task_ops(task);
-    """)
-
-
 def usage(db, task):
     return db.execute(
         """SELECT coalesce(sum(iterations),0),coalesce(sum(tools),0),

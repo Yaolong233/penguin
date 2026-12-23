@@ -173,9 +173,6 @@ class FileTools:
     def __init__(self, workspace, sessions):
         self.root = workspace.root
         self.db = sessions.db
-        self.db.execute("""CREATE TABLE IF NOT EXISTS file_backups(
-            id TEXT PRIMARY KEY, task TEXT, path TEXT, original BLOB, after_hash TEXT, created REAL)""")
-
     def tools(self):
         write = ToolPolicy(
             side_effect=True,

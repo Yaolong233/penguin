@@ -41,6 +41,26 @@ def unique_object(pairs):
 
 
 @dataclass(frozen=True)
+class ToolResult:
+    """Explicit plugin outcome. Text remains the only payload exposed to the model."""
+    text: str
+    failed: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.text, str) or type(self.failed) is not bool:
+            raise TypeError('工具返回值需要文本正文和布尔失败标志')
+
+    @classmethod
+    def adapt(cls, result):
+        if isinstance(result, cls):
+            return result
+        if not isinstance(result, str):
+            raise TypeError('工具必须返回字符串或 ToolResult')
+        # Legacy handlers signal failure with this prefix.
+        return cls(result, failed=result.startswith('工具失败'))
+
+
+@dataclass(frozen=True)
 class PreparedChange:
     preview: str
     commit: object
@@ -203,18 +223,18 @@ class ToolRegistry:
         if not self.allowed(name):
             if run:
                 approvals.record(run, op, 'DENIED')
-            return '工具失败：工具未开放。'
+            return ToolResult('工具失败：工具未开放。', failed=True)
         tool = self.entries[name]
         try:
             params = tool.parse(raw)
         except (ValueError, TypeError, RecursionError):
             if run:
                 approvals.record(run, op, 'INVALID')
-            return '工具失败：参数不符合工具定义，请检查必填项、类型和额外字段。'
+            return ToolResult('工具失败：参数不符合工具定义，请检查必填项、类型和额外字段。', failed=True)
         change = None
         if name in self.reviewed:
             if not run or not op:
-                return '工具失败：缺少本地审批通道，未执行。'
+                return ToolResult('工具失败：缺少本地审批通道，未执行。', failed=True)
             if tool.staged:
                 try:
                     change = await invoke(tool.handler, **params)
@@ -223,10 +243,10 @@ class ToolRegistry:
                 except (OSError, ValueError, TypeError) as exc:
                     approvals.record(run, op, 'INVALID')
                     reason = str(exc) if type(exc) is ValueError else '请核对路径、权限及文本格式'
-                    return f'工具失败：{reason}，未执行。'
+                    return ToolResult(f'工具失败：{reason}，未执行。', failed=True)
             decision = await approvals.request(run, op, tool, params, change.preview if change else '')
             if decision != 'APPROVED':
-                return f'工具失败：审批未通过（{decision}），操作未执行，请勿重试。'
+                return ToolResult(f'工具失败：审批未通过（{decision}），操作未执行，请勿重试。', failed=True)
         elif run:
             approvals.record(run, op, 'AUTO')
         if run:
@@ -237,11 +257,9 @@ class ToolRegistry:
                 result = await invoke(change.commit)
             else:
                 result = await invoke(tool.handler, *args, **params)
-            if not isinstance(result, str):
-                raise TypeError
-            return result
+            return ToolResult.adapt(result)
         except Exception as exc:
             if tool.policy.side_effect:
                 # Execution may already have changed external state. Keep the operation UNKNOWN.
                 raise RuntimeError(f'{name} 结果未知，请核验后再操作。') from exc
-            return f'工具失败：{type(exc).__name__}，请检查输入及可用资源。'
+            return ToolResult(f'工具失败：{type(exc).__name__}，请检查输入及可用资源。', failed=True)

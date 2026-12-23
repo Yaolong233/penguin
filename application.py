@@ -1,0 +1,163 @@
+"""Construct an assistant independently of terminal I/O."""
+
+from dataclasses import dataclass
+from functools import partial
+import os
+
+from agent import Agent
+from budget import ContextBudget, Limits
+from command_tool import command_tool
+from context_builder import ContextBuilder
+from embeddings import LocalEmbeddings
+from file_tools import FileTools
+from loop import AgentLoop
+from provider import chat, needs_quoted_history, Timeouts
+from skills import SkillLibrary, skill_tool
+from tool_registry import ToolRegistry, load_plugins
+from web_tools import web_tools
+from workspace import builtin_tools
+
+
+@dataclass(frozen=True)
+class ModelProfile:
+    window: int | None = None
+    quote_history: bool = False
+
+    @classmethod
+    def configured(cls):
+        window = 1_000_000 if os.getenv('ASSISTANT_MODEL') == 'deepseek-flash' else None
+        return cls(window, needs_quoted_history())
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    limits: Limits = Limits()
+    context: ContextBudget = ContextBudget()
+    timeouts: Timeouts = Timeouts()
+    profile: ModelProfile = ModelProfile()
+    summary_model: str | None = None
+    plugins: tuple[str, ...] = ()
+    disabled: tuple[str, ...] = ()
+    allowed: tuple[str, ...] = ()
+    reviewed: tuple[str, ...] = ()
+    skills: bool = True
+    memory: bool = True
+    learning: bool = True
+    llm_memory: bool = False
+    embedding_model: str | None = None
+    embedding_port: int = 11434
+    embedding_threshold: float = 0.65
+
+
+def build_agent(sessions, workspace, config, servers, trace):
+    model = partial(chat, settings=config.timeouts)
+    summary = partial(model, model=config.summary_model) if config.summary_model else None
+    encoder = None
+    if config.embedding_model and config.memory:
+        encoder = LocalEmbeddings(config.embedding_model, config.embedding_port, config.embedding_threshold)
+    tools = list(load_plugins(config.plugins))
+    allowed = list(config.allowed)
+    for server in servers:
+        tools.extend(server.tools)
+        allowed.extend(t.name for t in server.tools if t.original in server.allow)
+    return make_agent(
+        sessions,
+        workspace,
+        model,
+        config.limits,
+        trace,
+        config.context,
+        profile=config.profile,
+        summary_model=summary,
+        encoder=encoder,
+        extra_tools=tools,
+        disabled=config.disabled,
+        allow_effects=allowed,
+        require_approval=config.reviewed,
+        skills_enabled=config.skills,
+        memory_enabled=config.memory,
+        learning=config.learning,
+        llm_memory=config.llm_memory,
+    )
+
+
+def make_agent(
+    sessions,
+    workspace,
+    model=chat,
+    limits=Limits(),
+    trace=print,
+    context=ContextBudget(),
+    *,
+    config_dir=None,
+    providers=(),
+    previews=None,
+    summary_model=None,
+    policies=None,
+    extra_tools=(),
+    disabled=(),
+    allow_effects=(),
+    require_approval=(),
+    skills_enabled=True,
+    memory_enabled=True,
+    learning=True,
+    llm_memory=False,
+    encoder=None,
+    profile=None,
+):
+    if sessions.root != str(workspace.root):
+        raise ValueError('会话与工具的工作区不一致')
+    if profile is None:
+        # Compatibility for callers passing the built-in transport directly.
+        transport = model.func if isinstance(model, partial) else model
+        profile = ModelProfile.configured() if transport is chat else ModelProfile()
+    if context.window is None:
+        context = ContextBudget(profile.window)
+    disabled, require_approval = set(disabled), set(require_approval)
+    if not skills_enabled:
+        disabled.add('load_skill')
+    skills = None if 'load_skill' in disabled else SkillLibrary(config_dir)
+    builder = ContextBuilder(
+        workspace.root,
+        config_dir=config_dir,
+        providers=providers,
+        skills=skills,
+        quote_history=profile.quote_history,
+    )
+    for restricted in (disabled, require_approval):
+        if 'read_file' in restricted:
+            restricted.add('search_text')
+    registry = ToolRegistry(
+        [
+            *builtin_tools(workspace),
+            *FileTools(workspace, sessions).tools(),
+            command_tool(workspace.root),
+            *web_tools(),
+            skill_tool(),
+            *extra_tools,
+        ],
+        disabled=disabled,
+        allow_effects=allow_effects,
+        require_approval=require_approval,
+        policies=policies,
+    )
+    loop = AgentLoop(
+        model,
+        registry,
+        registry.schemas(),
+        limits,
+        trace,
+        context,
+        summary_model,
+        {**registry.policies, **(policies or {})},
+    )
+    return Agent(
+        sessions,
+        loop,
+        builder,
+        previews,
+        memory_enabled=memory_enabled,
+        learning=learning,
+        llm_memory=llm_memory,
+        encoder=encoder,
+    )

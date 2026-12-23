@@ -145,5 +145,5 @@ class Skills(unittest.IsolatedAsyncioTestCase):
                 library.body(path)
 
     def test_no_skills_skips_discovery(self):
-        with patch('assistant.SkillLibrary', side_effect=AssertionError('loaded despite disabling')):
+        with patch('application.SkillLibrary', side_effect=AssertionError('loaded despite disabling')):
             self.assertIsNone(self.agent(skills_enabled=False).builder.skills)

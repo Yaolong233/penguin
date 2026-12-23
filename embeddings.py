@@ -111,11 +111,3 @@ class LocalEmbeddings:
             if score >= self.threshold:
                 scores[mid] = score
         return dict(sorted(scores.items(), key=lambda p: p[1], reverse=True)[:4])
-
-
-def initialize(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS memory_vectors(
-        scope TEXT NOT NULL,provider TEXT NOT NULL,id TEXT NOT NULL,vector BLOB NOT NULL,
-        PRIMARY KEY(scope,provider,id))""")
-    db.execute("""CREATE TRIGGER IF NOT EXISTS remove_memory_vectors AFTER DELETE ON long_term_memory
-        BEGIN DELETE FROM memory_vectors WHERE scope=OLD.scope AND id=OLD.id; END""")

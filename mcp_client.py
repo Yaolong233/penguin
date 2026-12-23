@@ -14,7 +14,7 @@ import signal
 
 from loop_guard import ToolPolicy
 from runtime import CURRENT_RUN
-from tool_registry import Tool, PreparedChange, unique_object
+from tool_registry import Tool, ToolResult, PreparedChange, unique_object
 
 MODERN = '2026-07-28'
 LEGACY = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
@@ -297,7 +297,7 @@ def adapt(server, item):
                 return '工具失败：服务状态变化，未发送请求，请重启后重新核对。'
             remaining = min(server.timeout, CURRENT_RUN.get().budget.remaining())
             result = await server.request('tools/call', dict(name=original, arguments=args), remaining)
-            return render(result)
+            return ToolResult(render(result), failed=bool(result.get('isError')))
 
         return PreparedChange(
             f'MCP 服务 {server.name} · 工具 {original} · 最长 {server.timeout} 秒。参数将交给本地服务。',
