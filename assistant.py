@@ -166,7 +166,29 @@ def parse_options():
     parser.add_argument('--embedding-port', type=int, default=11434, help='127.0.0.1 上的向量服务端口')
     parser.add_argument('--embedding-threshold', type=float, default=0.65, help='向量召回的余弦相似度下限')
     parser.add_argument('--no-memory', action='store_true', help='本次关闭长期记忆读写，保留会话历史')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--feishu', action='store_true', help='使用飞书个人私聊长连接，需要 --online')
+    modes.add_argument('--feishu-pair', action='store_true', help='仅获取本人的飞书私聊身份')
+    parser.add_argument('--feishu-read', action='store_true', help='允许已配对的私聊只读访问工作区')
     options = parser.parse_args()
+    if options.feishu_read and not options.feishu:
+        parser.error('--feishu-read 需要 --feishu')
+    if options.feishu and not options.online:
+        parser.error('--feishu 需要 --online')
+    if options.feishu or options.feishu_pair:
+        if (
+            options.demo
+            or options.session is not None
+            or options.mcp
+            or options.tool_plugin
+            or options.allow_effect
+            or options.web
+            or options.auto_resume
+            or options.llm_memory
+            or options.embedding_model
+        ):
+            parser.error('飞书模式使用独立私聊，不支持演示、指定会话、外部工具、自动恢复或个人记忆')
+
     allowed = list(options.allow_effect)
     if options.web:
         if not options.online:
@@ -219,6 +241,13 @@ def parse_options():
 
 async def cli():
     parser, options, config = parse_options()
+    if options.feishu or options.feishu_pair:
+        import feishu
+
+        try:
+            return await feishu.run(options, config)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            parser.error(str(exc))
     if options.demo:
         print('🐧 Penguin · 离线模拟模型 · 读取真实样例文件')
         with TemporaryDirectory() as directory:

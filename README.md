@@ -425,9 +425,39 @@ unset BRAVE_SEARCH_API_KEY
 | `/reset` | 重置当前会话上下文，旧问答仍保存在本地，但不再进入历史和模型请求 |
 | `/quit` | 退出 |
 
-## 接入消息渠道
+## 飞书个人私聊
 
-目前提供 Python 接口 `gateway.Gateway`，尚未内置微信、QQ 或飞书登录和收发功能。可用 `python -m unittest test_gateway` 在本地验证模拟渠道。
+使用飞书自建应用机器人，企鹅在本机主动建立长连接，无需公网回调地址。仅支持同租户的一位用户与机器人的文字私聊。图片、文件、群聊和其他用户的消息会被忽略。
+
+1. 在[飞书开发者后台](https://open.feishu.cn/app)创建企业自建应用，启用机器人，建议把可用范围限制为本人。申请 `im:message.p2p_msg:readonly` 和 `im:message:send_as_bot`。
+2. 在项目目录启动配对。使用下方命令在本机输入凭证，App Secret 不会回显。配对不调用模型。
+3. 保持进程运行，在「事件与回调」选择[长连接接收事件](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)，添加[接收消息](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive)事件 `im.message.receive_v1`，保存并发布版本，按租户要求完成审批。
+4. 私聊机器人，原样发送终端显示的配对码。有效期 5 分钟，超时可重跑配对。成功后在本机核对并执行打印的三行 `export` 命令，分别绑定租户、用户和私聊。企鹅不会自动信任第一位发消息的人。
+
+```zsh
+source .venv/bin/activate
+uv pip install 'lark-oapi==1.10.0' 'aiohttp>=3.11,<4'
+export FEISHU_APP_ID='你的应用App ID'
+read -rs 'FEISHU_APP_SECRET?App Secret: '
+export FEISHU_APP_SECRET
+./penguin --feishu-pair
+```
+
+在同一终端按上文设置模型环境变量（如已 unset，请重新输入密钥），再启动助手。
+
+```zsh
+./penguin --feishu --online --workspace ./notes
+```
+
+工作区需要已存在。等待「飞书长连接已建立」，私聊发送“你好”测试。按 Ctrl+C 停止。环境变量仅在当前终端有效，重新打开终端后需重新设置。不要将密钥写入仓库。
+
+默认不开工具，不加载终端个人配置、技能或长期记忆。加 `--feishu-read` 可允许本人读取指定工作区、检索本会话历史。请选用不含敏感文件的目录，问题、历史和读取内容可能发送到模型服务。不会从飞书执行本地审批、写文件或运行命令。
+
+长回复会分段发送，部分成功后只重试未确认段。每段使用稳定的 UUID，飞书[发送消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create)的去重窗口为 1 小时，超出窗口后丢失回执仍可能造成重复消息。
+
+## 接入其他消息渠道
+
+目前提供 Python 接口 `gateway.Gateway`，已内置飞书私聊，微信和 QQ 暂未接入。可用 `python -m unittest test_gateway` 在本地验证模拟渠道。
 
 每个渠道账号使用独立的可信适配器。适配器的 `verify` 必须验证平台原始事件、接收账号、发送者和会话归属，验证通过后返回 `Incoming`。仅登记的私聊可用，群聊和未知来源会被拒绝。远程文本不执行本地命令。默认不开放工具，只有显式列入 `read_access` 的私聊可以使用已启用且无需审批的文件查找、搜索、读取和本会话历史检索工具。
 

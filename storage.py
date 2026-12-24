@@ -162,7 +162,14 @@ def _version_two(db):
     db.execute('CREATE INDEX deliveries_by_route ON deliveries(scope,session,state,due)')
 
 
-MIGRATIONS = (_version_one, _version_two)
+def _version_three(db):
+    db.execute('CREATE TABLE IF NOT EXISTS feishu_progress(delivery TEXT PRIMARY KEY,sent INTEGER NOT NULL)')
+    db.execute("""CREATE TRIGGER IF NOT EXISTS clear_feishu_progress AFTER UPDATE OF state ON deliveries
+        WHEN NEW.state IN ('ACKED','CANCELLED')
+        BEGIN DELETE FROM feishu_progress WHERE delivery=NEW.id; END""")
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three)
 
 
 def open_database(path):
