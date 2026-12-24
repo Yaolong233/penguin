@@ -98,6 +98,15 @@ class PrivateText(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.adapter.send(MessageSource('feishu', 'other', 'oc_chat'), reply)
 
+    def test_system_network_keeps_sdk_headers_and_explicit_options(self):
+        for proxy in (None, 'http://localhost:9000'):
+            ws = SimpleNamespace(_ws_connect_kwargs=Mock(return_value={'proxy': proxy, 'headers': 'ok'}))
+            feishu_ws.use_system_network(ws)
+            expected = {'headers': 'ok'}
+            if proxy:
+                expected['proxy'] = proxy
+            self.assertEqual(ws._ws_connect_kwargs(None), expected)
+
     def test_flags_fail_closed(self):
         from assistant import parse_options
 
@@ -186,3 +195,12 @@ for i,expected in enumerate(['ok','retry','ok']):
         with patch('sys.stderr'), self.assertRaises(RuntimeError):
             await self.adapter.send(PEER, reply)
         self.assertEqual(req.body.uuid, create.call_args.args[0].body.uuid)
+
+        from lark_oapi.core.exception import ObtainAccessTokenException
+        from io import StringIO
+
+        create.side_effect = ObtainAccessTokenException('token', 21001, 'sensitive')
+        with patch('sys.stderr', new_callable=StringIO) as err, self.assertRaises(RuntimeError):
+            await self.adapter.send(PEER, reply)
+        self.assertIn('21001', err.getvalue())
+        self.assertNotIn('sensitive', err.getvalue())

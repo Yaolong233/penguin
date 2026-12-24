@@ -38,11 +38,30 @@ class ConnectionStatus(logging.Handler):
             print('飞书连接或事件处理异常，请检查凭证、网络与订阅。', file=sys.stderr, flush=True)
 
 
+def use_system_network(ws):
+    # lark-oapi 1.10 forces proxy=None. In the isolated receiver only,
+    # let websockets 15 choose macOS network settings and honor no_proxy.
+    original = getattr(ws, '_ws_connect_kwargs', None)
+    if original is None:
+        return
+
+    def connect_options(*args, **kwargs):
+        options = original(*args, **kwargs)
+        if options.get('proxy') is None:
+            options.pop('proxy', None)
+        return options
+
+    ws._ws_connect_kwargs = connect_options
+
+
 def main():
     pipe = sys.stdout
     sys.stdout = sys.stderr
     import lark_oapi as lark
 
+    from lark_oapi.ws import client as ws
+
+    use_system_network(ws)
     logger = logging.getLogger('Lark')
     logger.handlers[:] = [ConnectionStatus()]
     logger.propagate = False

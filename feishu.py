@@ -76,7 +76,15 @@ class Feishu:
             .build()
         )
         request = CreateMessageRequest.builder().receive_id_type('open_id').request_body(body).build()
-        response = self.client.im.v1.message.create(request)
+        from lark_oapi.core.exception import ObtainAccessTokenException
+
+        try:
+            response = self.client.im.v1.message.create(request)
+        except ObtainAccessTokenException as exc:
+            code = exc.code if type(exc.code) is int else '未知'
+            reason = '平台策略拒绝访问，请联系飞书支持' if code == 21001 else '请检查应用授权'
+            print(f'飞书未签发发送令牌（{code}），{reason}。回复已保留。', file=sys.stderr)
+            raise RuntimeError('飞书发送令牌不可用') from None
         if not response.success() or not getattr(response.data, 'message_id', None):
             print(f'飞书未确认发送，错误码 {response.code}，等待补发。', file=sys.stderr)
             raise RuntimeError('飞书发送未确认')
