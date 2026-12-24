@@ -5,6 +5,7 @@ import json
 import math
 import os
 from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,13 @@ def needs_quoted_history():
     return host == 'api.deepseek.com' or 'deepseek' in os.getenv('ASSISTANT_MODEL', '').lower()
 
 
+def model_proxy(host):
+    # Respect system HTTPS routing without loading .netrc credentials.
+    if not host or host in ('localhost', '127.0.0.1', '::1') or proxy_bypass(host):
+        return None
+    return getproxies().get('https')
+
+
 async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), model=None):
     model = model or os.getenv('ASSISTANT_MODEL')
     key = os.getenv('ASSISTANT_API_KEY')
@@ -187,6 +195,7 @@ async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), mod
         async with aiohttp.ClientSession(timeout=transport) as session:
             response = await asyncio.wait_for(session.post(
                 base + '/chat/completions', headers=headers, json=body, allow_redirects=False,
+                proxy=model_proxy(url.hostname),
             ), remaining())
             async with response:
                 if response.status != 200:

@@ -8,12 +8,23 @@ from unittest.mock import patch
 
 from agent import AgentRequest, CLI
 from assistant import SessionManager, Workspace, make_agent
-from provider import Timeouts, chat
+from provider import Timeouts, chat, model_proxy
 
 try:
     from aiohttp import web
 except ImportError:
     web = None
+
+
+class NetworkRoute(unittest.TestCase):
+    def test_local_and_excluded_hosts_never_use_system_proxy(self):
+        proxy = 'http://example.test:8080'
+        with patch('provider.getproxies', return_value={'https': proxy}), patch(
+            'provider.proxy_bypass', side_effect=lambda host: host == 'excluded.test'
+        ):
+            for host in ('localhost', '127.0.0.1', '::1', 'excluded.test'):
+                self.assertIsNone(model_proxy(host))
+            self.assertEqual(model_proxy('api.deepseek.com'), proxy)
 
 
 def frame(delta=None, finish=None, usage=None):
