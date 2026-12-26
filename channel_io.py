@@ -22,7 +22,7 @@ class Inbox:
         self.db = manager.db
         self.timers = {}
 
-    def accept(self, key, event, text, channel, mode=None):
+    def accept(self, key, event, text, channel, mode=None, *, context=''):
         scope, _ = self.manager.owner(key)
         if not isinstance(event, str) or not event.strip() or len(event) > 512:
             raise ValueError('需要有效的平台事件 ID')
@@ -36,6 +36,8 @@ class Inbox:
                 return Acceptance(old[0], True)
             mid, now = uuid4().hex, time.time()
             self.db.execute('INSERT INTO channel_events VALUES(?,?,?)', (scope, event, mid))
+            if context:
+                self.db.execute('INSERT INTO reply_context VALUES(?,?)', (mid, context))
             row = self._buffer(key)
             if row:
                 task = row[0]

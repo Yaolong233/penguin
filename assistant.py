@@ -167,15 +167,24 @@ def parse_options():
     parser.add_argument('--embedding-threshold', type=float, default=0.65, help='向量召回的余弦相似度下限')
     parser.add_argument('--no-memory', action='store_true', help='本次关闭长期记忆读写，保留会话历史')
     modes = parser.add_mutually_exclusive_group()
+    for channel in ('wechat', 'qq'):
+        modes.add_argument('--' + channel, action='store_true', help='运行已绑定的个人私聊')
+        modes.add_argument('--' + channel + '-pair', action='store_true', help='扫码绑定个人私聊')
+    parser.add_argument('--chat-read', action='store_true', help='允许微信或 QQ 只读访问工作区')
     modes.add_argument('--feishu', action='store_true', help='使用飞书个人私聊长连接，需要 --online')
     modes.add_argument('--feishu-pair', action='store_true', help='仅获取本人的飞书私聊身份')
     parser.add_argument('--feishu-read', action='store_true', help='允许已配对的私聊只读访问工作区')
     options = parser.parse_args()
+    if options.chat_read and not (options.wechat or options.qq):
+        parser.error('--chat-read 需要 --wechat 或 --qq')
+    if (options.wechat or options.qq) and not options.online:
+        parser.error('微信和 QQ 私聊需要 --online')
     if options.feishu_read and not options.feishu:
         parser.error('--feishu-read 需要 --feishu')
     if options.feishu and not options.online:
         parser.error('--feishu 需要 --online')
-    if options.feishu or options.feishu_pair:
+    personal_chat = options.wechat or options.wechat_pair or options.qq or options.qq_pair
+    if options.feishu or options.feishu_pair or personal_chat:
         if (
             options.demo
             or options.session is not None
@@ -187,7 +196,7 @@ def parse_options():
             or options.llm_memory
             or options.embedding_model
         ):
-            parser.error('飞书模式使用独立私聊，不支持演示、指定会话、外部工具、自动恢复或个人记忆')
+            parser.error('渠道模式使用独立私聊，不支持演示、指定会话、外部工具、自动恢复或个人记忆')
 
     allowed = list(options.allow_effect)
     if options.web:
@@ -241,6 +250,15 @@ def parse_options():
 
 async def cli():
     parser, options, config = parse_options()
+    if options.wechat or options.wechat_pair or options.qq or options.qq_pair:
+        try:
+            import messengers
+
+            return await messengers.run(options, config)
+        except ImportError as exc:
+            parser.error(f'缺少 {exc.name}，请按 README 安装私聊依赖')
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            parser.error(str(exc))
     if options.feishu or options.feishu_pair:
         import feishu
 

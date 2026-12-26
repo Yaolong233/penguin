@@ -425,6 +425,27 @@ unset BRAVE_SEARCH_API_KEY
 | `/reset` | 重置当前会话上下文，旧问答仍保存在本地，但不再进入历史和模型请求 |
 | `/quit` | 退出 |
 
+## 微信和 QQ 个人私聊
+
+通过微信 iLink 或 QQ 官方机器人收发文字。电脑需要保持联网和进程运行，无需公网地址。每个渠道只接受平台确认的扫码本人，忽略群聊和其他联系人。每个渠道单独启动一个进程，避免重复启动同一账号。
+
+在项目目录安装可选依赖。需要可用的系统钥匙串。
+
+```sh
+python -m pip install aiohttp keyring segno cryptography
+```
+
+选择一个渠道完成配对。用对应手机应用扫描终端里的二维码，核对账号和授权范围。配对不需要模型密钥。重新配对会替换本机该渠道的绑定。
+
+| 渠道 | 首次扫码 | 配好模型后启动 |
+| --- | --- | --- |
+| 微信 | `python penguin --wechat-pair` | `python penguin --online --wechat` |
+| QQ | `python penguin --qq-pair` | `python penguin --online --qq` |
+
+启动前按上文设置 `ASSISTANT_MODEL`、`ASSISTANT_BASE_URL` 和 `ASSISTANT_API_KEY`。在手机上给机器人发送“你好”测试。按 Ctrl+C 停止。微信登录过期时重新扫码。QQ 断线后会尝试恢复连接，平台回复时限或条数限制可能导致补发失败。微信接口确认提交不代表对方已读。
+
+默认关闭工具、个人记忆和技能。需要只读检索时可追加 `--chat-read --workspace /path/to/folder`。消息、对话历史和允许读取的内容会提供给模型。绑定凭据保存在系统钥匙串的 `penguin.personal.chat` 下。对话、微信回复上下文和同步进度保存在本机 `.sessions.sqlite3`，请勿分享该文件。
+
 ## 飞书个人私聊
 
 使用飞书自建应用机器人，企鹅在本机主动建立长连接，无需公网回调地址。仅支持同租户的一位用户与机器人的文字私聊。图片、文件、群聊和其他用户的消息会被忽略。
@@ -457,7 +478,7 @@ export FEISHU_APP_SECRET
 
 ## 接入其他消息渠道
 
-目前提供 Python 接口 `gateway.Gateway`，已内置飞书私聊，微信和 QQ 暂未接入。可用 `python -m unittest test_gateway` 在本地验证模拟渠道。
+目前提供 Python 接口 `gateway.Gateway`，已内置微信、QQ 和飞书私聊。可用 `python -m unittest test_gateway` 在本地验证模拟渠道。
 
 每个渠道账号使用独立的可信适配器。适配器的 `verify` 必须验证平台原始事件、接收账号、发送者和会话归属，验证通过后返回 `Incoming`。仅登记的私聊可用，群聊和未知来源会被拒绝。远程文本不执行本地命令。默认不开放工具，只有显式列入 `read_access` 的私聊可以使用已启用且无需审批的文件查找、搜索、读取和本会话历史检索工具。
 

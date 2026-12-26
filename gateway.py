@@ -17,6 +17,7 @@ class Incoming:
     source: MessageSource
     event_id: str
     text: str
+    context: str = ''
 
 
 class Adapter(Protocol):
@@ -64,7 +65,9 @@ class Gateway:
             raise PermissionError('未验证或未授权的消息来源')
         key = self.keys[event.source]
         # Remote text cannot invoke local commands, approvals, or task controls.
-        return self.manager.inbox.accept(key, event.event_id, event.text, self.manager.channel(key))
+        return self.manager.inbox.accept(
+            key, event.event_id, event.text, self.manager.channel(key), context=event.context
+        )
 
     def recover(self):
         for key in self.keys.values():

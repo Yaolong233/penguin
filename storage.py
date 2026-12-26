@@ -169,7 +169,16 @@ def _version_three(db):
         BEGIN DELETE FROM feishu_progress WHERE delivery=NEW.id; END""")
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three)
+def _version_four(db):
+    db.execute('CREATE TABLE IF NOT EXISTS reply_context(input_id TEXT PRIMARY KEY,token TEXT NOT NULL)')
+    db.execute('CREATE TABLE IF NOT EXISTS chat_cursor(scope TEXT PRIMARY KEY,cursor TEXT NOT NULL)')
+    db.execute('CREATE TABLE IF NOT EXISTS chat_progress(delivery TEXT PRIMARY KEY,sent INTEGER NOT NULL)')
+    db.execute("""CREATE TRIGGER IF NOT EXISTS clear_chat_progress AFTER UPDATE OF state ON deliveries
+        WHEN NEW.state IN ('ACKED','CANCELLED')
+        BEGIN DELETE FROM chat_progress WHERE delivery=NEW.id; END""")
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four)
 
 
 def open_database(path):
