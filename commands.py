@@ -16,6 +16,7 @@ TASK_COMMANDS = {
     '/pause',
     '/continue',
     '/stop',
+    '/cancel-agent',
     '/steer',
     '/queue',
     '/bg',

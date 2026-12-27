@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from functools import partial
 import os
 
-from agent import Agent
+from agent import Agent, CLI
+from extraction import Extractor
+from memory import MemoryStore
 from budget import ContextBudget, Limits
 from command_tool import command_tool
 from context_builder import ContextBuilder
@@ -47,15 +49,27 @@ class RuntimeConfig:
     embedding_model: str | None = None
     embedding_port: int = 11434
     embedding_threshold: float = 0.65
+    disabled_plugins: tuple[str, ...] = ()
+    multi_agent: bool = False
 
 
-def build_agent(sessions, workspace, config, servers, trace):
-    model = partial(chat, settings=config.timeouts)
+def build_agent(
+    sessions,
+    workspace,
+    config,
+    servers,
+    trace,
+    *,
+    model_factory=None,
+    memory_factory=MemoryStore,
+    observer=None,
+):
+    model = model_factory(config) if model_factory else partial(chat, settings=config.timeouts)
     summary = partial(model, model=config.summary_model) if config.summary_model else None
     encoder = None
     if config.embedding_model and config.memory:
         encoder = LocalEmbeddings(config.embedding_model, config.embedding_port, config.embedding_threshold)
-    tools = list(load_plugins(config.plugins))
+    tools = list(load_plugins(config.plugins, disabled=config.disabled_plugins))
     allowed = list(config.allowed)
     for server in servers:
         tools.extend(server.tools)
@@ -78,6 +92,9 @@ def build_agent(sessions, workspace, config, servers, trace):
         memory_enabled=config.memory,
         learning=config.learning,
         llm_memory=config.llm_memory,
+        memory_factory=memory_factory,
+        observer=observer,
+        multi_agent=config.multi_agent,
     )
 
 
@@ -104,6 +121,9 @@ def make_agent(
     llm_memory=False,
     encoder=None,
     profile=None,
+    memory_factory=MemoryStore,
+    observer=None,
+    multi_agent=False,
 ):
     if sessions.root != str(workspace.root):
         raise ValueError('会话与工具的工作区不一致')
@@ -127,6 +147,12 @@ def make_agent(
     for restricted in (disabled, require_approval):
         if 'read_file' in restricted:
             restricted.add('search_text')
+    team_factory = None
+    if multi_agent:
+        from delegation import Team, delegation_tools
+
+        extra_tools = [*extra_tools, *delegation_tools()]
+        team_factory = partial(Team, workspace)
     registry = ToolRegistry(
         [
             *builtin_tools(workspace),
@@ -151,13 +177,19 @@ def make_agent(
         summary_model,
         {**registry.policies, **(policies or {})},
     )
+    memory = None
+    if memory_enabled:
+        memory = memory_factory(
+            sessions.db, sessions.scope(CLI), learning=learning, encoder=encoder, initialize=False
+        )
+    extractor = Extractor(memory, loop) if llm_memory and memory and learning else None
     return Agent(
         sessions,
         loop,
         builder,
         previews,
-        memory_enabled=memory_enabled,
-        learning=learning,
-        llm_memory=llm_memory,
-        encoder=encoder,
+        memory=memory,
+        extractor=extractor,
+        team_factory=team_factory,
+        observer=observer,
     )

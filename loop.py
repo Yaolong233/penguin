@@ -4,12 +4,20 @@ import asyncio
 from dataclasses import dataclass, replace
 import inspect
 import math
+from typing import Protocol, runtime_checkable
 
 from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
 from loop_guard import LoopGuard, DEFAULT
 from provider import validate_choice
 from runtime import REASONS
-from tool_registry import CallContext, ToolRegistry, ToolResult
+from tool_registry import CallContext, ToolResult
+
+
+@runtime_checkable
+class ToolExecutor(Protocol):
+    def schemas(self): ...
+    def allowed(self, name): ...
+    async def dispatch(self, name, raw, context, invoke): ...
 
 
 class CapacityExceeded(ValueError):
@@ -72,7 +80,7 @@ class AgentLoop:
 
     @property
     def tools(self):
-        return self.execute.schemas() if isinstance(self.execute, ToolRegistry) else self._tools
+        return self.execute.schemas() if issubclass(type(self.execute), ToolExecutor) else self._tools
 
     async def _prepare(self, messages, budget, final, recall, run):
         tools = [] if final else self.tools
@@ -94,6 +102,8 @@ class AgentLoop:
                     raise CapacityExceeded(reason)
             if recall.context.memory.refresh():
                 messages = recall.context.render() + suffix
+        if run and run.team:
+            messages = run.team.annotate(messages)
         return messages, tools
 
     def _capacity(self, messages, tools, budget, final):
@@ -130,7 +140,8 @@ class AgentLoop:
         try:
             if run:
                 run.at('FINALIZING' if final else 'THINKING')
-            request = invoke(self.model, messages, tools=tools, timeout=timeout, max_tokens=cap)
+            model = run.team.generate if run and run.team else self.model
+            request = invoke(model, messages, tools=tools, timeout=timeout, max_tokens=cap)
             choice = await run.generate(request) if run else await request
             if run:
                 run.check()
@@ -181,14 +192,18 @@ class AgentLoop:
     async def run(self, context, budget=None, *, recall=None, run=None):
         messages = list(context)
         raw = []
-        result = await self._run(messages, budget or ExecutionBudget(self.limits), recall, raw, run)
+        try:
+            result = await self._run(messages, budget or ExecutionBudget(self.limits), recall, raw, run)
+        finally:
+            if run and run.team:
+                await run.team.close()
         # Only tool exchanges are appended here. The request, history and
         # transient budget instructions must never become part of a new turn.
         exchanges = tuple({k: v for k, v in message.items() if k != 'reasoning_content'} for message in raw)
         return replace(result, exchanges=exchanges)
 
     async def _execute(self, name, args, messages, budget, recall, identifier, op):
-        if isinstance(self.execute, ToolRegistry):
+        if issubclass(type(self.execute), ToolExecutor):
             ctx = CallContext(
                 recall,
                 messages,
@@ -221,6 +236,13 @@ class AgentLoop:
         while True:
             if run:
                 run.inject(messages)
+                if run.team:
+                    run.team.advance()
+                    if not run.team.defer or budget.reason(before_model=True):
+                        await run.team.collect()
+                    run.team.defer = False
+                    if run.waiting:
+                        continue
             reason = budget.reason(before_model=True)
             if reason:
                 break
@@ -238,15 +260,19 @@ class AgentLoop:
                 if run and run.waiting:
                     messages.append(dict(role='assistant', content=self.answer(choice)))
                     continue
+                if run and run.team and run.team.pending():
+                    continue
                 return Result(self.answer(choice))
             reason = await batch.execute(msg)
             if reason:
                 break
+        if run and run.team and run.team.pending():
+            await run.team.collect()
         return await self.finish(messages, budget, reason, batch.failures, recall, run)
 
     def _guard(self, run):
         policies = self.policies
-        if isinstance(self.execute, ToolRegistry):
+        if issubclass(type(self.execute), ToolExecutor):
             # Disabled tools must not run plugin hooks during loop detection either.
             policies = {
                 name: policy if self.execute.allowed(name) else DEFAULT
@@ -317,7 +343,7 @@ class ToolBatch:
             reason = await self._poll(ticket)
             if not reason and not blocked:
                 self.budget.tools += 1
-                if self.run and not isinstance(self.loop.execute, ToolRegistry):
+                if self.run and not issubclass(type(self.loop.execute), ToolExecutor):
                     self.run.start_tool(op, ticket.policy)
                 result = await self.loop._execute(
                     name, args, self.messages, self.budget, self.recall, call['id'], op

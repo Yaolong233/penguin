@@ -166,6 +166,8 @@ def parse_options():
     parser.add_argument('--embedding-port', type=int, default=11434, help='127.0.0.1 上的向量服务端口')
     parser.add_argument('--embedding-threshold', type=float, default=0.65, help='向量召回的余弦相似度下限')
     parser.add_argument('--no-memory', action='store_true', help='本次关闭长期记忆读写，保留会话历史')
+    parser.add_argument('--multi-agent', action='store_true', help='允许终端前台委派只读研究任务')
+    parser.add_argument('--disable-plugin', action='append', default=[], help='加载前排除指定插件路径')
     modes = parser.add_mutually_exclusive_group()
     for channel in ('wechat', 'qq'):
         modes.add_argument('--' + channel, action='store_true', help='运行已绑定的个人私聊')
@@ -175,6 +177,8 @@ def parse_options():
     modes.add_argument('--feishu-pair', action='store_true', help='仅获取本人的飞书私聊身份')
     parser.add_argument('--feishu-read', action='store_true', help='允许已配对的私聊只读访问工作区')
     options = parser.parse_args()
+    if options.multi_agent and (not options.online or options.demo):
+        parser.error('--multi-agent 需要终端 --online 模式')
     if options.chat_read and not (options.wechat or options.qq):
         parser.error('--chat-read 需要 --wechat 或 --qq')
     if (options.wechat or options.qq) and not options.online:
@@ -188,6 +192,7 @@ def parse_options():
         if (
             options.demo
             or options.session is not None
+            or options.multi_agent
             or options.mcp
             or options.tool_plugin
             or options.allow_effect
@@ -234,6 +239,8 @@ def parse_options():
         ModelProfile.configured(),
         options.summary_model,
         plugins=tuple(options.tool_plugin),
+        disabled_plugins=tuple(options.disable_plugin),
+        multi_agent=options.multi_agent,
         disabled=tuple(options.disable_tool),
         allowed=tuple(allowed),
         reviewed=tuple(options.require_approval),
@@ -248,22 +255,26 @@ def parse_options():
     return parser, options, config
 
 
-async def cli():
-    parser, options, config = parse_options()
+def channel_runner(options):
     if options.wechat or options.wechat_pair or options.qq or options.qq_pair:
-        try:
-            import messengers
-
-            return await messengers.run(options, config)
-        except ImportError as exc:
-            parser.error(f'缺少 {exc.name}，请按 README 安装私聊依赖')
-        except (ValueError, OSError, sqlite3.Error) as exc:
-            parser.error(str(exc))
+        import messengers
+        return messengers.run
     if options.feishu or options.feishu_pair:
         import feishu
+        return feishu.run
 
+
+async def cli():
+    parser, options, config = parse_options()
+    try:
+        runner = channel_runner(options)
+    except ImportError as exc:
+        parser.error(f'缺少 {exc.name}，请按 README 安装私聊依赖')
+    if runner:
         try:
-            return await feishu.run(options, config)
+            return await runner(options, config)
+        except ImportError as exc:
+            parser.error(f'缺少 {exc.name}，请按 README 安装私聊依赖')
         except (ValueError, OSError, sqlite3.Error) as exc:
             parser.error(str(exc))
     if options.demo:

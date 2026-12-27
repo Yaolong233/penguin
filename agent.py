@@ -13,8 +13,7 @@ from recall import ToolRecall
 from protection import Protection
 from storage import open_database, transaction
 from runtime import TOOL_ACCESS
-from extraction import Extractor
-from memory import MAX_TOKENS, MemoryStore
+from memory import MAX_TOKENS
 from compaction import Compactor, load_checkpoint
 
 
@@ -225,14 +224,18 @@ class SessionManager:
                 commit()
 
 
+def source_is_foreground(run, request):
+    return (request.source == CLI and run.key == run.context_key
+            and not run.manager.remote)
+
+
 class Agent:
-    def __init__(self, sessions, loop, builder, previews=None, *, memory_enabled=True,
-                 learning=True, llm_memory=False, encoder=None):
-        self.memory = None
-        if memory_enabled:
-            self.memory = MemoryStore(sessions.db, sessions.scope(CLI), learning=learning,
-                                      encoder=encoder, initialize=False)
-        self.extractor = Extractor(self.memory, loop) if llm_memory and self.memory and learning else None
+    def __init__(self, sessions, loop, builder, previews=None, *, memory=None,
+                 extractor=None, team_factory=None, observer=None):
+        self.memory = memory
+        self.extractor = extractor
+        self.team_factory = team_factory
+        self.observer = observer
         self.previews = previews
         self.sessions = sessions
         self.loop = loop
@@ -301,6 +304,8 @@ class Agent:
         budget = ExecutionBudget(run.limits if run else self.loop.limits)
         if run:
             run.budget = budget
+            if self.team_factory and source_is_foreground(run, request):
+                run.team = self.team_factory(run, self.loop)
         source = request.source
         name = None
         try:

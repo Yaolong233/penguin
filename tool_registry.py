@@ -134,9 +134,17 @@ class Tool:
         return args
 
 
-def load_plugins(paths):
+def load_plugins(paths, *, disabled=()):
+    blocked = {Path(p).expanduser().resolve() for p in disabled}
+    seen = set()
     for path in paths:
         file = Path(path).expanduser()
+        identity = file.resolve()
+        if identity in blocked:
+            continue
+        if identity in seen:
+            raise ValueError('重复的插件入口')
+        seen.add(identity)
         if not file.is_absolute() or file.suffix != '.py' or not file.is_file():
             raise ValueError('工具插件必须指定现有 .py 文件的绝对路径')
         try:
@@ -253,6 +261,10 @@ class ToolRegistry:
         elif run:
             approvals.record(run, op, 'AUTO')
         if run:
+            run.check()
+            if not self.allowed(name) or (name in self.reviewed and run.waiting):
+                approvals.record(run, op, 'DENIED')
+                return ToolResult('工具失败：授权已失效。', failed=True)
             run.start_tool(op, tool.policy)
         try:
             args = (context,) if tool.contextual else ()

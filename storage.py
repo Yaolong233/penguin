@@ -178,7 +178,22 @@ def _version_four(db):
         BEGIN DELETE FROM chat_progress WHERE delivery=NEW.id; END""")
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four)
+def _version_five(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS research_slots(
+        id TEXT PRIMARY KEY, pid INTEGER NOT NULL)""")
+    # Internal reports have no route, conversation, or outbox of their own.
+    db.execute("""CREATE TABLE IF NOT EXISTS delegations(
+        id TEXT PRIMARY KEY, parent TEXT NOT NULL, revision INTEGER NOT NULL,
+        op TEXT NOT NULL UNIQUE, spec TEXT NOT NULL, state TEXT NOT NULL,
+        run TEXT, report TEXT, calls INTEGER DEFAULT 0, tokens INTEGER DEFAULT 0,
+        UNIQUE(parent,revision,spec))""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS cancel_delegations AFTER UPDATE OF status ON tasks
+        WHEN NEW.status='CANCELLED'
+        BEGIN UPDATE delegations SET state='CANCELLED' WHERE parent=NEW.id
+        AND state IN ('PENDING','RUNNING'); END""")
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five)
 
 
 def open_database(path):

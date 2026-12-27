@@ -108,6 +108,9 @@ def recover(db, scope, *, notify_interruption=False):
                 (final, cause, task, status, pid),
             ).rowcount
             if changed:
+                db.execute("""UPDATE delegations SET state=? WHERE parent=?
+                    AND state IN ('RUNNING','PENDING')""",
+                    ('CANCELLED' if final == 'CANCELLED' else 'PENDING', task))
                 if notify_interruption and final == 'INTERRUPTED':
                     db.execute("""INSERT INTO deliveries(id,task,scope,session,body)
                         SELECT r.id,t.id,t.scope,t.session,? FROM task_runs r JOIN tasks t ON t.id=r.task
@@ -145,6 +148,7 @@ class Run:
         self.waiting = []
         self.redirected = False
         self.consumed = ''
+        self.team = None
         self.children = {}
         self.children_closed = False
         self.started = time.monotonic()
@@ -210,9 +214,18 @@ class Run:
             )
         self.db.execute('UPDATE tasks SET phase=?,updated=? WHERE id=?', (self.phase, time.time(), self.task))
 
+    def observe(self, event, state):
+        observer = getattr(self.manager.agent, 'observer', None)
+        if observer:
+            try:
+                observer(dict(event=event, state=state, task=self.task, run=self.id))
+            except Exception:
+                logging.warning('忽略观察器异常')
+
     def at(self, phase):
         self.check()
         self.phase = phase
+        self.observe('phase', phase)
         with self.db:
             self.update()
 
@@ -231,6 +244,8 @@ class Run:
 
     def append_committed(self, text, redirect):
         self.waiting.append(text)
+        if self.team:
+            self.team.steer()
         if self.review and not self.review.response.done():
             self.review.response.set_result('SUPERSEDED')
         if redirect and self.model and self.phase == 'THINKING':
@@ -305,6 +320,8 @@ class Run:
             return
         self.requested = reason
         self.cancel_signal.set()
+        if self.team:
+            self.team.interrupt.set()
         status = 'CANCELLING' if reason == 'USER_STOP' else 'PAUSING'
         with self.db:
             self.db.execute('UPDATE tasks SET status=?,reason=? WHERE id=?', (status, reason, self.task))

@@ -425,6 +425,10 @@ class TaskManager:
                 f'{task} {status} {desc} · {it} 轮 · 工具 {tools} 次 · '
                 f'Token {tokens}{"（不完整）" if incomplete else ""} · {elapsed:.1f}s · {goal[:60]}'
             )
+            for uid, state, calls, spent in self.db.execute(
+                'SELECT id,state,calls,tokens FROM delegations WHERE parent=? ORDER BY rowid', (task,)
+            ):
+                lines.append(f'  子助手 {uid} {state} · 模型 {calls} 次 · Token {spent}')
             if target:
                 lines.extend(
                     f'  {name} {state} · {count} 次'
@@ -461,6 +465,10 @@ class TaskManager:
             if len(matches) != 1:
                 raise ValueError('没有可恢复的任务或有多个候选，请查看 /status 并指定任务 ID')
             task = matches[0][0]
+        if not getattr(self.agent, 'team_factory', None) and self.db.execute(
+            "SELECT 1 FROM delegations WHERE parent=? LIMIT 1", (task,)
+        ).fetchone():
+            raise ValueError('该任务包含子助手，请使用 --online --multi-agent 启动后再恢复。')
         for (name,) in self.db.execute("SELECT name FROM task_ops WHERE task=? AND state='UNKNOWN'", (task,)):
             policy = policy_for(self.agent, name)
             if policy.side_effect or not policy.safe_retry:
@@ -535,6 +543,10 @@ class TaskManager:
 
     def _foreground_control(self, key, command, arg):
         run = self.active.get(key)
+        if command == '/cancel-agent':
+            if key[0] != CLI or not run or not run.team or not arg:
+                raise ValueError('请在前台协作时使用 /cancel-agent 子助手ID')
+            return run.team.cancel(arg)
         if command == '/continue':
             return self.resume(key, arg)
         if command in ('/stop', '/pause', '/queue') and not (command == '/queue' and not arg):
