@@ -346,6 +346,7 @@ def welcome(agent, ws, servers, online):
     )
     if online:
         print('/attach 文件1 文件2 -- 问题（摘录将发给模型）')
+    print('/links   /link   /unlink   /share   /shares   /unshare   /proposals   /adopt   /discard')
     print('/remind   /schedules   /inbox [跳过条数]')
     print('/deliveries   /retry 回复ID')
     if agent.loop.workflow:

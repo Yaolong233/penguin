@@ -156,6 +156,7 @@ class Run:
         self.review_blocked = False
         self.waiting = []
         self.redirected = False
+        self.shared = {}
         self.consumed = ''
         from attachments import evidence
         self.attachments = evidence(self)
@@ -170,7 +171,7 @@ class Run:
 
     @property
     def accepting(self):
-        return not self.attachments and not self.requested and not self.children_closed and self.phase != 'FINALIZING'
+        return not self.shared and not self.attachments and not self.requested and not self.children_closed and self.phase != 'FINALIZING'
 
     def _collect_children(self):
         for child in list(self.children):

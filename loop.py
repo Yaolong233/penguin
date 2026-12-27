@@ -10,6 +10,7 @@ from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
 from loop_guard import LoopGuard, DEFAULT
 from provider import validate_choice
 from runtime import REASONS, READ_OPERATION
+from sharing import ShareChanged, guarded
 from tool_registry import CallContext, ToolResult
 
 
@@ -135,6 +136,9 @@ class AgentLoop:
             run.check()
             if run.waiting and not final:
                 return None
+        if run and run.shared:
+            from sharing import inject
+            messages = inject(run, messages)
         estimate, adjusted, cap, timeout = self._capacity(messages, tools, budget, final)
         budget.models += 1
         if not final:
@@ -146,6 +150,8 @@ class AgentLoop:
                 run.at('FINALIZING' if final else 'THINKING')
             model = run.team.generate if run and run.team else self.model
             request = invoke(model, messages, tools=tools, timeout=timeout, max_tokens=cap)
+            if run and run.shared:
+                request = guarded(run, request)
             choice = await run.generate(request) if run else await request
             if run:
                 run.check()
@@ -261,6 +267,10 @@ class AgentLoop:
                 break
             try:
                 choice = await self._next_choice(messages, budget, recall, run, batch.guard)
+            except ShareChanged:
+                # Retry without any shared context or tools under the original budget.
+                run.shared = {}
+                continue
             except CapacityExceeded as exc:
                 reason = str(exc)
                 break
@@ -269,6 +279,8 @@ class AgentLoop:
             # Injected model callables may not use the built-in HTTP transport.
             msg = validate_choice(choice)['message']
             calls = msg.get('tool_calls') or []
+            if calls and run and run.shared:
+                raise ValueError('共享回答不可调用工具')
             if not calls:
                 if run and run.waiting:
                     messages.append(dict(role='assistant', content=self.answer(choice)))

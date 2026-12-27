@@ -232,7 +232,36 @@ def _version_eight(db):
         scope TEXT,event TEXT,started REAL,PRIMARY KEY(scope,event))""")
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight)
+def _version_nine(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS owner_bindings(
+        root TEXT,channel TEXT,target TEXT UNIQUE,session TEXT,label TEXT,epoch INTEGER DEFAULT 1,
+        state TEXT DEFAULT 'off',challenge TEXT,expires REAL,attempts INTEGER DEFAULT 0,
+        PRIMARY KEY(root,channel))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_grants(
+        id TEXT PRIMARY KEY,root TEXT,channel TEXT,epoch INTEGER,memory TEXT,until REAL,
+        UNIQUE(root,channel,memory) ON CONFLICT REPLACE)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS shared_candidates(
+        id TEXT PRIMARY KEY,target TEXT,epoch INTEGER,body TEXT,expires REAL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS shared_replies(
+        delivery TEXT,grant_id TEXT,PRIMARY KEY(delivery,grant_id))""")
+    db.execute("""CREATE VIEW IF NOT EXISTS active_shares AS
+        SELECT g.id,g.root,g.channel,b.target,b.session,g.memory,m.kind,m.topic,m.value,
+               min(g.until,coalesce(m.expires,g.until)) AS until
+        FROM memory_grants g JOIN owner_bindings b ON b.root=g.root AND b.channel=g.channel
+        AND b.epoch=g.epoch JOIN long_term_memory m ON m.scope=g.root AND m.id=g.memory
+        WHERE b.state='linked'""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS invalidate_owner AFTER UPDATE OF epoch ON owner_bindings
+        BEGIN DELETE FROM memory_grants WHERE root=OLD.root AND channel=OLD.channel;
+        DELETE FROM shared_candidates WHERE target=OLD.target; END""")
+    for event in ('DELETE', 'UPDATE'):
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS invalidate_grant_{event} AFTER {event} ON long_term_memory
+            BEGIN DELETE FROM memory_grants WHERE root=OLD.scope AND memory=OLD.id; END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS invalidate_shared_reply AFTER DELETE ON memory_grants
+        BEGIN UPDATE deliveries SET state='CANCELLED',body='' WHERE state IN ('PENDING','RETRY','SENDING')
+        AND id IN (SELECT delivery FROM shared_replies WHERE grant_id=OLD.id); END""")
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine)
 
 
 def open_database(path):

@@ -5,6 +5,7 @@ import json
 import sqlite3
 
 from agent import AgentRequest, CLI
+from sharing import Sharing, COMMANDS as SHARE_COMMANDS
 from compaction import load_checkpoint
 import consolidation
 from file_tools import backups
@@ -57,6 +58,7 @@ class LocalCommands:
         self.emit = emit
         self.review = None
         self.reminders = None
+        self.sharing = Sharing(manager)
 
     def startup(self, automatic=False):
         message = self.manager.startup(self.manager.key(CLI), self.online and automatic)
@@ -171,6 +173,8 @@ class LocalCommands:
         cmd, _, arg = line.partition(' ')
         if not cmd.startswith('/'):
             self.emit(self.manager.user_text(key, line, online=self.online))
+        elif cmd in SHARE_COMMANDS:
+            self.emit(self.sharing.command(key, cmd, arg))
         elif cmd == '/attach':
             if not self.online:
                 raise ValueError('附件问答需要 --online，文字摘录将发送给当前模型')

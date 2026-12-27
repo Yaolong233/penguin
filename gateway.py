@@ -61,6 +61,9 @@ class Gateway:
         self.manager = TaskManager(agent, lambda *_: None, channels, remote=True, grants=grants)
         self.manager.allow_media = getattr(adapter,'attachments',False)
         self.keys = {source: self.manager.key(source) for source in self.peers}
+        if len(self.keys) == 1:
+            from sharing import register
+            register(self.manager, next(iter(self.keys.values())))
         self.workers = []
         self.media_lock = asyncio.Lock()
 
@@ -69,6 +72,10 @@ class Gateway:
         if not isinstance(event, Incoming) or event.source not in self.peers:
             raise PermissionError('未验证或未授权的消息来源')
         key = self.keys[event.source]
+        if isinstance(event.text, str) and event.text.strip().partition(' ')[0] in ('关联', '记忆候选'):
+            from sharing import handle
+            if receipt := handle(self.manager, key, event):
+                return receipt
         if event.attachments:
             from attachments import receive
             async with self.media_lock:

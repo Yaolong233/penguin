@@ -178,6 +178,10 @@ class Outbox:
                            WHERE task=? ORDER BY rowid DESC LIMIT 1''', (delivery, task))
 
     def _discard_stale(self, now):
+        self.db.execute("""UPDATE deliveries SET state='CANCELLED',body=''
+            WHERE state IN ('PENDING','RETRY','SENDING') AND id IN (
+                SELECT r.delivery FROM shared_replies r LEFT JOIN active_shares a
+                ON a.id=r.grant_id AND a.until>? WHERE a.id IS NULL)""", (now,))
         self.db.execute('''UPDATE deliveries SET state='CANCELLED' WHERE state IN ('PENDING','RETRY','SENDING')
             AND id IN (SELECT q.delivery FROM task_questions q JOIN tasks t ON t.id=q.task
             WHERE q.expires<=? OR q.answer IS NOT NULL OR t.status!='WAITING_USER')''', (now,))

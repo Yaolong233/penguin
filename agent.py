@@ -297,6 +297,11 @@ class Agent:
             access = None
         elif run and run.key == run.context_key and request.source.chat_type == 'private':
             access = run.manager.grants.get(request.source, frozenset())
+        if run and run.manager.remote:
+            from sharing import select
+            run.shared = select(run)
+            if run.shared:
+                access = frozenset()
         if run and run.attachments:
             access = frozenset()
             request = AgentRequest(request.content, request.source, request.session_id, tuple(run.attachments))
@@ -342,7 +347,10 @@ class Agent:
                 text, reason = result.text, result.stop_reason
                 if run:
                     run.check()
-                if run and reason == 'waiting_user':
+                if run and run.shared:
+                    from sharing import stage
+                    stage(run, result)
+                elif run and reason == 'waiting_user':
                     from workflow import suspend
                     suspend(run, result)
                 elif budget.iterations:
