@@ -225,7 +225,14 @@ def _version_seven(db):
     db.execute('CREATE INDEX IF NOT EXISTS inbox_scope ON reminder_inbox(scope)')
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven)
+def _version_eight(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS attachment_evidence(
+        input TEXT PRIMARY KEY, expires REAL NOT NULL, payload TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS media_claims(
+        scope TEXT,event TEXT,started REAL,PRIMARY KEY(scope,event))""")
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight)
 
 
 def open_database(path):
@@ -240,6 +247,8 @@ def open_database(path):
                 db.execute(f'PRAGMA user_version = {index + 1}')
             # FTS availability depends on the current SQLite build.
             init_search(db)
+            from attachments import cleanup
+            cleanup(db)
         return db
     except BaseException:
         db.close()

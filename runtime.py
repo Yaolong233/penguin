@@ -157,6 +157,8 @@ class Run:
         self.waiting = []
         self.redirected = False
         self.consumed = ''
+        from attachments import evidence
+        self.attachments = evidence(self)
         self.narrowed = bool(self.db.execute(
             'SELECT 1 FROM task_questions WHERE task=? AND changed=1', (task,)
         ).fetchone())
@@ -168,7 +170,7 @@ class Run:
 
     @property
     def accepting(self):
-        return not self.requested and not self.children_closed and self.phase != 'FINALIZING'
+        return not self.attachments and not self.requested and not self.children_closed and self.phase != 'FINALIZING'
 
     def _collect_children(self):
         for child in list(self.children):

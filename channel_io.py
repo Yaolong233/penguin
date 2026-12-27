@@ -22,7 +22,7 @@ class Inbox:
         self.db = manager.db
         self.timers = {}
 
-    def accept(self, key, event, text, channel, mode=None, *, context=''):
+    def accept(self, key, event, text, channel, mode=None, *, context='', attachments=()):
         scope, _ = self.manager.owner(key)
         if not isinstance(event, str) or not event.strip() or len(event) > 512:
             raise ValueError('需要有效的平台事件 ID')
@@ -38,7 +38,10 @@ class Inbox:
             self.db.execute('INSERT INTO channel_events VALUES(?,?,?)', (scope, event, mid))
             if context:
                 self.db.execute('INSERT INTO reply_context VALUES(?,?)', (mid, context))
-            if (self.manager.remote and text.strip().upper().startswith(('答 Q', '改 Q'))
+            if attachments:
+                from attachments import store
+                store(self.db, mid, attachments)
+            if (not attachments and self.manager.remote and text.strip().upper().startswith(('答 Q', '改 Q'))
                     and (self.manager.agent.loop.workflow or self.db.execute(
                         'SELECT 1 FROM task_questions q JOIN tasks t ON q.task=t.id WHERE t.scope=?',
                         (scope,)
@@ -122,6 +125,9 @@ class Inbox:
                 self._schedule(key, row[1] - time.time())
                 return
             task = row[0]
+            if attach and self.db.execute('''SELECT 1 FROM attachment_evidence e JOIN task_inputs i
+                                            ON i.id=e.input WHERE i.task=?''', (task,)).fetchone():
+                attach = False
             if attach:
                 parts = self.db.execute(
                     'SELECT text FROM task_inputs WHERE task=? ORDER BY rowid', (task,)

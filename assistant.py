@@ -166,6 +166,7 @@ def parse_options():
     parser.add_argument('--embedding-port', type=int, default=11434, help='127.0.0.1 上的向量服务端口')
     parser.add_argument('--embedding-threshold', type=float, default=0.65, help='向量召回的余弦相似度下限')
     parser.add_argument('--no-memory', action='store_true', help='本次关闭长期记忆读写，保留会话历史')
+    parser.add_argument('--attachments', action='store_true', help='允许微信或 QQ 私聊读取附件并发送文字摘录给模型')
     parser.add_argument('--workflow', action='store_true', help='允许前台计划与主动澄清')
     parser.add_argument('--multi-agent', action='store_true', help='允许终端前台委派只读研究任务')
     parser.add_argument('--disable-plugin', action='append', default=[], help='加载前排除指定插件路径')
@@ -180,6 +181,8 @@ def parse_options():
     modes.add_argument('--feishu-pair', action='store_true', help='仅获取本人的飞书私聊身份')
     parser.add_argument('--feishu-read', action='store_true', help='允许已配对的私聊只读访问工作区')
     options = parser.parse_args()
+    if options.attachments and not (options.wechat or options.qq):
+        parser.error('--attachments 用于微信或 QQ 私聊，终端可直接使用 /attach')
     if options.scheduler and (options.demo or options.online or options.mcp or options.tool_plugin):
         parser.error('--scheduler 请单独运行，无需模型或外部工具')
     if options.reminders and (not options.online or options.demo):
@@ -341,6 +344,8 @@ def welcome(agent, ws, servers, online):
         if online
         else '本地模式。启用自然语言问答请配置模型并添加 --online。'
     )
+    if online:
+        print('/attach 文件1 文件2 -- 问题（摘录将发给模型）')
     print('/remind   /schedules   /inbox [跳过条数]')
     print('/deliveries   /retry 回复ID')
     if agent.loop.workflow:

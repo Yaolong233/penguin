@@ -107,8 +107,37 @@ class WeChat(PrivateChat):
                 text = item['text_item'].get('text')
                 if isinstance(text, str) and text.strip():
                     lines.append(text)
-        if lines:
-            return Incoming(self.peer, str(mid), '\n'.join(lines), token)
+        refs = ()
+        if getattr(self, 'attachments', False):
+            refs = tuple(item for item in items if isinstance(item, dict) and item.get('type') in (2, 3, 4, 5))
+        if lines or refs:
+            return Incoming(self.peer, str(mid), '\n'.join(lines), token, refs[:6])
+
+    async def fetch_media(self, ref, limit):
+        from base64 import b64decode
+        from urllib.parse import urlencode
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.padding import PKCS7
+        from messengers import download_media
+
+        item = ref[{2: 'image_item', 4: 'file_item'}[ref['type']]]
+        media = item['media']
+        token = media['encrypt_query_param']
+        if not isinstance(token, str) or not 0 < len(token) <= 8192 or limit <= 0:
+            raise Offline('无效媒体凭据')
+        key = bytes.fromhex(item['aeskey']) if item.get('aeskey') else b64decode(media['aes_key'], validate=True)
+        if len(key) == 32:
+            key = bytes.fromhex(key.decode('ascii'))
+        if len(key) != 16:
+            raise Offline('无效媒体凭据')
+        url = 'https://novac2c.cdn.weixin.qq.com/c2c/download?' + urlencode({'encrypted_query_param': token})
+        encrypted = await download_media(self.http, url, limit + 16)
+        decrypt = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+        unpad = PKCS7(128).unpadder()
+        data = unpad.update(decrypt.update(encrypted) + decrypt.finalize()) + unpad.finalize()
+        if len(data) > limit:
+            raise Offline('附件超限')
+        return str(item.get('file_name', '图片')), data
 
     async def connect(self, receive):
         row = self.db.execute('SELECT cursor FROM chat_cursor WHERE scope=?', (self.scope,)).fetchone()

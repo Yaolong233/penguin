@@ -18,6 +18,7 @@ class Incoming:
     event_id: str
     text: str
     context: str = ''
+    attachments: tuple = ()
 
 
 class Adapter(Protocol):
@@ -58,14 +59,20 @@ class Gateway:
         if agent.loop.workflow:
             grants = {source: allowed | {'ask_user', 'update_plan'} for source, allowed in grants.items()}
         self.manager = TaskManager(agent, lambda *_: None, channels, remote=True, grants=grants)
+        self.manager.allow_media = getattr(adapter,'attachments',False)
         self.keys = {source: self.manager.key(source) for source in self.peers}
         self.workers = []
+        self.media_lock = asyncio.Lock()
 
     async def receive(self, raw: object) -> Acceptance:
         event = await self.adapter.verify(raw)
         if not isinstance(event, Incoming) or event.source not in self.peers:
             raise PermissionError('未验证或未授权的消息来源')
         key = self.keys[event.source]
+        if event.attachments:
+            from attachments import receive
+            async with self.media_lock:
+                return await receive(self.manager, key, event, self.adapter)
         # Remote text cannot invoke local commands, approvals, or task controls.
         return self.manager.inbox.accept(
             key, event.event_id, event.text, self.manager.channel(key), context=event.context
@@ -86,6 +93,8 @@ class Gateway:
         while not self.manager.closing:
             try:
                 if loop.time() >= check_peer:
+                    from attachments import cleanup
+                    cleanup(self.manager.db)
                     self.manager.recover_channel(key)
                     check_peer = loop.time() + 30
                 else:

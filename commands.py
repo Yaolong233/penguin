@@ -171,6 +171,11 @@ class LocalCommands:
         cmd, _, arg = line.partition(' ')
         if not cmd.startswith('/'):
             self.emit(self.manager.user_text(key, line, online=self.online))
+        elif cmd == '/attach':
+            if not self.online:
+                raise ValueError('附件问答需要 --online，文字摘录将发送给当前模型')
+            from attachments import attach
+            self.emit(await attach(self.manager, key, arg))
         elif cmd in ('/schedules', '/inbox', '/remind'):
             if self.reminders is None:
                 from reminders import ReminderCommands

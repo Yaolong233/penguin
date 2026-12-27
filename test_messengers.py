@@ -161,6 +161,34 @@ class Chats(unittest.IsolatedAsyncioTestCase):
             expected = ['ctx', 'next'] if adapter == self.wx else ['abc', 'second']
             self.assertEqual([c.args[field] for c in adapter.post.await_args_list], expected)
 
+    async def test_qq_attachments(self):
+        packet = qq()
+        data = packet['d']
+        data.update(content='', attachments=[dict(filename='a.txt', url='https://multimedia.nt.qq.com/a')])
+        self.assertIsNone(await self.qq.verify(packet))
+        self.qq.attachments = True
+        event = await self.qq.verify(packet)
+        with patch('messengers.download_media', AsyncMock(return_value=b'hello')) as download:
+            self.assertEqual(await self.qq.fetch_media(event.attachments[0], 10), ('a.txt', b'hello'))
+            with self.assertRaises(Offline):
+                await self.qq.fetch_media(dict(url='https://multimedia.nt.qq.com@localhost/a'), 10)
+            download.assert_awaited_once()
+
+    @unittest.skipUnless(find_spec('cryptography'), 'optional WeChat media dependency')
+    async def test_wechat_file(self):
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        key = bytes(range(16))
+        cipher = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+        body = cipher.update(b'hello' + bytes([11])*11) + cipher.finalize()
+        media = dict(encrypt_query_param='test', aes_key=b64encode(key.hex().encode()).decode())
+        message = wx()
+        message['item_list'] = [dict(type=4, file_item=dict(file_name='a.txt', media=media))]
+        self.assertIsNone(await self.wx.verify(message))
+        self.wx.attachments = True
+        event = await self.wx.verify(message)
+        with patch('messengers.download_media', AsyncMock(return_value=body)):
+            self.assertEqual(await self.wx.fetch_media(event.attachments[0], 10), ('a.txt', b'hello'))
+
     async def test_qq_reply(self):
         g = self.gateway(self.qq)
         await g.receive(qq())

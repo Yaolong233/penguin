@@ -41,6 +41,7 @@ class AgentRequest:
     content: str
     source: MessageSource
     session_id: str | None = None
+    attachments: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -272,7 +273,7 @@ class Agent:
             if evidence:
                 context.messages[:] = context.render()
                 context.sizes['会话证据'] = estimate_tokens(evidence)
-        if self.memory and request.source == CLI:
+        if self.memory and request.source == CLI and not request.attachments:
             # Load only after reserving room for the question, history, evidence and response.
             limit = MAX_TOKENS
             if window:
@@ -296,6 +297,9 @@ class Agent:
             access = None
         elif run and run.key == run.context_key and request.source.chat_type == 'private':
             access = run.manager.grants.get(request.source, frozenset())
+        if run and run.attachments:
+            access = frozenset()
+            request = AgentRequest(request.content, request.source, request.session_id, tuple(run.attachments))
         token = TOOL_ACCESS.set(access)
         try:
             return await self._process(request, run=run)
@@ -306,7 +310,7 @@ class Agent:
         budget = ExecutionBudget(run.limits if run else self.loop.limits)
         if run:
             run.budget = budget
-            if self.team_factory and source_is_foreground(run, request):
+            if not run.attachments and self.team_factory and source_is_foreground(run, request):
                 run.team = self.team_factory(run, self.loop)
         source = request.source
         name = None
@@ -347,7 +351,7 @@ class Agent:
                                        text, result.exchanges, commit=(lambda: run.completed(result)) if run else None,
                                        delivered=result.delivered, result_key=recall.key,
                                        accepted=recall.pending if result.delivered else ())
-                    if self.memory and source == CLI and reason == 'completed' and result.delivered:
+                    if not request.attachments and self.memory and source == CLI and reason == 'completed' and result.delivered:
                         try:
                             context.memory.record_hits()
                             notice = self.memory.observe(name, question)

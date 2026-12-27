@@ -83,15 +83,29 @@ class QQ(PrivateChat):
             or author.get('user_openid') != self.peer.user_id
         ):
             return
-        mid, text = data.get('id'), data.get('content')
+        mid, text = data.get('id'), data.get('content', '')
+        refs = data.get('attachments') if getattr(self, 'attachments', False) else None
+        refs = tuple(refs[:6]) if isinstance(refs, list) else ()
         if (
             isinstance(mid, str)
             and mid.strip()
             and len(mid) <= 512
             and isinstance(text, str)
-            and text.strip()
+            and (text.strip() or refs)
         ):
-            return Incoming(self.peer, mid, text)
+            return Incoming(self.peer, mid, text, attachments=refs)
+
+    async def fetch_media(self, ref, limit):
+        from messengers import download_media
+        url = ref['url']
+        if url.startswith('//'):
+            url = 'https:' + url
+        parsed = urlsplit(url)
+        if parsed.scheme != 'https' or parsed.netloc not in {
+            'multimedia.nt.qq.com', 'gchat.qpic.cn', 'c2cpicdw.qpic.cn', 'gchat.qpic.com'
+        }:
+            raise Offline('非允许的附件来源')
+        return str(ref.get('filename', '图片')), await download_media(self.http, url, limit)
 
     async def connect(self, receive):
         headers = await self.headers()

@@ -236,6 +236,15 @@ class AgentLoop:
         return choice
 
     async def _run(self, messages, budget, recall, raw, run):
+        if run and run.attachments:
+            from attachments import PLACEHOLDER
+            from workflow import ask_user
+            errors = [f"附件 {i}：{item['失败']}" for i, item in enumerate(run.attachments, 1) if '失败' in item]
+            if len(errors) == len(run.attachments):
+                return Result('\n'.join(errors), 'partial')
+            if all(part == PLACEHOLDER for part in run.inputs().split('\n\n')):
+                await ask_user('已收到附件，你希望我怎样处理？')
+                return Result(run.prompt, 'waiting_user')
         batch = ToolBatch(self, self._guard(run), messages, raw, budget, recall, run)
         while True:
             if run:
@@ -277,7 +286,10 @@ class AgentLoop:
                             return Result('任务未完成。' + detail, 'partial')
                         messages.append(dict(role='user', content=detail))
                         continue
-                return Result(self.answer(choice))
+                answer = self.answer(choice)
+                if run and run.attachments and errors:
+                    return Result('\n'.join(errors) + '\n以下仅基于已读取的材料。\n' + answer, 'partial')
+                return Result(answer)
             reason = await batch.execute(msg)
             if run and run.question:
                 if run.team:

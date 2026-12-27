@@ -141,6 +141,7 @@ async def run(options, config):
             sessions = SessionManager(Path(__file__).resolve().with_name('.sessions.sqlite3'), ws)
             with closing(sessions.db):
                 adapter = cls(http, json.loads(saved), sessions)
+                adapter.attachments = getattr(options, 'attachments', False)
                 agent = build_agent(
                     sessions, ws, replace(config, skills=False, memory=False), [], lambda _: None
                 )
@@ -152,3 +153,17 @@ async def run(options, config):
         raise ValueError('无法访问系统钥匙串，请先解锁') from None
     except (Offline, asyncio.TimeoutError, aiohttp.ClientError):
         raise ValueError('连接平台失败或扫码超时，请重新尝试') from None
+
+
+async def download_media(http, url, limit):
+    if limit <= 0:
+        raise Offline('附件已达上限')
+    async with http.get(url, allow_redirects=False, timeout=20, auto_decompress=False) as response:
+        if response.status != 200 or (response.content_length or 0) > limit:
+            raise Offline('附件不可用或超限')
+        data = bytearray()
+        async for chunk in response.content.iter_chunked(65536):
+            if len(data) + len(chunk) > limit:
+                raise Offline('附件超限')
+            data.extend(chunk)
+        return bytes(data)
