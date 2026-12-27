@@ -14,6 +14,7 @@ from loop_guard import POLICIES, DEFAULT
 
 
 TOOL_ACCESS = ContextVar('penguin_tool_access', default=None)
+READ_OPERATION = ContextVar('read_operation', default=None)
 CURRENT_RUN = ContextVar('penguin_run', default=None)
 
 
@@ -25,7 +26,7 @@ def cancellation_requested():
 def operation_id():
     """Stable ID for the active tool operation. No implicit retry or rollback."""
     run = CURRENT_RUN.get()
-    return run.current_op if run else None
+    return READ_OPERATION.get() or (run.current_op if run else None)
 
 
 def spawn_child(coro, *, required=True):
@@ -54,6 +55,13 @@ REASONS = {
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False)
+
+
+def goal_revision(db, task):
+    # Ordinary answers clarify the existing goal and retain its plans and reports.
+    return db.execute('''SELECT count(*) FROM task_inputs i WHERE i.task=?
+        AND NOT EXISTS (SELECT 1 FROM task_questions q WHERE q.task=i.task
+                        AND q.answer=i.id AND q.changed=0)''', (task,)).fetchone()[0]
 
 
 def usage(db, task):
@@ -142,12 +150,17 @@ class Run:
         self.budget = self.guard = self.policy = None
         self.reason = None
         self.cancel_signal = asyncio.Event()
+        self.reads = set()
         self.current_op = None
         self.review = None
         self.review_blocked = False
         self.waiting = []
         self.redirected = False
         self.consumed = ''
+        self.narrowed = bool(self.db.execute(
+            'SELECT 1 FROM task_questions WHERE task=? AND changed=1', (task,)
+        ).fetchone())
+        self.question = self.prompt = None
         self.team = None
         self.children = {}
         self.children_closed = False
@@ -303,7 +316,11 @@ class Run:
 
     def start_tool(self, op, policy):
         self.check()
-        self.current_op, self.policy, self.phase = op, policy, 'EXECUTING_TOOL'
+        self.phase = 'EXECUTING_TOOL'
+        if READ_OPERATION.get() == op:
+            self.reads.add(op)
+        else:
+            self.current_op, self.policy = op, policy
         with self.db:
             self.db.execute("UPDATE task_ops SET state='RUNNING' WHERE id=?", (op,))
             self.update()
@@ -312,6 +329,7 @@ class Run:
         with self.db:
             self.db.execute('UPDATE task_ops SET state=?,result=?,ref=? WHERE id=?', (state, text, ref, op))
             self.update()
+        self.reads.discard(op)
         self.current_op = self.policy = None
         self.check()
 
@@ -365,7 +383,8 @@ class Run:
 
     def completed(self, result):
         status = 'COMPLETED' if result.stop_reason == 'completed' else 'INTERRUPTED'
-        self.finish(status, self.reason or 'NORMAL', result.text)
+        reason = 'MISSING_EVIDENCE' if result.stop_reason == 'partial' else self.reason or 'NORMAL'
+        self.finish(status, reason, result.text)
         self.manager.stage_reply(self, result)
 
     def ended(self, error=False):

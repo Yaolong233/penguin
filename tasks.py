@@ -331,6 +331,9 @@ class TaskManager:
         )
         if not updated.rowcount:
             raise ValueError('任务状态已变化')
+        if self.agent.loop.workflow:
+            self.db.execute('INSERT OR IGNORE INTO history_limits SELECT ?,coalesce(max(rowid),0) FROM turns',
+                            (task,))
         self.db.execute('INSERT INTO task_runs(id,task,started) VALUES(?,?,?)', (run.id, task, time.time()))
 
     def _launch(self, run, background):
@@ -350,7 +353,7 @@ class TaskManager:
             }.get(run.requested, '已保存进度。')
         else:
             message = content
-            if stop_reason != 'completed':
+            if stop_reason not in ('completed', 'waiting_user', 'partial'):
                 message += '\n任务中断，可用 /status 检查进度。'
         if background:
             if run.requested == 'USER_PAUSE':
@@ -425,6 +428,10 @@ class TaskManager:
                 f'{task} {status} {desc} · {it} 轮 · 工具 {tools} 次 · '
                 f'Token {tokens}{"（不完整）" if incomplete else ""} · {elapsed:.1f}s · {goal[:60]}'
             )
+            if status == 'WAITING_USER':
+                body, expires = self.db.execute('SELECT body,expires FROM task_questions WHERE code=?',
+                                                (reason,)).fetchone()
+                lines.append(body + ('（已过期）' if expires <= time.time() else ''))
             for uid, state, calls, spent in self.db.execute(
                 'SELECT id,state,calls,tokens FROM delegations WHERE parent=? ORDER BY rowid', (task,)
             ):
@@ -469,6 +476,9 @@ class TaskManager:
             "SELECT 1 FROM delegations WHERE parent=? LIMIT 1", (task,)
         ).fetchone():
             raise ValueError('该任务包含子助手，请使用 --online --multi-agent 启动后再恢复。')
+        if key[0] == CLI and not automatic and not job:
+            from file_tools import reconcile
+            reconcile(self, task)
         for (name,) in self.db.execute("SELECT name FROM task_ops WHERE task=? AND state='UNKNOWN'", (task,)):
             policy = policy_for(self.agent, name)
             if policy.side_effect or not policy.safe_retry:
@@ -520,12 +530,17 @@ class TaskManager:
                     return self.resume(key, task, True)
                 except ValueError:
                     pass
+        if any(r[1] == 'WAITING_USER' for r in rows):
+            return self.status(key) + '\n请用 /answer 问题编号 回答，或 /stop 任务ID 取消。'
         if any(r[1] in (*RESUMABLE, 'PENDING') for r in rows):
             return self.status(key) + '\n未自动执行。可用 /continue 或 /queue resume。'
         return ''
 
     def control(self, key, command, arg=''):
         arg = arg.strip()
+        if command in ('/plan', '/answer', '/change') and key[0] == CLI:
+            from workflow import control
+            return control(self, key, command, arg)
         if command in MEMORY_COMMANDS:
             if key[0] != CLI or not self.agent.memory:
                 raise ValueError('当前来源未启用长期记忆')
@@ -645,7 +660,7 @@ class TaskManager:
             return self.db.execute(
                 """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
                 WHERE scope=? AND session=? AND kind!='archived' AND (id=? OR ? IS NULL) AND
-                ((status='PENDING' AND (?=0 OR kind='foreground')) OR (?=0 AND status IN ('PAUSED','INTERRUPTED')))""",
+                ((status='PENDING' AND (?=0 OR kind='foreground')) OR (?=0 AND status IN ('PAUSED','INTERRUPTED','WAITING_USER')))""",
                 (*self.owner(key), task, task, int(pending_only), int(pending_only)),
             ).rowcount
 
@@ -659,7 +674,7 @@ class TaskManager:
             self.db.execute(
                 """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
                    WHERE scope=? AND session=? AND kind!='archived'
-                   AND status IN ('PENDING','PAUSED','INTERRUPTED','BUFFERED')""",
+                   AND status IN ('PENDING','PAUSED','INTERRUPTED','WAITING_USER','BUFFERED')""",
                 self.owner(key),
             )
             self.db.execute("UPDATE tasks SET kind='archived' WHERE scope=? AND session=?", self.owner(key))

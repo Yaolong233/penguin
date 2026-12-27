@@ -54,7 +54,9 @@ class Gateway:
                 or source.channel != adapter.channel
             ):
                 raise ValueError('仅支持当前渠道账号已验证的私聊')
-        grants = {source: READ_TOOLS for source in readers}
+        grants = {source: (READ_TOOLS if source in readers else frozenset()) for source in self.peers}
+        if agent.loop.workflow:
+            grants = {source: allowed | {'ask_user', 'update_plan'} for source, allowed in grants.items()}
         self.manager = TaskManager(agent, lambda *_: None, channels, remote=True, grants=grants)
         self.keys = {source: self.manager.key(source) for source in self.peers}
         self.workers = []

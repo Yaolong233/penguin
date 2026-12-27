@@ -12,6 +12,7 @@ from memory import COMMANDS as MEMORY_COMMANDS, MAX_TOKENS, preview as recall_pr
 from protection import records
 
 TASK_COMMANDS = {
+    '/plan', '/answer', '/change',
     '/status',
     '/pause',
     '/continue',
@@ -89,7 +90,7 @@ class LocalCommands:
             self.emit(self.manager.control(key, cmd, arg))
 
     def _task(self, key, cmd, arg):
-        requires_model = cmd in ('/continue', '/steer', '/bg') or (
+        requires_model = cmd in ('/answer', '/change', '/continue', '/steer', '/bg') or (
             cmd == '/queue' and arg not in ('', 'clear')
         )
         if requires_model and not self.online:

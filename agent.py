@@ -62,7 +62,7 @@ class Usage:
 class AgentResponse:
     content: str
     session_id: str | None
-    stop_reason: Literal['completed', 'budget_exhausted', 'loop_guard', 'cancelled', 'error']
+    stop_reason: Literal['completed', 'budget_exhausted', 'loop_guard', 'waiting_user', 'partial', 'cancelled', 'error']
     usage: Usage
 
 
@@ -170,7 +170,7 @@ class SessionManager:
         self.db.execute('''UPDATE sessions SET after_turn=(SELECT COALESCE(MAX(rowid),0)
                            FROM turns) WHERE scope=? AND name=?''', (self.scope(source), name))
 
-    def history(self, source, session_id=None, *, full=False, limit=6, recall=None, after=0, turns=None):
+    def history(self, source, session_id=None, *, full=False, limit=6, recall=None, after=0, turns=None, through=None):
         name = self.resolve(source, session_id)
         # Limit whole turns before expanding their exchanges. A call ID only
         # identifies a result inside its batch, not across requests.
@@ -179,9 +179,9 @@ class SessionManager:
         rows = self.db.execute(f"""
             SELECT t.q, t.a, {payload}, t.result_key, t.delivered, t.rowid, t.created_at FROM turns t JOIN sessions s
               ON t.root=s.scope AND t.name=s.name
-            WHERE s.scope=? AND s.name=? AND t.rowid>s.after_turn AND t.rowid>?
+            WHERE s.scope=? AND s.name=? AND t.rowid>s.after_turn AND t.rowid>? AND (? IS NULL OR t.rowid<=?)
             ORDER BY t.rowid {order} LIMIT ?
-        """, (self.scope(source), name, after, limit))
+        """, (self.scope(source), name, after, through, through, limit))
         ordered = rows if limit == -1 else reversed(rows.fetchall())
         start = 0
         for question, answer, exchanges, key, delivered, seq, created in ordered:
@@ -242,13 +242,15 @@ class Agent:
         self.builder = builder
         self._locks = WeakValueDictionary()
 
-    async def build_context(self, request, name, recall=None, recovery=None, budget=None):
+    async def build_context(self, request, name, recall=None, recovery=None, budget=None, through=None):
         scope = self.sessions.scope(request.source)
         previous, summary = load_checkpoint(self.sessions.db, scope, name)
+        if through is not None and previous > through:
+            previous, summary = 0, {}
         turns = []
         history = list(self.sessions.history(request.source, name, full=True, recall=recall,
                                              limit=-1 if self.loop.context.window else 6,
-                                             after=previous, turns=turns))
+                                             after=previous, turns=turns, through=through))
         window = self.loop.context.window
         protection = Protection(self.sessions.db, scope, name, window)
         protection.filter_summary(summary, protection.old)
@@ -322,7 +324,10 @@ class Agent:
                     run.at('PREPARING')
                     with transaction(run.db):
                         run.db.execute('UPDATE task_runs SET result_key=? WHERE id=?',(recall.key,run.id))
-                context = await self.build_context(request, name, recall, run.snapshot() if run else None, budget)
+                boundary = run.db.execute('SELECT last_turn FROM history_limits WHERE task=?',
+                                          (run.task,)).fetchone() if run else None
+                context = await self.build_context(request, name, recall, run.snapshot() if run else None,
+                                                   budget, through=boundary[0] if boundary else None)
                 self.loop.trace(context.describe(self.loop.tools))
                 recall.context = context
                 result = await self.loop.run(context.messages, budget, recall=recall, run=run)
@@ -333,7 +338,10 @@ class Agent:
                 text, reason = result.text, result.stop_reason
                 if run:
                     run.check()
-                if budget.iterations:
+                if run and reason == 'waiting_user':
+                    from workflow import suspend
+                    suspend(run, result)
+                elif budget.iterations:
                     question = run.consumed if run else request.content
                     self.sessions.save(source, name, question,
                                        text, result.exchanges, commit=(lambda: run.completed(result)) if run else None,

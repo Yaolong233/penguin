@@ -193,7 +193,24 @@ def _version_five(db):
         AND state IN ('PENDING','RUNNING'); END""")
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five)
+def _version_six(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS operation_intents(
+        op TEXT PRIMARY KEY, path TEXT, expected TEXT, original TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS plans(
+        task TEXT, goal INTEGER, version INTEGER, steps TEXT, PRIMARY KEY(task,goal,version))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS plan_checks(
+        task TEXT, version INTEGER, signature TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS task_questions(
+        code TEXT PRIMARY KEY, task TEXT, delivery TEXT UNIQUE, goal INTEGER, body TEXT,
+        options TEXT, expires REAL, answer TEXT, changed INTEGER DEFAULT 0)""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS open_question ON task_questions(task)
+        WHERE answer IS NULL""")
+    db.execute('CREATE INDEX IF NOT EXISTS questions_by_task ON task_questions(task,answer)')
+    db.execute("""CREATE TABLE IF NOT EXISTS delivery_sources(delivery TEXT PRIMARY KEY,input_id TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS history_limits(task TEXT PRIMARY KEY, last_turn INTEGER)""")
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six)
 
 
 def open_database(path):

@@ -133,6 +133,34 @@ class Chats(unittest.IsolatedAsyncioTestCase):
             await self.wx.connect(AsyncMock(side_effect=RuntimeError()))
         self.assertEqual(self.db.execute('SELECT cursor FROM chat_cursor').fetchone(), ('cursor',))
 
+    async def test_question_reply_binds_wechat_and_qq(self):
+        from test_delegation import calls, answer
+        for adapter in (self.wx, self.qq):
+            ws = Workspace(Path(self.sessions.root))
+            model = AsyncMock(side_effect=[calls(('ask_user', dict(question='哪个版本？'))), answer('ok')])
+            self.agent = make_agent(self.sessions, ws, model, workflow=True, trace=lambda _: None)
+            g = self.gateway(adapter)
+            adapter.post = AsyncMock(return_value='receipt')
+            await g.receive(wx() if adapter == self.wx else qq())
+            await self.finish(g)
+            self.assertTrue(await g.deliver(adapter.peer))
+            code = self.db.execute('SELECT code FROM task_questions WHERE answer IS NULL').fetchone()[0]
+            text = f'答 {code} 版本一'
+            event = wx(2, 'next') if adapter == self.wx else qq()
+            if adapter == self.wx:
+                event['item_list'][0]['text_item']['text'] = text
+            else:
+                event['d'].update(content=text, id='second')
+            await g.receive(event)
+            self.assertTrue((await g.receive(event)).duplicate)
+            await asyncio.sleep(0)
+            await self.finish(g)
+            self.assertTrue(await g.deliver(adapter.peer))
+            self.assertEqual(model.await_count, 2)
+            field = 1 if adapter == self.wx else 0
+            expected = ['ctx', 'next'] if adapter == self.wx else ['abc', 'second']
+            self.assertEqual([c.args[field] for c in adapter.post.await_args_list], expected)
+
     async def test_qq_reply(self):
         g = self.gateway(self.qq)
         await g.receive(qq())

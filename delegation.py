@@ -10,7 +10,7 @@ from budget import ExecutionBudget, Limits, add_known
 from file_tools import load, digest
 from loop import AgentLoop
 from loop_guard import ToolPolicy
-from runtime import CURRENT_RUN, TOOL_ACCESS, encode
+from runtime import CURRENT_RUN, TOOL_ACCESS, encode, goal_revision
 from storage import transaction
 from tool_registry import Tool, ToolRegistry
 
@@ -120,9 +120,7 @@ class Team:
             return await invoke(self.loop.model, messages, **options)
 
     def _revision(self):
-        return self.db.execute('SELECT count(*) FROM task_inputs WHERE task=?', (self.run.task,)).fetchone()[
-            0
-        ]
+        return goal_revision(self.db, self.run.task)
 
     def readable(self):
         registry = self.loop.execute

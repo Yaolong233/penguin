@@ -38,6 +38,25 @@ class Inbox:
             self.db.execute('INSERT INTO channel_events VALUES(?,?,?)', (scope, event, mid))
             if context:
                 self.db.execute('INSERT INTO reply_context VALUES(?,?)', (mid, context))
+            if (self.manager.remote and text.strip().upper().startswith(('答 Q', '改 Q'))
+                    and (self.manager.agent.loop.workflow or self.db.execute(
+                        'SELECT 1 FROM task_questions q JOIN tasks t ON q.task=t.id WHERE t.scope=?',
+                        (scope,)
+                    ).fetchone())):
+                from workflow import resolve
+                try:
+                    task = resolve(self.manager, key, text.strip()[1:], mid, now, text.strip()[0] == '改')
+                except ValueError:
+                    # A bad code must not stall the platform cursor or reach the model.
+                    task = self.manager._insert(key, [(mid, now, '无效问题编号')], False, kind='archived')
+                    self.db.execute("UPDATE tasks SET status='CANCELLED' WHERE id=?", (task,))
+                    self.manager.outbox.stage_for(mid, task, self.manager.owner(key), '问题不存在、已处理或已过期。')
+                else:
+                    if self.db.execute('SELECT status FROM tasks WHERE id=?', (task,)).fetchone()[0] == 'INTERRUPTED':
+                        self.manager.outbox.stage_for(mid, task, self.manager.owner(key), '回答已保存，原任务额度不足。')
+                    else:
+                        asyncio.get_running_loop().call_soon(self.manager._advance, key)
+                return Acceptance(mid, False)
             row = self._buffer(key)
             if row:
                 task = row[0]
@@ -140,11 +159,22 @@ class Outbox:
         self.db = db
 
     def stage(self, run, body):
-        # Owned by the transaction that saves the task and the assistant turn.
+        self.stage_for(run.id, run.task, run.manager.owner(run.key), body)
+
+    def stage_for(self, delivery, task, owner, body):
+        # Owned by the transaction that records the task or the reply event.
         self.db.execute(
             """INSERT INTO deliveries(id,task,scope,session,body) VALUES(?,?,?,?,?)""",
-            (run.id, run.task, *run.manager.owner(run.key), body),
+            (delivery, task, *owner, body),
         )
+
+        self.db.execute('''INSERT INTO delivery_sources SELECT ?,id FROM task_inputs
+                           WHERE task=? ORDER BY rowid DESC LIMIT 1''', (delivery, task))
+
+    def _discard_stale(self, now):
+        self.db.execute('''UPDATE deliveries SET state='CANCELLED' WHERE state IN ('PENDING','RETRY','SENDING')
+            AND id IN (SELECT q.delivery FROM task_questions q JOIN tasks t ON t.id=q.task
+            WHERE q.expires<=? OR q.answer IS NOT NULL OR t.status!='WAITING_USER')''', (now,))
 
     def outstanding(self, owner):
         return self.db.execute(
@@ -156,6 +186,7 @@ class Outbox:
     def local(self, owner, delivery, notify):
         now = time.time()
         with transaction(self.db, immediate=True):
+            self._discard_stale(now)
             row = self.db.execute(
                 """SELECT body FROM deliveries WHERE scope=? AND session=? AND id=?
                 AND (state IN ('PENDING','RETRY') OR (state='SENDING' AND due<=?))""",
@@ -186,6 +217,7 @@ class Outbox:
         ).fetchone():
             return None
         with transaction(self.db, immediate=True):
+            self._discard_stale(now)
             row = self.db.execute(
                 """SELECT id,body,due,attempts FROM deliveries
                 WHERE scope=? AND session=? AND state IN ('PENDING','RETRY','SENDING')
@@ -201,6 +233,10 @@ class Outbox:
         state = 'ACKED' if receipt else 'RETRY'
         due = 0 if receipt else time.time() + min(300, 2 ** min(9, attempt - 1))
         with transaction(self.db):
+            if not receipt and attempt >= 5 and self.db.execute(
+                'SELECT 1 FROM task_questions WHERE delivery=?', (mid,)
+            ).fetchone():
+                state = 'FAILED'
             return (
                 self.db.execute(
                     """UPDATE deliveries SET state=?,lease=NULL,due=?,receipt=?,error=?,

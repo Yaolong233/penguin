@@ -264,6 +264,10 @@ class FileTools:
             location = (st.st_dev, st.st_ino)
 
         async def commit():
+            run = CURRENT_RUN.get()
+            with self.db:
+                self.db.execute('INSERT INTO operation_intents VALUES(?,?,?,?)',
+                                (run.current_op, path, digest(data), digest(version.data) if version else None))
             backup = ''
             if version:
                 key = uuid4().hex[:16]
@@ -274,10 +278,14 @@ class FileTools:
                     )
                 backup = f' · 备份 {key}'
             try:
-                if await invoke(publish, self.root, path, version, data, location):
-                    return f'已写入 {path} · {len(data)} 字节' + backup
+                written = await invoke(publish, self.root, path, version, data, location)
             except (FileExistsError, FileNotFoundError, ValueError):
-                pass
+                written = False
+            if written:
+                observed = await invoke(load, self.root, path)
+                if observed.data != data:
+                    raise RuntimeError('写入后文件已改变')
+                return f'已写入 {path} · {len(data)} 字节' + backup
             if version:
                 with self.db:
                     self.db.execute('DELETE FROM file_backups WHERE id=?', (key,))
@@ -298,3 +306,25 @@ def backups(manager, key):
         )
         or '本会话暂无备份。'
     )
+
+
+def reconcile(manager, task):
+    """Confirm current bytes only. Never replay a write or infer who wrote it."""
+    registry = manager.agent.loop.execute
+    rows = manager.db.execute(
+        """SELECT o.id,o.name,i.path,i.expected FROM task_ops o JOIN operation_intents i ON i.op=o.id
+           WHERE o.task=? AND o.state='UNKNOWN'""", (task,)
+    ).fetchall()
+    for op, name, path, expected in rows:
+        if not registry.allowed(name) or not registry.allowed('read_file') or 'read_file' in registry.reviewed:
+            continue
+        try:
+            if digest(load(Path(manager.sessions.root), path).data) != expected:
+                continue
+        except (ValueError, OSError):
+            continue
+        with manager.db:
+            manager.db.execute(
+                """UPDATE task_ops SET state='SUCCEEDED',result=? WHERE id=? AND state='UNKNOWN'""",
+                (f'核对时 {path} 内容符合预期，无法确认写入者，请勿重写。', op),
+            )

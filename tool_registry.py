@@ -196,6 +196,8 @@ class ToolRegistry:
         if not tool or name in self.disabled or not tool.available():
             return False
         run = CURRENT_RUN.get()
+        if run and run.narrowed and tool.policy.side_effect:
+            return False
         background = run and run.context_key != run.key
         if name in self.reviewed and (background or (run and run.key[0].channel != 'cli')):
             return False

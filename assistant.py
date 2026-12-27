@@ -166,6 +166,7 @@ def parse_options():
     parser.add_argument('--embedding-port', type=int, default=11434, help='127.0.0.1 上的向量服务端口')
     parser.add_argument('--embedding-threshold', type=float, default=0.65, help='向量召回的余弦相似度下限')
     parser.add_argument('--no-memory', action='store_true', help='本次关闭长期记忆读写，保留会话历史')
+    parser.add_argument('--workflow', action='store_true', help='允许前台计划与主动澄清')
     parser.add_argument('--multi-agent', action='store_true', help='允许终端前台委派只读研究任务')
     parser.add_argument('--disable-plugin', action='append', default=[], help='加载前排除指定插件路径')
     modes = parser.add_mutually_exclusive_group()
@@ -240,6 +241,7 @@ def parse_options():
         options.summary_model,
         plugins=tuple(options.tool_plugin),
         disabled_plugins=tuple(options.disable_plugin),
+        workflow=options.workflow,
         multi_agent=options.multi_agent,
         disabled=tuple(options.disable_tool),
         allowed=tuple(allowed),
@@ -323,6 +325,8 @@ def welcome(agent, ws, servers, online):
         else '本地模式。启用自然语言问答请配置模型并添加 --online。'
     )
     print('/deliveries   /retry 回复ID')
+    if agent.loop.workflow:
+        print('/plan [任务ID]   /answer 问题编号 回答   /change 问题编号 缩小范围')
     print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')
     if servers:
         show('/mcp 查看服务状态。MCP 工具需要逐次审批。')

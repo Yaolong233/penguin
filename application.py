@@ -50,6 +50,7 @@ class RuntimeConfig:
     embedding_port: int = 11434
     embedding_threshold: float = 0.65
     disabled_plugins: tuple[str, ...] = ()
+    workflow: bool = False
     multi_agent: bool = False
 
 
@@ -94,6 +95,7 @@ def build_agent(
         llm_memory=config.llm_memory,
         memory_factory=memory_factory,
         observer=observer,
+        workflow=config.workflow,
         multi_agent=config.multi_agent,
     )
 
@@ -123,6 +125,7 @@ def make_agent(
     profile=None,
     memory_factory=MemoryStore,
     observer=None,
+    workflow=False,
     multi_agent=False,
 ):
     if sessions.root != str(workspace.root):
@@ -147,6 +150,10 @@ def make_agent(
     for restricted in (disabled, require_approval):
         if 'read_file' in restricted:
             restricted.add('search_text')
+    if workflow:
+        from workflow import workflow_tools
+
+        extra_tools = [*extra_tools, *workflow_tools()]
     team_factory = None
     if multi_agent:
         from delegation import Team, delegation_tools
@@ -177,6 +184,7 @@ def make_agent(
         summary_model,
         {**registry.policies, **(policies or {})},
     )
+    loop.workflow = workflow
     memory = None
     if memory_enabled:
         memory = memory_factory(

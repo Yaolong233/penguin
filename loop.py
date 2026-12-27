@@ -9,7 +9,7 @@ from typing import Protocol, runtime_checkable
 from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
 from loop_guard import LoopGuard, DEFAULT
 from provider import validate_choice
-from runtime import REASONS
+from runtime import REASONS, READ_OPERATION
 from tool_registry import CallContext, ToolResult
 
 
@@ -69,6 +69,7 @@ class AgentLoop:
         summary_model=None,
         policies=None,
     ):
+        self.workflow = False
         self.policies = policies
         self.summary_model = summary_model or model
         self.context = context
@@ -104,6 +105,9 @@ class AgentLoop:
                 messages = recall.context.render() + suffix
         if run and run.team:
             messages = run.team.annotate(messages)
+        if run and self.workflow and run.key == run.context_key:
+            from workflow import annotate
+            messages = annotate(run, messages)
         return messages, tools
 
     def _capacity(self, messages, tools, budget, final):
@@ -262,8 +266,26 @@ class AgentLoop:
                     continue
                 if run and run.team and run.team.pending():
                     continue
+                if run and (self.workflow or run.db.execute(
+                    'SELECT 1 FROM plans WHERE task=?', (run.task,)
+                ).fetchone()):
+                    from workflow import verify
+                    issue = verify(run)
+                    if issue:
+                        retry, detail = issue
+                        if not retry:
+                            return Result('任务未完成。' + detail, 'partial')
+                        messages.append(dict(role='user', content=detail))
+                        continue
                 return Result(self.answer(choice))
             reason = await batch.execute(msg)
+            if run and run.question:
+                if run.team:
+                    await run.team.collect()
+                if not run.waiting:
+                    return Result(run.prompt, 'waiting_user')
+                run.question = None
+                continue
             if reason:
                 break
         if run and run.team and run.team.pending():
@@ -307,7 +329,15 @@ class ToolBatch:
         ops = self.run.plan(reply) if self.run else [None] * len(calls)
         self.guard.begin_round(self.budget.iterations)
         reason = None
-        for call, op in zip(calls, ops, strict=True):
+        index = 0
+        while index < len(calls):
+            if not reason and index + 1 < len(calls) and await self._read_pair(
+                calls[index:index+2], ops[index:index+2]
+            ):
+                index += 2
+                continue
+            call, op = calls[index], ops[index]
+            index += 1
             if self.run:
                 self.run.check()
             reason, observation, display = await self._call(call, op, reason or self.budget.reason())
@@ -320,6 +350,55 @@ class ToolBatch:
         if self.run:
             self.run.save_guard()
         return '循环保护' if stalled else None
+
+    async def _read_pair(self, calls, ops):
+        # Only the built-in reader can opt in. Never cross an approval or a write.
+        if not self.run or self.run.waiting or self.run.question or self.budget.reason():
+            return False
+        registry = self.loop.execute
+        if not all(c['function']['name'] == 'read_file' for c in calls):
+            return False
+        from tool_registry import ToolRegistry
+        from workspace import Workspace
+        if type(registry) is not ToolRegistry or not self.loop.workflow:
+            return False
+        tool = registry.entries.get('read_file')
+        if (not registry.allowed('read_file') or 'read_file' in registry.reviewed
+                or getattr(tool.handler, '__func__', None) is not Workspace.read_file
+                or tool.policy.side_effect or tool.policy.polling or not tool.policy.cancellable):
+            return False
+        limit = self.budget.limits.tools
+        if limit is not None and self.budget.tools + 2 > limit:
+            return False
+        args = [c['function']['arguments'] for c in calls]
+        try:
+            paths = [tool.parse(a)['path'] for a in args]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return False
+        if paths[0] == paths[1]:
+            return False
+        tickets = [self.guard.before_call('read_file', a) for a in args]
+        if any(blocked for _, blocked in tickets):
+            return False
+        self.run.check()
+        self.budget.tools += 2
+
+        async def read(i):
+            token = READ_OPERATION.set(ops[i])
+            try:
+                return await self.loop._execute('read_file', args[i], self.messages, self.budget,
+                                                self.recall, calls[i]['id'], ops[i])
+            finally:
+                READ_OPERATION.reset(token)
+
+        results = await asyncio.gather(read(0), read(1), return_exceptions=True)
+        for i, result in enumerate(results):
+            if isinstance(result, BaseException):
+                raise result
+            display = self._record('read_file', ops[i], tickets[i][0], result)
+            self.raw.append(dict(role='tool', tool_call_id=calls[i]['id'], content=result.text))
+            self.messages.append(dict(role='tool', tool_call_id=calls[i]['id'], content=display))
+        return True
 
     async def _poll(self, ticket):
         if not ticket.policy.polling:
@@ -338,6 +417,10 @@ class ToolBatch:
     async def _call(self, call, op, reason):
         fn = call['function']
         name, args = fn['name'], fn['arguments']
+        if self.run and (self.run.question or self.run.waiting):
+            text = '未执行：等待用户或已有新输入'
+            self.run.record(op, 'CANCELLED', text)
+            return reason, text, text
         if not reason:
             ticket, blocked = self.guard.before_call(name, args)
             reason = await self._poll(ticket)
@@ -364,7 +447,7 @@ class ToolBatch:
         self.failures += int(failed)
         if self.run:
             state = 'FAILED' if failed else 'SUCCEEDED'
-            if self.run.current_op is None:
+            if self.run.current_op is None and op not in self.run.reads:
                 state = 'SKIPPED'
             self.run.record(op, state, observation, f'{self.recall.key}:{len(self.raw)}')
         ref, display = None, observation
