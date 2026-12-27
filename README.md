@@ -67,6 +67,33 @@ unset ASSISTANT_API_KEY
 
 终端未能显示已完成的回复时，切回原会话，用 `/deliveries` 列出待显示的回复，再用 `/retry 回复ID` 重新显示。补发只读取已保存的结果，不会再次调用模型或工具。重置会话会取消尚未发出的回复。
 
+### 本机提醒
+
+在两个终端使用同一个工作区。第一个终端运行调度器，第二个终端管理提醒。调度器每 5 秒检查一次，无需模型，按 Ctrl+C 停止。
+
+```sh
+# 终端一
+./penguin --scheduler --workspace .
+
+# 终端二
+./penguin --workspace .
+```
+
+在第二个终端输入以下命令，日期请换成未来时间。每周提醒以首次日期的星期为准，固定间隔用 `every:分钟数`，最短 15 分钟。
+
+```text
+/remind once 2030-01-07T09:00 Asia/Shanghai 投递简历
+/remind weekly 2030-01-07T18:00 Asia/Shanghai 整理本周进展
+/remind confirm 预览码
+/schedules
+/inbox
+```
+
+- 一次性命令立即保存。周期提醒和调整操作请在 120 秒内按提示确认。可用 `/remind pause 编号`、`/remind resume 编号`、`/remind cancel 编号` 或 `/remind move 编号 daily 2030-01-08T10:00 Asia/Shanghai`。暂停期间的提醒不补发。
+- `/schedules` 查看最近心跳和触发时间。`/inbox` 查看近 30 条记录，`/inbox 30` 查看下一页。提醒按工作区保存，切换或重置聊天会话不会取消提醒。
+- 到期后只在调度终端显示编号，正文保存在本机收件箱。没有系统弹窗、私聊推送或自动启动。电脑关机或调度器未运行时无法准点提醒。重启后一次性提醒在 24 小时内补发，超过则只归档。周期提醒只补最近一次。
+- 如需自然语言管理，在第二个终端使用 `./penguin --online --workflow --reminders --workspace .`。启用后模型可以查询本工作区的提醒正文，每次变更均需本机审批。
+
 ### 计划和主动提问
 
 启动时加 `--workflow`，可与终端的 `--multi-agent` 一起用。已配对的微信、QQ 或飞书也可以在原启动命令后加 `--workflow`。默认关闭，不增加工作区权限。

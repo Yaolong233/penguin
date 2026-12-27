@@ -52,6 +52,7 @@ class RuntimeConfig:
     disabled_plugins: tuple[str, ...] = ()
     workflow: bool = False
     multi_agent: bool = False
+    reminders: bool = False
 
 
 def build_agent(
@@ -72,6 +73,10 @@ def build_agent(
         encoder = LocalEmbeddings(config.embedding_model, config.embedding_port, config.embedding_threshold)
     tools = list(load_plugins(config.plugins, disabled=config.disabled_plugins))
     allowed = list(config.allowed)
+    if config.reminders:
+        from reminders import reminder_tools
+        tools.extend(reminder_tools(sessions))
+        allowed.append('manage_reminder')
     for server in servers:
         tools.extend(server.tools)
         allowed.extend(t.name for t in server.tools if t.original in server.allow)

@@ -56,6 +56,7 @@ class LocalCommands:
         self.online = online
         self.emit = emit
         self.review = None
+        self.reminders = None
 
     def startup(self, automatic=False):
         message = self.manager.startup(self.manager.key(CLI), self.online and automatic)
@@ -170,6 +171,11 @@ class LocalCommands:
         cmd, _, arg = line.partition(' ')
         if not cmd.startswith('/'):
             self.emit(self.manager.user_text(key, line, online=self.online))
+        elif cmd in ('/schedules', '/inbox', '/remind'):
+            if self.reminders is None:
+                from reminders import ReminderCommands
+                self.reminders = ReminderCommands(self.manager.sessions)
+            self.emit(await self.reminders.execute(cmd, arg.strip()))
         elif cmd in TASK_COMMANDS:
             self._task(key, cmd, arg)
         elif cmd == '/synthesize' or cmd in MEMORY_COMMANDS:

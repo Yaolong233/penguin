@@ -210,7 +210,22 @@ def _version_six(db):
     db.execute("""CREATE TABLE IF NOT EXISTS history_limits(task TEXT PRIMARY KEY, last_turn INTEGER)""")
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six)
+def _version_seven(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS schedules(
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL,
+        body TEXT NOT NULL, frequency TEXT NOT NULL, start TEXT NOT NULL, zone TEXT NOT NULL,
+        slot INTEGER NOT NULL, due INTEGER)""")
+    db.execute('CREATE INDEX IF NOT EXISTS schedules_due ON schedules(scope,state,due)')
+    db.execute("""CREATE TABLE IF NOT EXISTS scheduler_heartbeat(
+        scope TEXT PRIMARY KEY, beat INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS reminder_inbox(
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, schedule TEXT NOT NULL, revision INTEGER NOT NULL,
+        due INTEGER NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL, zone TEXT NOT NULL,
+        skipped INTEGER NOT NULL, archived INTEGER NOT NULL, UNIQUE(schedule,revision,due))""")
+    db.execute('CREATE INDEX IF NOT EXISTS inbox_scope ON reminder_inbox(scope)')
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven)
 
 
 def open_database(path):

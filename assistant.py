@@ -169,7 +169,9 @@ def parse_options():
     parser.add_argument('--workflow', action='store_true', help='允许前台计划与主动澄清')
     parser.add_argument('--multi-agent', action='store_true', help='允许终端前台委派只读研究任务')
     parser.add_argument('--disable-plugin', action='append', default=[], help='加载前排除指定插件路径')
+    parser.add_argument('--reminders', action='store_true', help='允许终端模型查看本机提醒、提出变更审批')
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--scheduler', action='store_true', help='独立运行本工作区的本机提醒调度器')
     for channel in ('wechat', 'qq'):
         modes.add_argument('--' + channel, action='store_true', help='运行已绑定的个人私聊')
         modes.add_argument('--' + channel + '-pair', action='store_true', help='扫码绑定个人私聊')
@@ -178,6 +180,10 @@ def parse_options():
     modes.add_argument('--feishu-pair', action='store_true', help='仅获取本人的飞书私聊身份')
     parser.add_argument('--feishu-read', action='store_true', help='允许已配对的私聊只读访问工作区')
     options = parser.parse_args()
+    if options.scheduler and (options.demo or options.online or options.mcp or options.tool_plugin):
+        parser.error('--scheduler 请单独运行，无需模型或外部工具')
+    if options.reminders and (not options.online or options.demo):
+        parser.error('--reminders 需要终端 --online 模式')
     if options.multi_agent and (not options.online or options.demo):
         parser.error('--multi-agent 需要终端 --online 模式')
     if options.chat_read and not (options.wechat or options.qq):
@@ -193,6 +199,7 @@ def parse_options():
         if (
             options.demo
             or options.session is not None
+            or options.reminders
             or options.multi_agent
             or options.mcp
             or options.tool_plugin
@@ -241,6 +248,7 @@ def parse_options():
         options.summary_model,
         plugins=tuple(options.tool_plugin),
         disabled_plugins=tuple(options.disable_plugin),
+        reminders=options.reminders,
         workflow=options.workflow,
         multi_agent=options.multi_agent,
         disabled=tuple(options.disable_tool),
@@ -279,6 +287,15 @@ async def cli():
             parser.error(f'缺少 {exc.name}，请按 README 安装私聊依赖')
         except (ValueError, OSError, sqlite3.Error) as exc:
             parser.error(str(exc))
+    if options.scheduler:
+        from reminders import Reminders, serve
+        try:
+            sessions = SessionManager(Path(__file__).resolve().with_name('.sessions.sqlite3'), Workspace(options.workspace))
+            with closing(sessions.db):
+                await serve(Reminders(sessions.db, sessions.root))
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            parser.error(str(exc))
+        return
     if options.demo:
         print('🐧 Penguin · 离线模拟模型 · 读取真实样例文件')
         with TemporaryDirectory() as directory:
@@ -324,6 +341,7 @@ def welcome(agent, ws, servers, online):
         if online
         else '本地模式。启用自然语言问答请配置模型并添加 --online。'
     )
+    print('/remind   /schedules   /inbox [跳过条数]')
     print('/deliveries   /retry 回复ID')
     if agent.loop.workflow:
         print('/plan [任务ID]   /answer 问题编号 回答   /change 问题编号 缩小范围')
