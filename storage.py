@@ -256,8 +256,12 @@ def _version_nine(db):
     for event in ('DELETE', 'UPDATE'):
         db.execute(f"""CREATE TRIGGER IF NOT EXISTS invalidate_grant_{event} AFTER {event} ON long_term_memory
             BEGIN DELETE FROM memory_grants WHERE root=OLD.scope AND memory=OLD.id; END""")
+    _shared_reply_trigger(db)
+
+
+def _shared_reply_trigger(db):
     db.execute("""CREATE TRIGGER IF NOT EXISTS invalidate_shared_reply AFTER DELETE ON memory_grants
-        BEGIN UPDATE deliveries SET state='CANCELLED',body='' WHERE state IN ('PENDING','RETRY','SENDING')
+        BEGIN UPDATE deliveries SET state='CANCELLED',body='' WHERE state IN ('PENDING','RETRY','SENDING','FAILED')
         AND id IN (SELECT delivery FROM shared_replies WHERE grant_id=OLD.id); END""")
 
 
@@ -278,7 +282,22 @@ def _version_eleven(db):
     install(db)
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven)
+def _version_twelve(db):
+    from diagnostics import observe
+    observe(db, retire=True)
+    db.execute("""CREATE TRIGGER IF NOT EXISTS trim_events AFTER INSERT ON run_events
+        WHEN NEW.seq>250000 AND NEW.seq%1024=0 BEGIN
+        DELETE FROM run_events WHERE seq<=NEW.seq-250000; END""")
+    db.execute('DROP TRIGGER IF EXISTS invalidate_shared_reply')
+    _shared_reply_trigger(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS operation_evidence(
+        op TEXT PRIMARY KEY, goal INTEGER NOT NULL, path TEXT, digest TEXT)""")
+    if 'run_id' not in {row[1] for row in db.execute('PRAGMA table_info(budget_holds)')}:
+        db.execute('ALTER TABLE budget_holds ADD COLUMN run_id TEXT')
+    db.execute('CREATE INDEX IF NOT EXISTS holds_run ON budget_holds(run_id)')
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve)
 
 
 def open_database(path):
@@ -295,8 +314,9 @@ def open_database(path):
             init_search(db)
             from attachments import cleanup
             cleanup(db)
-            from diagnostics import prune
+            from diagnostics import observe, prune
             prune(db)
+            observe(db)
         return db
     except BaseException:
         db.close()

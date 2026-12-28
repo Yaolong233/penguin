@@ -78,6 +78,17 @@ def admin(path, args):
         print(f'{count} 次请求 · 实测 {measured} · 估算 {estimated} · 在途或未知预留 {held}')
 
 
+def sync_run(db, run):
+    # The same ledger covers foreground, parallel branches and deferred extraction.
+    # Older runs without linked requests retain their original counters.
+    if run:
+        db.execute("""UPDATE task_runs SET
+            tokens=(SELECT sum(tokens) FROM budget_holds WHERE run_id=?),
+            calls=(SELECT count(*) FROM budget_holds WHERE run_id=?)
+            WHERE id=? AND EXISTS (SELECT 1 FROM budget_holds WHERE run_id=?)""",
+            (run, run, run, run))
+
+
 def reserve(db, purpose, amount, model=None):
     uid = uuid4().hex
     root, epoch = ROOT.get() or (uid, None)
@@ -88,9 +99,12 @@ def reserve(db, purpose, amount, model=None):
         if limit and sum(usage(db, date)[1:]) + amount > limit:
             raise ValueError('当日 Token 额度不足，未发送模型请求')
         db.execute(
-            "INSERT INTO budget_holds VALUES(?,?,?,?,?,'HELD',?,?,?)",
-            (uid, root, purpose, date, amount, amount, time.time(), diagnostics.model_label(model)),
+            """INSERT INTO budget_holds(id,root,purpose,day,reserved,state,tokens,created,model_label,run_id)
+               VALUES(?,?,?,?,?,'HELD',?,?,?,?)""",
+            (uid, root, purpose, date, amount, amount, time.time(), diagnostics.model_label(model),
+             diagnostics.RUN.get()),
         )
+        sync_run(db, diagnostics.RUN.get())
         diagnostics.model(db, root, uid, purpose, "HELD", amount)
     return uid
 
@@ -104,6 +118,8 @@ def settle(db, uid, choice, estimated, elapsed=None):
             WHERE id=? AND state='HELD'""",
             ('ESTIMATED' if cost.estimated else 'MEASURED', cost.total, uid),
         ).rowcount
+        if changed:
+            sync_run(db, db.execute('SELECT run_id FROM budget_holds WHERE id=?', (uid,)).fetchone()[0])
         if changed and diagnostics.RUN.get():
             root, purpose, state = db.execute(
                 'SELECT root,purpose,state FROM budget_holds WHERE id=?', (uid,)
@@ -113,7 +129,14 @@ def settle(db, uid, choice, estimated, elapsed=None):
 
 
 async def generate(loop, purpose, model, messages, *, tools, max_tokens, timeout, estimate=None):
+    from functools import partial
     from loop import invoke
+    from provider import chat, configuration
+
+    if model is chat:
+        configuration()
+    elif isinstance(model, partial) and model.func is chat:
+        configuration(model.keywords.get('model'))
 
     db = getattr(loop, 'database', None)
     if db is not None:

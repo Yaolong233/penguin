@@ -81,6 +81,24 @@ class PrivateText(unittest.IsolatedAsyncioTestCase):
         self.assertIn('FEISHU_CHAT_ID=oc_chat', output)
         self.assertNotIn('你好', output)
 
+    async def test_stop_between_feishu_chunks(self):
+        from channel_io import Outbox
+
+        outbox = Outbox(self.db)
+        owner = ('scope', 'main')
+        with self.db:
+            outbox.stage_for('delivery', 'task', owner, '企鹅🐧' * 5000)
+
+        async def stop(delay):
+            with self.db:
+                self.db.execute('UPDATE governance SET stopped=1,epoch=epoch+1')
+
+        self.adapter._create = Mock(return_value='ok')
+        with patch('feishu.asyncio.sleep', stop):
+            self.assertFalse(await outbox.deliver(owner, lambda reply: self.adapter.send(PEER, reply)))
+        self.adapter._create.assert_called_once()
+        self.assertEqual(self.db.execute('SELECT sent FROM feishu_progress').fetchone(), (1,))
+
     async def test_long_reply_resumes_at_failed_chunk(self):
         call = Mock(side_effect=['ok', OSError('offline')])
         self.adapter._create = call

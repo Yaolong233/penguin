@@ -233,6 +233,25 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.rows('SELECT state,receipt,attempts FROM deliveries'), [('ACKED', 'platform-ok', 2)]
         )
 
+    async def test_exhausted_delivery_does_not_block_later_reply(self):
+        g = self.gateway()
+        owner = g.manager.owner(g.keys[OWNER])
+        outbox = g.manager.outbox
+        with self.db:
+            for mid in ('old', 'new'):
+                outbox.stage_for(mid, 'task', owner, 'message')
+
+        async def send(reply):
+            return 'ok' if reply.id == 'new' else None
+
+        for _ in range(6):
+            with self.db:
+                self.db.execute("UPDATE deliveries SET due=0 WHERE state='RETRY'")
+            await outbox.deliver(owner, send)
+        self.assertEqual(self.rows('SELECT state,attempts FROM deliveries ORDER BY rowid'),
+                         [('FAILED', 5), ('ACKED', 1)])
+        self.assertEqual(outbox.outstanding(owner), [('old', 'FAILED', 5)])
+
     async def test_lease_expiry_order_and_missing_receipt(self):
         g = self.gateway()
         for event in ('a', 'b'):

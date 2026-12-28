@@ -53,6 +53,21 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(keys, db.execute('SELECT rowid,result_key FROM turns ORDER BY rowid').fetchall())
             self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (len(storage.MIGRATIONS),))
 
+    def test_upgrade_preserves_legacy_usage_and_replaces_old_trace_trigger(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for migration in storage.MIGRATIONS[:11]:
+                migration(db)
+            db.execute('PRAGMA user_version=11')
+            db.execute("""INSERT INTO budget_holds VALUES('id','root','main','day',50,'MEASURED',15,0,'legacy')""")
+            db.execute("""CREATE TRIGGER event_deliveries_insert AFTER INSERT ON deliveries BEGIN
+                INSERT INTO run_events(root,kind,state) VALUES(NEW.task,'delivery',NEW.state); END""")
+        with closing(storage.open_database(self.path)) as db, db:
+            self.assertEqual(db.execute('SELECT tokens,run_id FROM budget_holds').fetchone(), (15, None))
+            db.execute("""INSERT INTO deliveries(id,task,scope,session,body)
+                          VALUES('id','root','scope','main','body')""")
+            self.assertEqual(db.execute('SELECT count(*) FROM run_events').fetchone(), (1,))
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+
     def test_future_database_is_left_untouched(self):
         with closing(sqlite3.connect(self.path)) as db:
             db.execute('PRAGMA user_version=9999')

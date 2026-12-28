@@ -8,6 +8,7 @@ import time
 from urllib.parse import urlencode, urlsplit
 
 import aiohttp
+from channel_io import check_delivery
 from gateway import Incoming
 from messengers import Offline, PrivateChat, request, show_qr
 from provider import model_proxy
@@ -171,10 +172,12 @@ class QQ(PrivateChat):
                 self.seq = packet.get('s', self.seq)
 
     async def post(self, event, context, uid, index, text):
+        headers = await self.headers()
+        check_delivery()
         result = await request(
             self.http,
             API + f'/v2/users/{self.peer.user_id}/messages',
             dict(msg_type=0, content=text, msg_id=event, msg_seq=index + 1),
-            headers=await self.headers(),
+            headers=headers,
         )
         return result.get('id')

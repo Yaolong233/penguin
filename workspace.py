@@ -4,7 +4,8 @@ import json
 import os
 from pathlib import Path
 
-from file_tools import EXT, load
+from file_tools import EXT, digest, load
+from runtime import CURRENT_RUN, operation_id
 from loop_guard import POLICIES
 from tool_registry import Tool, schema
 
@@ -77,6 +78,9 @@ class Workspace:
             raise ValueError('需要相对路径和正整数行号')
         p = Path(path)
         data = load(self.root, path).data
+        run, op = CURRENT_RUN.get(), operation_id()
+        if run and op:
+            run.file_versions[op] = (path, digest(data))
         lines = data.decode('utf-8-sig').splitlines()
         if start > len(lines):
             return f'无可读行，共 {len(lines)} 行。'

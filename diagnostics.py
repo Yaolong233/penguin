@@ -5,6 +5,7 @@ import json
 from functools import partial
 from hashlib import sha256
 import os
+import sqlite3
 import tempfile
 import time
 
@@ -71,7 +72,24 @@ def install(db):
     db.execute('CREATE INDEX IF NOT EXISTS events_root ON run_events(root,seq)')
     db.execute('CREATE INDEX IF NOT EXISTS events_stamp ON run_events(stamp)')
 
-    # These expressions are fixed at migration time. The trigger runs in the writer's transaction.
+
+def observe(db, *, retire=False):
+    # Only Penguin connections need native callbacks. Never persist a trigger
+    # that would require a Python function in other SQLite clients.
+    columns = 'root,kind,state,component,run_id,op_id,delivery_id,request_id,branch_id,amount,elapsed_ms'
+    insert = f"INSERT INTO run_events({columns}) VALUES({','.join('?' for _ in columns.split(','))})"
+
+    def emit(*values):
+        try:
+            db.execute(insert, values)
+        except sqlite3.IntegrityError:
+            # An optional event was rejected. Never swallow a transaction rollback.
+            if not db.in_transaction:
+                raise
+
+    if not retire:
+        db.create_function('penguin_event', len(columns.split(',')), emit)
+
     def watch(table, kind, root, state, *, column=None, component='NULL', **fields):
         action = 'INSERT' if not column else 'UPDATE OF ' + column
         condition = '' if not column else f'WHEN NEW.{column} IS NOT OLD.{column}'
@@ -83,9 +101,14 @@ def install(db):
             component=component,
             **fields,
         )
-        db.execute(f"""CREATE TRIGGER IF NOT EXISTS event_{table}_{column or 'insert'}
-            AFTER {action} ON {table} {condition} BEGIN
-            INSERT INTO run_events({','.join(values)}) VALUES({','.join(values.values())}); END""")
+        name = f"event_{table}_{column or 'insert'}"
+        if retire:
+            db.execute(f'DROP TRIGGER IF EXISTS main.{name}')
+            return
+        args = ','.join(values.get(key, 'NULL') for key in columns.split(','))
+        db.execute(f"""CREATE TEMP TRIGGER {name}
+            AFTER {action} ON main.{table} {condition} BEGIN
+            SELECT penguin_event({args}); END""")
 
     names = ','.join(repr(x) for x in sorted(TOOLS))
     tool = f"CASE WHEN NEW.name IN ({names}) THEN NEW.name ELSE 'external' END"
@@ -150,8 +173,7 @@ def model(db, root, uid, purpose, state, tokens, elapsed=None):
     if RUN.get() is None:
         return
     db.execute(
-        """INSERT INTO run_events(root,kind,state,component,run_id,request_id,branch_id,amount,elapsed_ms)
-        VALUES(?,'model',?,?,?,?,?,?,?)""",
+        "SELECT penguin_event(?,'model',?,?,?,NULL,NULL,?,?,?,?)",
         (
             root,
             state if state in STATES else 'UNKNOWN',
@@ -168,18 +190,17 @@ def model(db, root, uid, purpose, state, tokens, elapsed=None):
 def compression(db, before, after):
     if RUN.get():
         with transaction(db):
-            db.executemany(
-                """INSERT INTO run_events(root,kind,state,run_id,amount)
-                SELECT task,'compression',?,id,? FROM task_runs WHERE id=?""",
-                [('BEFORE', before, RUN.get()), ('AFTER', after, RUN.get())],
-            )
+            for state, amount in [('BEFORE', before), ('AFTER', after)]:
+                db.execute(
+                    """SELECT penguin_event(task,'compression',?,NULL,id,NULL,NULL,NULL,NULL,?,NULL)
+                       FROM task_runs WHERE id=?""", (state, amount, RUN.get())
+                )
 
 
 def context(run, count):
     with transaction(run.db):
         run.db.execute(
-            """INSERT INTO run_events(root,kind,state,run_id,amount)
-            VALUES(?,'context','SELECTED',?,?)""",
+            "SELECT penguin_event(?,'context','SELECTED',NULL,?,NULL,NULL,NULL,NULL,?,NULL)",
             (run.task, run.id, count),
         )
 

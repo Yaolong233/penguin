@@ -100,6 +100,38 @@ class SharedMemory(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('unique-shared', self.sent[-1])
         self.assertIn('暂无', self.command('/shares'))
 
+    async def test_revocation_between_submissions(self):
+        from channel_io import check_delivery
+
+        await self.link()
+        while await self.g.deliver(QQ):
+            pass
+        for action in ('expire', 'unshare', 'unlink'):
+            grant = self.share()
+            await self.send('check')
+            posted = []
+
+            async def send(source, reply, *, change=action, uid=grant, log=posted):
+                check_delivery()
+                log.append(0)
+                if change == 'expire':
+                    with self.db:
+                        self.db.execute('UPDATE memory_grants SET until=0')
+                elif change == 'unlink':
+                    self.command('/unlink qq')
+                else:
+                    self.command('/unshare ' + uid)
+                check_delivery()
+                log.append(1)
+                return 'ack'
+
+            self.g.adapter.send = send
+            self.assertFalse(await self.g.deliver(QQ))
+            self.assertEqual(posted, [0])
+            self.assertEqual(self.db.execute(
+                'SELECT state,body FROM deliveries ORDER BY rowid DESC LIMIT 1'
+            ).fetchone(), ('CANCELLED', ''))
+
     async def test_expire_pending_reply(self):
         await self.link()
         self.share()

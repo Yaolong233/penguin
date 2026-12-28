@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
+from channel_io import check_delivery
+from storage import transaction
 from agent import MessageSource, SessionManager
 from application import build_agent
 from gateway import Gateway
@@ -79,6 +81,7 @@ class PrivateChat:
             raise ValueError('找不到私聊原消息')
         event, context, start = row
         for index in range(start, (len(reply.text) + 899) // 900):
+            check_delivery()
             receipt = await self.post(
                 event, context, reply.id, index, reply.text[index * 900 : (index + 1) * 900]
             )
@@ -86,7 +89,8 @@ class PrivateChat:
                 raise Offline('平台未确认回复')
             if (index + 1) * 900 >= len(reply.text):
                 return receipt
-            with self.db:
+            with transaction(self.db, immediate=True):
+                check_delivery(confirmed=True)
                 self.db.execute(
                     """INSERT INTO chat_progress VALUES(?,?) ON CONFLICT(delivery)
                     DO UPDATE SET sent=max(sent,excluded.sent)""",

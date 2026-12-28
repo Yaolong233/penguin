@@ -71,18 +71,22 @@ def validate(steps, changes, run):
         if not isinstance(deps, list) or len(deps) > 12 or not all(isinstance(k, str) for k in deps):
             raise ValueError('前置项无效')
         old = steps.get(key)
-        if old and (old['text'] != item['text'] or old.get('evidence') and old != item):
+        if old and (
+            old['text'] != item['text']
+            or (old.get('evidence') and old != item and run.reusable(old['evidence']))
+        ):
             raise ValueError('不允许替换目标或改写已核验步骤')
         if 'evidence' in item:
             if (
                 'blocked' in item
+                or not run.reusable(item['evidence'])
                 or not run.db.execute(
                     """SELECT 1 FROM task_ops WHERE task=? AND id=? AND state='SUCCEEDED'
             AND name NOT IN ('update_plan','ask_user','spawn_agent','cancel_agent','list_agents')""",
                     (run.task, item['evidence']),
                 ).fetchone()
             ):
-                raise ValueError('需要本任务成功操作 ID')
+                raise ValueError('需要当前目标下仍有效的成功操作 ID')
         steps[key] = item
     if len(steps) > 12:
         raise ValueError('计划最多 12 项')
@@ -121,6 +125,10 @@ def annotate(run, messages):
         AND name NOT IN ('update_plan','ask_user') ORDER BY rowid DESC LIMIT 12""",
         (run.task,),
     ).fetchall()
+    ops = [(op, name) for op, name in ops if run.reusable(op)]
+    for step in items.values():
+        if step.get('evidence') and not run.reusable(step['evidence']):
+            del step['evidence']
     if not version and not ops and not run.narrowed:
         return messages
     note = encode(dict(version=version, steps=list(items.values()), operations=ops, read_only=run.narrowed))
@@ -135,7 +143,14 @@ def annotate(run, messages):
 
 def verify(run):
     version, items = latest(run.db, run.task)
-    missing = [k for k, v in items.items() if 'evidence' not in v]
+    last_plan = run.db.execute(
+        """SELECT o.state FROM task_ops o JOIN operation_evidence e ON e.op=o.id
+           WHERE o.task=? AND e.goal=? AND o.name='update_plan' ORDER BY o.rowid DESC LIMIT 1""",
+        (run.task, revision(run.db, run.task)),
+    ).fetchone()
+    missing = [k for k, v in items.items() if 'evidence' not in v or not run.reusable(v['evidence'])]
+    if not missing and last_plan == ('FAILED',):
+        return False, '最近一次计划更新未通过校验，请核实当前目标和操作证据。'
     if missing and not run.manager.agent.loop.workflow:
         return False, '请启用 --workflow 后用 /continue 恢复计划。'
     if not missing:

@@ -91,6 +91,43 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.one('SELECT count(*) FROM task_runs'), 3)
 
+    async def test_change_rejects_prior_read_and_hides_result(self):
+        await self.submit(calls(READ, ASK))
+        old = self.one("SELECT id FROM task_ops WHERE name='read_file'")
+        code = self.one('SELECT code FROM task_questions')
+        self.script.extend([calls(plan(0, dict(id='B', text='check b', evidence=old))), answer('done')])
+        self.m.control(self.key, '/change', code + ' 只核对 b.md')
+        await self.m.active[self.key].worker
+        self.assertNotIn('file-a', str(self.requests[-2]))
+        self.assertEqual(self.one('SELECT count(*) FROM plans'), 0)
+        self.assertNotEqual(self.one('SELECT status FROM tasks'), 'COMPLETED')
+
+    async def test_changed_file_invalidates_plan_on_answer(self):
+        def complete():
+            old = self.one("SELECT id FROM task_ops WHERE name='read_file'")
+            return calls(plan(0, dict(id='A', text='check a', evidence=old)), ASK)
+
+        await self.submit(calls(READ), complete)
+        self.assertEqual(self.one('SELECT count(*) FROM plans'), 1)
+        (self.root / 'a.md').write_text('new-version')
+        self.script.extend([answer('done'), answer('done')])
+        self.m.control(self.key, '/answer', self.one('SELECT code FROM task_questions') + ' 1')
+        await self.m.active[self.key].worker
+        self.assertNotIn('file-a', str(self.requests[-2]))
+        self.assertNotIn('new-version', str(self.requests[-2]))
+        self.assertNotEqual(self.one('SELECT status FROM tasks'), 'COMPLETED')
+
+    async def test_disabled_read_hides_journal_and_lookup(self):
+        await self.submit(calls(READ, ASK))
+        self.agent.loop.execute.revoked.add('read_file')
+        self.script.append(answer('done'))
+        self.m.control(self.key, '/answer', self.one('SELECT code FROM task_questions') + ' 1')
+        run = self.m.active[self.key]
+        await run.worker
+        self.assertNotIn('file-a', str(self.requests[-1]))
+        ref = self.one("SELECT ref FROM task_ops WHERE name='read_file'")
+        self.assertIsNone(run.lookup(*ref.rsplit(':', 1)))
+
     async def test_invalid_and_stale_steps(self):
         item = dict(id='A', text='read')
         await self.submit(

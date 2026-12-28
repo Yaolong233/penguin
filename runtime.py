@@ -154,6 +154,7 @@ class Run:
         self.reason = None
         self.cancel_signal = asyncio.Event()
         self.reads = set()
+        self.file_versions = {}
         self.current_op = None
         self.review = None
         self.approved = None
@@ -238,6 +239,7 @@ class Run:
                     self.id,
                 ),
             )
+            governance.sync_run(self.db, self.id)
         self.db.execute('UPDATE tasks SET phase=?,updated=? WHERE id=?', (self.phase, time.time(), self.task))
 
     def observe(self, event, state):
@@ -306,8 +308,10 @@ class Run:
         self.check()
         ops = []
         with self.db:
+            goal = goal_revision(self.db, self.task)
             for index, call in enumerate(reply['tool_calls']):
                 op = uuid4().hex
+                self.db.execute('INSERT INTO operation_evidence(op,goal) VALUES(?,?)', (op, goal))
                 ops.append(op)
                 fn = call['function']
                 self.db.execute(
@@ -369,6 +373,9 @@ class Run:
 
     def record(self, op, state, text, ref=None):
         with self.db:
+            version = self.file_versions.pop(op, None)
+            if version and state == 'SUCCEEDED':
+                self.db.execute('UPDATE operation_evidence SET path=?,digest=? WHERE op=?', (*version, op))
             self.db.execute('UPDATE task_ops SET state=?,result=?,ref=? WHERE id=?', (state, text, ref, op))
             self.update()
         self.reads.discard(op)
@@ -378,13 +385,20 @@ class Run:
     def interrupt(self, reason):
         if self.requested == 'USER_STOP' or (self.requested and reason != 'USER_STOP'):
             return
+        status = 'CANCELLING' if reason == 'USER_STOP' else 'PAUSING'
+        with transaction(self.db):
+            changed = self.db.execute(
+                """UPDATE tasks SET status=?,reason=? WHERE id=?
+                   AND status IN ('RUNNING','PAUSING','CANCELLING')
+                   AND (SELECT id FROM task_runs WHERE task=tasks.id ORDER BY rowid DESC LIMIT 1)=?""",
+                (status, reason, self.task, self.id),
+            ).rowcount
+        if not changed:
+            return
         self.requested = reason
         self.cancel_signal.set()
         if self.team:
             self.team.interrupt.set()
-        status = 'CANCELLING' if reason == 'USER_STOP' else 'PAUSING'
-        with self.db:
-            self.db.execute('UPDATE tasks SET status=?,reason=? WHERE id=?', (status, reason, self.task))
         for child in list(self.children):
             child.cancel()
         if self.current_op is None or self.policy.cancellable:
@@ -452,6 +466,32 @@ class Run:
                     # A broken outbox must not roll back the interruption itself.
                     logging.exception('无法登记任务中断通知')
 
+    def reusable(self, op):
+        from pathlib import Path
+        from file_tools import load, digest
+
+        row = self.db.execute(
+            """SELECT o.name,coalesce(e.path,i.path),coalesce(e.digest,i.expected)
+               FROM task_ops o JOIN operation_evidence e ON e.op=o.id
+               LEFT JOIN operation_intents i ON i.op=o.id
+               WHERE o.id=? AND o.task=? AND e.goal=?""",
+            (op, self.task, goal_revision(self.db, self.task)),
+        ).fetchone()
+        if not row:
+            return False
+        name, path, expected = row
+        registry = self.manager.agent.loop.execute
+        if hasattr(registry, 'allowed') and not registry.allowed(name):
+            return False
+        if path is None:
+            return name != 'read_file'
+        if not registry.allowed('read_file') or 'read_file' in getattr(registry, 'reviewed', ()):
+            return False
+        try:
+            return digest(load(Path(self.manager.sessions.root), path).data) == expected
+        except (OSError, ValueError):
+            return False
+
     def snapshot(self):
         # Reconstruct from the journal, without replaying tool plans as commands.
         count = self.db.execute('SELECT COUNT(*) FROM task_ops WHERE task=?', (self.task,)).fetchone()[0]
@@ -464,7 +504,12 @@ class Run:
         )
         tail, used = [], 0
         for op, name, args, state, result, ref, caption in ops:
-            data = dict(operation=op, tool=name, args=args[:600], status=state)
+            data = dict(operation=op, tool=name, status=state)
+            if self.reusable(op):
+                data['args'] = args[:600]
+            else:
+                data['note'] = '目标、权限或资源版本已变化或无法验证，请重新核实。'
+                caption = result = None
             if caption:
                 data['note'] = caption[:400]
             if result is not None:
@@ -495,8 +540,8 @@ class Run:
 
     def lookup(self, key, index):
         row = self.db.execute(
-            'SELECT result FROM task_ops WHERE task=? AND ref=?', (self.task, f'{key}:{index}')
+            'SELECT id,result FROM task_ops WHERE task=? AND ref=?', (self.task, f'{key}:{index}')
         ).fetchone()
         if row:
-            return row[0]
+            return row[1] if self.reusable(row[0]) else None
         return self.manager.sessions.lookup_result(*self.context_key, key, index)

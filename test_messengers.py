@@ -227,6 +227,45 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(self.qq.session)
 
+    async def test_stop_and_resume_invalidates_old_sender_but_retains_progress(self):
+        g = self.gateway(self.qq)
+        await g.receive(qq())
+        await self.finish(g)
+        with self.db:
+            self.db.execute('UPDATE deliveries SET body=?', ('a' * 901,))
+        sent = []
+
+        async def post(event, context, uid, index, text):
+            sent.append(index)
+            with self.db:
+                self.db.execute('UPDATE governance SET epoch=epoch+2')
+            return 'ack'
+
+        with patch.object(self.qq, 'post', post):
+            self.assertFalse(await g.deliver(self.qq.peer))
+            self.assertEqual(sent, [0])
+            with self.db:
+                self.db.execute('UPDATE deliveries SET due=0')
+            self.assertTrue(await g.deliver(self.qq.peer))
+            self.assertEqual(sent, [0, 1])
+
+    async def test_lease_loss_cannot_advance_progress(self):
+        g = self.gateway(self.qq)
+        await g.receive(qq())
+        await self.finish(g)
+        with self.db:
+            self.db.execute('UPDATE deliveries SET body=?', ('a' * 901,))
+
+        async def post(*args):
+            with self.db:
+                self.db.execute("UPDATE deliveries SET lease='replacement'")
+            return 'ack'
+
+        with patch.object(self.qq, 'post', AsyncMock(side_effect=post)) as send:
+            self.assertFalse(await g.deliver(self.qq.peer))
+            send.assert_awaited_once()
+        self.assertEqual(self.db.execute('SELECT count(*) FROM chat_progress').fetchone(), (0,))
+
     async def test_resume_partial_send(self):
         from channel_io import Reply
 

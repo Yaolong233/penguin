@@ -123,6 +123,16 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.execute('SELECT count(*) FROM budget_holds').fetchone(), (2,))
         self.assertEqual(self.db.execute('SELECT decision FROM tool_decisions').fetchone(), ('APPROVED',))
 
+    async def test_trace_rejection_preserves_authorization_and_accounting(self):
+        with self.db:
+            self.db.execute("""CREATE TRIGGER trace_fault BEFORE INSERT ON run_events
+                BEGIN SELECT RAISE(ABORT,'injected trace failure'); END""")
+        await self.execute()
+        self.assertTrue(self.target.exists())
+        self.assertEqual(self.db.execute('SELECT count(*) FROM run_events').fetchone(), (0,))
+        self.assertEqual(self.db.execute('SELECT decision FROM tool_decisions').fetchone(), ('APPROVED',))
+        self.assertEqual(self.db.execute('SELECT calls,tokens FROM task_runs').fetchone(), (2, 30))
+
     async def test_failed_model_has_no_raw_exception(self):
         async def fail(*args, **kwargs):
             raise RuntimeError(self.marker)

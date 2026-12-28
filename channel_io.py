@@ -1,8 +1,10 @@
 """Durable event intake and ordered, leased reply delivery."""
 
+from contextvars import ContextVar
+
 import governance
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import sqlite3
 import time
@@ -159,6 +161,17 @@ class Inbox:
 class Reply:
     id: str
     text: str
+    epoch: int | None = field(default=None, compare=False, repr=False)
+
+
+_permit = ContextVar('delivery_permit', default=None)
+
+
+def check_delivery(*, confirmed=False):
+    # Scoped to the sending coroutine, including any credential refresh.
+    guard = _permit.get()
+    if guard:
+        guard(confirmed)
 
 
 class Outbox:
@@ -180,7 +193,7 @@ class Outbox:
 
     def _discard_stale(self, now):
         self.db.execute("""UPDATE deliveries SET state='CANCELLED',body=''
-            WHERE state IN ('PENDING','RETRY','SENDING') AND id IN (
+            WHERE state IN ('PENDING','RETRY','SENDING','FAILED') AND id IN (
                 SELECT r.delivery FROM shared_replies r LEFT JOIN active_shares a
                 ON a.id=r.grant_id AND a.until>? WHERE a.id IS NULL)""", (now,))
         self.db.execute('''UPDATE deliveries SET state='CANCELLED' WHERE state IN ('PENDING','RETRY','SENDING')
@@ -190,7 +203,7 @@ class Outbox:
     def outstanding(self, owner):
         return self.db.execute(
             """SELECT id,state,attempts FROM deliveries WHERE scope=? AND session=?
-            AND state IN ('PENDING','RETRY','SENDING') ORDER BY rowid""",
+            AND state IN ('PENDING','RETRY','SENDING','FAILED') ORDER BY rowid""",
             owner,
         ).fetchall()
 
@@ -233,6 +246,9 @@ class Outbox:
             if governance.policy(self.db)[0]:
                 return None
             self._discard_stale(now)
+            self.db.execute("""UPDATE deliveries SET state='FAILED',lease=NULL,error='Unconfirmed'
+                WHERE scope=? AND session=? AND state IN ('RETRY','SENDING')
+                AND attempts>=5 AND due<=?""", (*owner, now))
             row = self.db.execute(
                 """SELECT id,body,due,attempts FROM deliveries
                 WHERE scope=? AND session=? AND state IN ('PENDING','RETRY','SENDING')
@@ -242,15 +258,30 @@ class Outbox:
             if not row or row[2] > now:
                 return None
             lease = self._lease(row[0], now)
-            return Reply(*row[:2]), lease, row[3] + 1
+            return Reply(*row[:2], governance.policy(self.db)[1]), lease, row[3] + 1
+
+    def _check(self, owner, mid, lease, epoch, confirmed):
+        with transaction(self.db):
+            now = time.time()
+            self._discard_stale(now)
+            valid = self.db.execute(
+                """SELECT 1 FROM deliveries WHERE id=? AND scope=? AND session=?
+                   AND lease=? AND state='SENDING' AND due>?""",
+                (mid, *owner, lease, now),
+            ).fetchone()
+            # Preserve confirmed progress even if a stop arrived during the request.
+            if valid and not confirmed:
+                governance.require_active(self.db, epoch)
+        if not valid:
+            raise PermissionError('回复已撤销或发送租约失效')
 
     def _finish(self, mid, lease, receipt, error, attempt):
         state = 'ACKED' if receipt else 'RETRY'
         due = 0 if receipt else time.time() + min(300, 2 ** min(9, attempt - 1))
         with transaction(self.db):
-            if not receipt and attempt >= 5 and self.db.execute(
-                'SELECT 1 FROM task_questions WHERE delivery=?', (mid,)
-            ).fetchone():
+            if not receipt:
+                self._discard_stale(time.time())
+            if not receipt and attempt >= 5:
                 state = 'FAILED'
             return (
                 self.db.execute(
@@ -267,7 +298,9 @@ class Outbox:
         if not claimed:
             return False
         reply, lease, attempt = claimed
+        token = _permit.set(lambda confirmed: self._check(owner, reply.id, lease, reply.epoch, confirmed))
         try:
+            check_delivery()
             receipt = await asyncio.wait_for(send(reply), timeout=30)
             if not isinstance(receipt, str) or not receipt.strip():
                 raise ValueError('缺少平台回执')
@@ -276,4 +309,6 @@ class Outbox:
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return False
+        finally:
+            _permit.reset(token)
         return self._finish(reply.id, lease, receipt, None, attempt)

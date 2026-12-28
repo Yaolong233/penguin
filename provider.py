@@ -160,7 +160,7 @@ def model_proxy(host):
     return getproxies().get('https')
 
 
-async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), model=None):
+def configuration(model=None):
     model = model or os.getenv('ASSISTANT_MODEL')
     key = os.getenv('ASSISTANT_API_KEY')
     base = os.getenv('ASSISTANT_BASE_URL', 'https://api.openai.com/v1').rstrip('/')
@@ -175,6 +175,11 @@ async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), mod
     except ImportError as exc:
         raise RuntimeError('在线问答需要 aiohttp，请按 README 安装在线依赖。') from exc
 
+    return model, key, base, url, aiohttp
+
+
+async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), model=None):
+    model, key, base, url, aiohttp = configuration(model)
     headers = {'Authorization': 'Bearer ' + key} if key else {}
     body = dict(model=model, messages=messages, max_tokens=max_tokens,
                 stream=True, stream_options={'include_usage': True})

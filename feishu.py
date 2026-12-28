@@ -13,6 +13,8 @@ import sqlite3
 import sys
 from uuid import uuid5, NAMESPACE_URL
 
+from channel_io import check_delivery
+from storage import transaction
 from agent import MessageSource, SessionManager
 from application import build_agent
 from gateway import Gateway, Incoming
@@ -98,10 +100,12 @@ class Feishu:
         start = row[0] if row else 0
         for index in range(start, len(parts)):
             uid = str(uuid5(NAMESPACE_URL, f'penguin:feishu:{reply.id}:{index}'))
+            check_delivery()
             receipt = await asyncio.to_thread(self._create, parts[index], uid)
             if index + 1 == len(parts):
                 return receipt
-            with self.db:
+            with transaction(self.db, immediate=True):
+                check_delivery(confirmed=True)
                 self.db.execute(
                     """INSERT INTO feishu_progress VALUES(?,?) ON CONFLICT(delivery)
                     DO UPDATE SET sent=max(sent,excluded.sent)""",

@@ -72,6 +72,18 @@ finally:
         self.assertIn('实测 15', status)
         self.assertIn('未知预留 85', status)
 
+    async def test_missing_configuration_does_not_reserve(self):
+        from provider import chat
+        from functools import partial
+        from unittest.mock import patch
+
+        with patch.dict('os.environ', ASSISTANT_MODEL='', ASSISTANT_API_KEY=''):
+            for model in (chat, partial(chat, model=None)):
+                with self.assertRaises(ValueError):
+                    await governance.generate(self.agent.loop, 'main', model, [], tools=[],
+                                              max_tokens=100, timeout=1)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM budget_holds').fetchone(), (0,))
+
     async def test_quota_rejects_before_transport_and_recovers(self):
         self.admin('limit', '1')
         request = AgentRequest('hi', CLI)

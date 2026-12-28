@@ -174,6 +174,25 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(self.requests[-1][-1]['content'], '重点')
 
+    async def test_shutdown_after_completion_does_not_reopen_task(self):
+        done = asyncio.Event()
+        self.open(self.busy)
+        self.wait.set()
+        self.m.on_result = lambda result: done.set()
+        self.m.submit(self.key, 'hello')
+        await self.wait_for(done)
+        await self.m.close()
+        self.assertEqual(self.db.execute('SELECT status,reason FROM tasks').fetchone(), ('COMPLETED', 'NORMAL'))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM turns').fetchone(), (1,))
+
+    async def test_extraction_accounted_once_after_completion(self):
+        self.open(self.busy, llm_memory=True)
+        self.wait.set()
+        self.m.submit(self.key, '企鹅是本地运行的个人助手。请介绍这个项目。')
+        await self.settle()
+        await asyncio.gather(*self.agent.extractor.running)
+        self.assertEqual(self.db.execute('SELECT calls,tokens FROM task_runs').fetchone(), (2, 160))
+
     async def test_pause_resume_restart(self):
         async def model(messages, **opts):
             if not self.requests:
@@ -188,7 +207,9 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.command('/pause')
         await self.settle()
         self.assertEqual(self.m.rows(self.key)[0][1], 'PAUSED')
-        self.assertEqual(usage(self.db, task)[:3], (2, 1, 30))
+        held, = self.db.execute("SELECT tokens FROM budget_holds WHERE state='HELD'").fetchone()
+        self.assertGreater(held, 0)
+        self.assertEqual(usage(self.db, task)[:3], (2, 1, 30 + held))
         self.assertFalse(self.sessions.recent(CLI))
         self.open(self.busy)
         self.assertIn('PAUSED', self.m.startup(self.key, True))
@@ -198,7 +219,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertIn('SUCCEEDED', str(self.requests[-1]))
         self.assertNotIn('DO_NOT_STORE', str(self.requests[-1]))
-        self.assertEqual(usage(self.db, task)[:3], (3, 1, 110))
+        self.assertEqual(usage(self.db, task)[:3], (3, 1, 110 + held))
         self.assertEqual(self.db.execute('SELECT count(*) FROM task_runs').fetchone()[0], 2)
 
     async def test_stop_and_fifo(self):
