@@ -1,5 +1,6 @@
 """One request's model/tool loop. No session or channel dependencies."""
 
+import governance
 import asyncio
 from dataclasses import dataclass, replace
 import inspect
@@ -149,7 +150,11 @@ class AgentLoop:
             if run:
                 run.at('FINALIZING' if final else 'THINKING')
             model = run.team.generate if run and run.team else self.model
-            request = invoke(model, messages, tools=tools, timeout=timeout, max_tokens=cap)
+            if run and run.team:
+                request = invoke(model, messages, tools=tools, timeout=timeout, max_tokens=cap)
+            else:
+                request = governance.generate(self, 'final' if final else 'main', model, messages,
+                                              tools=tools, timeout=timeout, max_tokens=cap, estimate=adjusted)
             if run and run.shared:
                 request = guarded(run, request)
             choice = await run.generate(request) if run else await request
@@ -451,7 +456,7 @@ class ToolBatch:
             if not reason and not blocked:
                 self.budget.tools += 1
                 if self.run and not issubclass(type(self.loop.execute), ToolExecutor):
-                    self.run.start_tool(op, ticket.policy)
+                    self.run.start_tool(op, ticket.policy, name=name, raw=args, call_id=call['id'])
                 result = await self.loop._execute(
                     name, args, self.messages, self.budget, self.recall, call['id'], op
                 )

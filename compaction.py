@@ -1,11 +1,11 @@
 """Compact a prefix of complete, delivered turns into a rolling checkpoint."""
+import governance
 import asyncio
 import json
 import math
 import time
 
 from budget import estimate_tokens
-from loop import invoke
 from protection import INSTRUCTIONS
 
 
@@ -179,7 +179,7 @@ class Compactor:
             loop.trace(f'  历史压缩 · {amount} 轮 · 第 {attempt+1} 次尝试')
             budget.models += 1
             try:
-                choice = await invoke(loop.summary_model, prompt, tools=[],
+                choice = await governance.generate(loop, 'summary', loop.summary_model, prompt, tools=[],
                                       timeout=budget.remaining(), max_tokens=cap)
             except asyncio.CancelledError:
                 raise

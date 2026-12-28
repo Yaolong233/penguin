@@ -1,5 +1,6 @@
 """A small workspace assistant. Python 3.10+, optional online transport."""
 
+import governance
 import argparse
 import asyncio
 import os
@@ -91,6 +92,8 @@ def show_usage(response):
 
 
 def main():
+    if sys.argv[1:2] == ['--governance']:
+        return governance.admin(Path(__file__).resolve().with_name('.sessions.sqlite3'), sys.argv[2:])
     if sys.argv[1:2] == ['--eval']:
         from baseline import main as evaluate
         raise SystemExit(asyncio.run(evaluate(sys.argv[2:])))
@@ -128,7 +131,7 @@ async def console_lines():
 
 def parse_options():
     parser = argparse.ArgumentParser(prog='penguin', description='🐧 Penguin · 本地个人助手',
-                                     epilog='离线评测请单独运行 penguin --eval --help')
+                                     epilog='本机治理 penguin --governance --help，离线评测 penguin --eval --help')
     parser.add_argument('--version', action='version', version='🐧 Penguin 0.1.0')
     parser.add_argument('--workspace', default='.')
     parser.add_argument('--session', help='切换到指定会话，不存在时创建')

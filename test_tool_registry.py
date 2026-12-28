@@ -227,6 +227,23 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(code, m.control(other, '/audit'))
         self.assertNotIn(code, str(self.requests))
 
+    async def test_approval_does_not_survive_changed_intent_or_stop(self):
+        for change in (
+            "UPDATE tool_decisions SET code='different'",
+            "UPDATE task_ops SET args='{}'",
+            "UPDATE task_ops SET state='UNKNOWN'",
+            "UPDATE tasks SET version=version+1",
+            "UPDATE governance SET epoch=epoch+2",
+            "UPDATE tool_decisions SET decision='REJECTED'",
+        ):
+            m, key, worker = self.launch('{"text":"original"}')
+            code = await self.pending(m, key)
+            m.control(key, '/approve', code)
+            with m.db:
+                m.db.execute(change)
+            await asyncio.wait_for(worker, 2)
+            self.assertEqual(self.calls, [], change)
+
     async def test_reject_blocks_remaining_sensitive_batch(self):
         m, key, worker = self.launch('{"text":"a"}', '{"text":"b"}')
         m.control(key, '/deny', await self.pending(m, key))

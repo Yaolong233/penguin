@@ -1,12 +1,12 @@
 """Local review and transactional consolidation of explicitly selected memory versions."""
 
+import governance
 import asyncio
 import json
 import re
 import time
 
 from budget import TokenUsage, estimate_tokens
-from loop import invoke
 from memory_records import SECRET, fingerprint, normalize, terms
 
 STALE = 90 * 86400
@@ -112,7 +112,7 @@ async def synthesize(store, loop, arg):
     timeout = min(20, loop.limits.seconds or 20)
     try:
         result = await asyncio.wait_for(
-            invoke(loop.model, messages, tools=[], max_tokens=cap, timeout=timeout), timeout
+            governance.generate(loop, 'consolidate', loop.model, messages, tools=[], max_tokens=cap, timeout=timeout), timeout
         )
         usage = TokenUsage()
         usage.record(result, size)

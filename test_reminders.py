@@ -36,6 +36,16 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         await change.commit()
         return self.db.execute('SELECT id FROM schedules ORDER BY rowid DESC').fetchone()[0]
 
+    async def test_stopped_scheduler_keeps_due_slot(self):
+        uid = await self.create()
+        self.now += 3600
+        with self.db:
+            self.db.execute('UPDATE governance SET stopped=1')
+        self.assertEqual(self.store.tick(), [])
+        with self.db:
+            self.db.execute('UPDATE governance SET stopped=0')
+        self.assertEqual(self.store.tick(), [uid])
+
     async def test_concurrent_workers_and_restart(self):
         uid = await self.create()
         self.now += 3600

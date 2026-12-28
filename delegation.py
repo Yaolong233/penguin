@@ -1,5 +1,6 @@
 """One-level, read-only research branches. Only the root owns a conversation."""
 
+import governance
 import asyncio
 from contextlib import asynccontextmanager
 import json
@@ -111,13 +112,12 @@ class Team:
                 self.db.execute('DELETE FROM research_slots WHERE id=?', (token,))
 
     async def generate(self, messages, **options):
-        from loop import invoke
-
         async with self.slot():
             options['timeout'] = min(options['timeout'], self.run.budget.remaining(True))
             if options['timeout'] <= 0:
                 raise asyncio.TimeoutError
-            return await invoke(self.loop.model, messages, **options)
+            purpose = 'main' if CURRENT_RUN.get() else 'branch'
+            return await governance.generate(self.loop, purpose, self.loop.model, messages, **options)
 
     def _revision(self):
         return goal_revision(self.db, self.run.task)
@@ -135,6 +135,7 @@ class Team:
         spec = encode(dict(goal=goal.strip(), role=role, path=path, version=version))
         parent = self.run.task
         with transaction(self.db, immediate=True):
+            governance.require_active(self.db, self.run.epoch)
             row = self.db.execute(
                 'SELECT id,state FROM delegations WHERE parent=? AND revision=? AND spec=?',
                 (parent, self.revision, spec),
@@ -356,6 +357,7 @@ class Team:
         evidence = []
 
         async def read_file(path, start=1):
+            governance.require_active(self.db, self.run.epoch)
             if path != spec['path'] or not self.current(spec):
                 return '工具失败：材料不在本次授权内或已变化'
             text = self.workspace.read_file(path, start)

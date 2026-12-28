@@ -261,7 +261,19 @@ def _version_nine(db):
         AND id IN (SELECT delivery FROM shared_replies WHERE grant_id=OLD.id); END""")
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine)
+def _version_ten(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS governance(
+        id INTEGER PRIMARY KEY CHECK(id=1), stopped INTEGER NOT NULL, epoch INTEGER NOT NULL,
+        daily INTEGER NOT NULL, zone TEXT)""")
+    db.execute('INSERT OR IGNORE INTO governance VALUES(1,0,1,0,NULL)')
+    db.execute("""CREATE TABLE IF NOT EXISTS budget_holds(
+        id TEXT PRIMARY KEY, root TEXT NOT NULL, purpose TEXT NOT NULL, day TEXT NOT NULL,
+        reserved INTEGER NOT NULL, state TEXT NOT NULL, tokens INTEGER NOT NULL, created REAL NOT NULL)""")
+    db.execute('CREATE INDEX IF NOT EXISTS holds_day ON budget_holds(day)')
+    db.execute('CREATE INDEX IF NOT EXISTS holds_root ON budget_holds(root)')
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten)
 
 
 def open_database(path):

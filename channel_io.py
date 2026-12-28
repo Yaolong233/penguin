@@ -1,5 +1,6 @@
 """Durable event intake and ordered, leased reply delivery."""
 
+import governance
 import asyncio
 from dataclasses import dataclass
 import logging
@@ -196,6 +197,8 @@ class Outbox:
     def local(self, owner, delivery, notify):
         now = time.time()
         with transaction(self.db, immediate=True):
+            if governance.policy(self.db)[0]:
+                return None
             self._discard_stale(now)
             row = self.db.execute(
                 """SELECT body FROM deliveries WHERE scope=? AND session=? AND id=?
@@ -227,6 +230,8 @@ class Outbox:
         ).fetchone():
             return None
         with transaction(self.db, immediate=True):
+            if governance.policy(self.db)[0]:
+                return None
             self._discard_stale(now)
             row = self.db.execute(
                 """SELECT id,body,due,attempts FROM deliveries

@@ -1,5 +1,6 @@
 """Local fixed reminders. No model, channel or tool execution in the scheduler."""
 
+import governance
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -177,6 +178,8 @@ class Reminders:
     def tick(self):
         notifications = []
         with transaction(self.db, immediate=True):
+            if governance.policy(self.db)[0]:
+                return []
             now = int(self.clock())
             self.db.execute('INSERT OR REPLACE INTO scheduler_heartbeat VALUES(?,?)', (self.scope, now))
             rows = self.db.execute(

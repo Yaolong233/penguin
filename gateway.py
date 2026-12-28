@@ -1,5 +1,6 @@
 """Authenticated private-message boundary. Platform SDKs live in trusted adapters."""
 
+import governance
 import asyncio
 from dataclasses import dataclass
 from functools import partial
@@ -71,6 +72,8 @@ class Gateway:
         event = await self.adapter.verify(raw)
         if not isinstance(event, Incoming) or event.source not in self.peers:
             raise PermissionError('未验证或未授权的消息来源')
+        if governance.policy(self.manager.db)[0]:
+            raise PermissionError('本机已紧急停止')
         key = self.keys[event.source]
         if isinstance(event.text, str) and event.text.strip().partition(' ')[0] in ('关联', '记忆候选'):
             from sharing import handle

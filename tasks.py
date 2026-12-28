@@ -1,7 +1,9 @@
 """One foreground run per session. Control messages bypass the execution lock."""
 
+import governance
 import approvals
 import logging
+import sqlite3
 from channel_io import Inbox, Outbox
 import asyncio
 from dataclasses import asdict, dataclass
@@ -216,6 +218,7 @@ class TaskManager:
         return self.control(key, command)
 
     def submit(self, key, text, *, mode=None, message_id=None):
+        governance.require_active(self.db)
         if self.closing or not text.strip():
             raise ValueError('任务入口已关闭或内容为空')
         channel = self.channel(key)
@@ -270,10 +273,10 @@ class TaskManager:
         return '已排队 ' + task
 
     def _advance(self, key):
-        if self.closing or key in self.active:
+        if self.closing or key in self.active or governance.policy(self.db)[0]:
             return
         with transaction(self.db, immediate=True):
-            if self._peer_running(key):
+            if governance.policy(self.db)[0] or self._peer_running(key):
                 return
             queue = self.pending(key)
             if not queue or queue[0][4]:
@@ -289,6 +292,7 @@ class TaskManager:
             raise ValueError('后台任务入口已关闭或并发已满，请稍后再试。')
 
     def background(self, key, text):
+        governance.require_active(self.db)
         if not text.strip():
             raise ValueError('请用 /bg 任务内容')
         self._check_slot()
@@ -322,6 +326,7 @@ class TaskManager:
         self._launch(run, background)
 
     def _claim(self, run, stored, automatic):
+        governance.require_active(self.db, run.epoch)
         task, key = run.task, run.key
         updated = self.db.execute(
             """UPDATE tasks SET status='RUNNING',phase='PREPARING',
@@ -364,12 +369,22 @@ class TaskManager:
                 message = f'任务未完成，用 /status {run.task} 检查进度。'
         return message
 
+    async def _watch_stop(self, run):
+        while not run.requested:
+            await asyncio.sleep(0.5)
+            try:
+                governance.require_active(self.db, run.epoch)
+            except (ValueError, sqlite3.Error):
+                run.interrupt('EMERGENCY_STOP')
+                return
+
     async def _drive(self, run):
         key = run.key
         background = run.task in self.jobs
         label = f'[{key[1]} · {"后台 " if background else ""}{run.task}]'
         run.worker_started = True
         token = CURRENT_RUN.set(run)
+        monitor = asyncio.create_task(self._watch_stop(run))
         try:
             run.check()
             run.consumed = run.inputs()
@@ -390,6 +405,8 @@ class TaskManager:
             self.notify(key, f'{label} 任务异常：{exc}')
         finally:
             CURRENT_RUN.reset(token)
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
             if run.timer:
                 run.timer.cancel()
                 await asyncio.gather(run.timer, return_exceptions=True)

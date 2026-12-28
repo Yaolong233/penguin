@@ -1,5 +1,6 @@
 """Optional post-turn extraction. The model can select sentences, never author memory text."""
 
+import governance
 import asyncio
 import json
 import math
@@ -7,7 +8,6 @@ import re
 import sqlite3
 
 from budget import TokenUsage, estimate_tokens
-from loop import invoke
 from memory_records import CATEGORIES, SECRET, normalize
 import preferences
 
@@ -120,7 +120,7 @@ class Extractor:
             return
         cost = '用量未知'
         try:
-            request = invoke(self.loop.model, messages, tools=[], timeout=timeout, max_tokens=cap)
+            request = governance.generate(self.loop, 'extract', self.loop.model, messages, tools=[], timeout=timeout, max_tokens=cap)
             choice = await asyncio.wait_for(request, timeout)
             usage = TokenUsage()
             usage.record(choice, estimate)

@@ -108,7 +108,8 @@ class SessionProtection(unittest.IsolatedAsyncioTestCase):
         for text in ['禁止删除文件', '取消吗？', '以后尽量简洁', '撤销简洁偏好',
                      '今天禁止外发', '桌面配色', '无关请求', '另一个话题']:
             self.add(text)
-        self.store.db.execute('UPDATE turns SET created_at=1 WHERE rowid=5')
+        with self.store.db:
+            self.store.db.execute('UPDATE turns SET created_at=1 WHERE rowid=5')
         self.fill()
         self.updates = [dict(id='2.1', priority=1, action='revoke', target='1.1'),
                         dict(id='4.1', priority=1, action='revoke', target='3.1'),

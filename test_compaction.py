@@ -89,7 +89,8 @@ class Compression(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_check_on_next_request(self):
         self.seed(7)
-        self.store.db.execute('UPDATE turns SET created_at=1')
+        with self.store.db:
+            self.store.db.execute('UPDATE turns SET created_at=1')
         await self.agent().process(AgentRequest('继续', CLI))
         self.assertEqual(len(self.prompts), 1)
 

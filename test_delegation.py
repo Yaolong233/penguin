@@ -130,6 +130,9 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
             all(names == {'read_file'} and 'parent only' not in str(m) for m, names in self.children)
         )
         self.assertEqual(self.db.execute('SELECT calls,tokens,tools FROM task_runs').fetchone(), (8, 120, 6))
+        self.assertEqual(self.db.execute(
+            "SELECT count(DISTINCT root),sum(tokens),sum(purpose='branch') FROM budget_holds"
+        ).fetchone(), (1, 120, 6))
         self.assertEqual(self.db.execute('SELECT a FROM turns').fetchall(), [('summary',)])
         self.assertEqual(self.db.execute('SELECT count(*) FROM deliveries').fetchone(), (1,))
         self.assertEqual(len([e for e in self.events if e['event'] == 'branch']), 3)

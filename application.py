@@ -204,6 +204,7 @@ def make_agent(
         summary_model,
         {**registry.policies, **(policies or {})},
     )
+    loop.database = sessions.db
     loop.workflow = workflow
     memory = None
     if memory_enabled:

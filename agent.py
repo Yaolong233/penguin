@@ -1,4 +1,5 @@
 """Request handling and local conversation state."""
+import governance
 import asyncio
 from dataclasses import dataclass
 import json
@@ -305,11 +306,14 @@ class Agent:
         if run and run.attachments:
             access = frozenset()
             request = AgentRequest(request.content, request.source, request.session_id, tuple(run.attachments))
+        root = (run.task, run.epoch) if run else (uuid4().hex, governance.policy(self.sessions.db)[1])
+        owner = governance.ROOT.set(root)
         token = TOOL_ACCESS.set(access)
         try:
             return await self._process(request, run=run)
         finally:
             TOOL_ACCESS.reset(token)
+            governance.ROOT.reset(owner)
 
     async def _process(self, request, *, run):
         budget = ExecutionBudget(run.limits if run else self.loop.limits)
@@ -320,6 +324,7 @@ class Agent:
         source = request.source
         name = None
         try:
+            governance.require_active(self.sessions.db, governance.ROOT.get()[1])
             if not request.content.strip():
                 raise ValueError('消息不能为空')
             name = self.sessions.resolve(source, request.session_id)

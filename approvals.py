@@ -85,6 +85,8 @@ async def request(run, op, tool, params, change=''):
         elif time.monotonic() >= review.deadline or run.budget.remaining() <= 0:
             response = 'EXPIRED'
         decision = response
+        if decision == 'APPROVED':
+            run.approved = (op, review.code, review.deadline)
         if decision in ('REJECTED', 'EXPIRED'):
             run.review_blocked = True
         return decision

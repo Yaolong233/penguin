@@ -74,6 +74,35 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(gateway.close)
         return gateway
 
+    async def test_grant_removed_after_schema_before_dispatch(self):
+        g = self.gateway(read=True)
+        self.use_tool = True
+        async def model(*args, **kwargs):
+            result = await self.model(*args, **kwargs)
+            g.manager.grants.clear()
+            return result
+        self.agent.loop.model = model
+        with patch.object(self.ws, 'read_file') as read:
+            await g.receive(Incoming(OWNER, '1', 'read'))
+            await self.drain(g)
+            read.assert_not_called()
+        self.assertIn('read_file', self.calls[0][1])
+        self.assertIn('工具未开放', str(self.calls[-1][0]))
+
+    async def test_stopped_gateway_preserves_reply_without_sending(self):
+        g = self.gateway()
+        await g.receive(Incoming(OWNER, 'one', 'hello'))
+        await self.drain(g)
+        with self.db:
+            self.db.execute('UPDATE governance SET stopped=1,epoch=epoch+1')
+        self.assertFalse(await g.deliver(OWNER))
+        with self.assertRaises(PermissionError):
+            await g.receive(Incoming(OWNER, 'two', 'hello'))
+        with self.db:
+            self.db.execute('UPDATE governance SET stopped=0,epoch=epoch+1')
+        self.assertTrue(await g.deliver(OWNER))
+        self.assertEqual(len(self.calls), 1)
+
     async def drain(self, g):
         async def wait():
             while g.manager.active:

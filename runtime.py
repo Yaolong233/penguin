@@ -1,5 +1,6 @@
 """Durable task/run journal. All SQLite transitions run on the owning event loop."""
 
+import governance
 import asyncio
 from contextvars import ContextVar
 import json
@@ -9,6 +10,7 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from storage import transaction
 from budget import Limits
 from loop_guard import POLICIES, DEFAULT
 
@@ -142,6 +144,7 @@ class Run:
         self.context_key = key
         self.db = manager.db
         self.id = uuid4().hex
+        self.epoch = governance.require_active(self.db)
         self.limits = limits
         self.worker_started = False
         self.worker = self.model = self.timer = None
@@ -153,6 +156,7 @@ class Run:
         self.reads = set()
         self.current_op = None
         self.review = None
+        self.approved = None
         self.review_blocked = False
         self.waiting = []
         self.redirected = False
@@ -206,6 +210,12 @@ class Run:
             self.children.clear()
 
     def check(self):
+        if not self.requested:
+            try:
+                governance.require_active(self.db, self.epoch)
+            except ValueError:
+                self.requested = 'EMERGENCY_STOP'
+                self.cancel_signal.set()
         if self.requested:
             raise asyncio.CancelledError()
         # Stop at the next safe boundary, before planning another operation.
@@ -317,16 +327,45 @@ class Run:
             self.update()
         return ops
 
-    def start_tool(self, op, policy):
+    def authorization(self):
+        row = self.db.execute(
+            "SELECT version FROM tasks WHERE id=? AND scope=? AND session=? AND status='RUNNING'",
+            (self.task, *self.manager.owner(self.key)),
+        ).fetchone()
+        if not row:
+            raise ValueError('任务归属或状态已改变')
+        return row[0], goal_revision(self.db, self.task)
+
+    def start_tool(self, op, policy, *, name, raw, call_id, authorization=None, decision=None):
         self.check()
-        self.phase = 'EXECUTING_TOOL'
+        with transaction(self.db, immediate=True):
+            self.check()
+            current = self.authorization()
+            if authorization is not None and current != authorization:
+                raise ValueError('目标已变化，旧授权失效')
+            if decision == 'APPROVED':
+                grant, self.approved = self.approved, None
+                if (not grant or grant[0] != op or time.monotonic() >= grant[2]
+                        or not self.db.execute(
+                            'SELECT 1 FROM tool_decisions WHERE op=? AND code=?', (op, grant[1])
+                        ).fetchone()):
+                    raise ValueError('审批已过期或已失效')
+            if decision and not self.db.execute(
+                'SELECT 1 FROM tool_decisions WHERE op=? AND decision=?', (op, decision)
+            ).fetchone():
+                raise ValueError('操作授权记录无效')
+            if not self.db.execute(
+                """UPDATE task_ops SET state='RUNNING'
+                WHERE id=? AND task=? AND run=? AND state='PENDING' AND name=? AND args=? AND call_id=?""",
+                (op, self.task, self.id, name, raw, call_id),
+            ).rowcount:
+                raise ValueError('操作已领取或计划已变化，未执行')
+            self.phase = 'EXECUTING_TOOL'
+            self.update()
         if READ_OPERATION.get() == op:
             self.reads.add(op)
         else:
             self.current_op, self.policy = op, policy
-        with self.db:
-            self.db.execute("UPDATE task_ops SET state='RUNNING' WHERE id=?", (op,))
-            self.update()
 
     def record(self, op, state, text, ref=None):
         with self.db:
@@ -356,7 +395,7 @@ class Run:
 
     async def _monitor(self):
         await asyncio.sleep(5)
-        if self.requested == 'USER_STOP' and self.current_op and self.policy.terminate:
+        if self.requested in ('USER_STOP', 'EMERGENCY_STOP') and self.current_op and self.policy.terminate:
             try:
                 await asyncio.wait_for(self.policy.terminate(self.current_op), timeout=3)
             except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError):
@@ -406,7 +445,7 @@ class Run:
             status, reason = 'INTERRUPTED', 'SYSTEM_SHUTDOWN'
         with self.db:
             self.finish(status, reason)
-            if self.manager.remote and self.requested not in ('USER_STOP', 'USER_PAUSE'):
+            if self.manager.remote and self.requested not in ('USER_STOP', 'USER_PAUSE', 'EMERGENCY_STOP'):
                 try:
                     self.manager.stage_reply(self, '任务未完成，请联系助手所有者检查运行记录。')
                 except sqlite3.Error:

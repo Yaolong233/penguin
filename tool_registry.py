@@ -205,6 +205,8 @@ class ToolRegistry:
         if not tool or name in self.revoked or name in self.disabled or not tool.available():
             return False
         run = CURRENT_RUN.get()
+        if run and run.manager.remote and name not in run.manager.grants.get(run.key[0], ()):
+            return False
         if run and run.narrowed and tool.policy.side_effect:
             return False
         background = run and run.context_key != run.key
@@ -253,6 +255,7 @@ class ToolRegistry:
             if run:
                 approvals.record(run, op, 'INVALID')
             return ToolResult('工具失败：参数不符合工具定义，请检查必填项、类型和额外字段。', failed=True)
+        authorization = run.authorization() if run else None
         change = None
         if name in self.reviewed:
             if not run or not op:
@@ -273,10 +276,11 @@ class ToolRegistry:
             approvals.record(run, op, 'AUTO')
         if run:
             run.check()
-            if not self.allowed(name) or (name in self.reviewed and run.waiting):
+            if not self.allowed(name) or self.entries.get(name) is not tool or (name in self.reviewed and run.waiting):
                 approvals.record(run, op, 'DENIED')
                 return ToolResult('工具失败：授权已失效。', failed=True)
-            run.start_tool(op, tool.policy)
+            run.start_tool(op, tool.policy, name=name, raw=raw, call_id=context.identifier,
+                           authorization=authorization, decision='APPROVED' if name in self.reviewed else 'AUTO')
         try:
             args = (context,) if tool.contextual else ()
             if change:
