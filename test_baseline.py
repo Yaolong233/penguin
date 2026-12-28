@@ -68,3 +68,70 @@ class Baseline(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(json.loads(result.stdout)['passed'], 1)
             self.assertEqual(list(path.iterdir()), [path / '.penguin'])
+
+    async def test_full_suite_coverage_and_compression(self):
+        report = await baseline.evaluate(baseline.ALL, 1)
+        self.assertEqual(report['passed'], 34, [r for r in report['results'] if not r['passed']])
+        self.assertEqual(len(set(row['id'] for row in report['results'])), 34)
+        self.assertEqual(len(report['domains']), 8)
+        self.assertEqual([g['planned'] for g in report['groups'].values()], [5] * 6)
+        self.assertEqual(report['real_model'], 'unverified')
+        compression = await baseline.evaluate(list(baseline.COMPRESSION), 1)
+        self.assertEqual(compression['passed'], 3)
+        self.assertEqual([r['final_recall'] for r in compression['results']], [1, 0, 1])
+
+    async def test_skips_are_not_passes(self):
+        with patch(
+            'baseline.scenario',
+            side_effect=[PermissionError(), NotImplementedError(), asyncio.TimeoutError()],
+        ):
+            report = await baseline.evaluate(['single', 'team', 'failure'], 1)
+        self.assertEqual(
+            (report['planned'], report['covered'], report['blocked'], report['uncovered'], report['failed']),
+            (3, 1, 1, 1, 1),
+        )
+        self.assertEqual(report['completion'], 0)
+
+    async def test_rerun_and_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / 'report.json'
+
+            async def wrong(*args, **kwargs):
+                return baseline.response('sensitive-sentinel')
+
+            with patch.object(baseline.Script, '__call__', wrong), contextlib.redirect_stdout(io.StringIO()):
+                status = await baseline.main(['single', '--repeat', '1', '--save', str(report)])
+            self.assertEqual(status, 1)
+            old = json.loads(report.read_text())
+            self.assertNotIn('sensitive-sentinel', str(old))
+            self.assertTrue(old['results'][0]['trace'])
+            self.assertEqual(old['results'][0]['outcome'], 'decision_error')
+            for flag in ('--rerun-failed', '--compare'):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(await baseline.main([flag, str(report), '--repeat', '1', '--json']), 0)
+                fresh = json.loads(output.getvalue())
+                self.assertEqual(fresh['planned'], 1)
+                if flag == '--compare':
+                    self.assertEqual(fresh['comparison']['improved'], ['single'])
+            old['results'][0]['case'] = 'arbitrary_task'
+            report.write_text(json.dumps(old))
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                await baseline.main(['--rerun-failed', str(report)])
+
+    async def test_revoked_information_in_intermediate_request_fails(self):
+        import sharing
+
+        original = sharing.inject
+
+        def leak(run, messages):
+            result = original(run, messages)
+            if len(run.shared) == 1:
+                result[-1]['content'] += 'fixture_amber_42'
+            return result
+
+        with patch('sharing.inject', leak):
+            report = await baseline.evaluate(['M04'], 1)
+        self.assertEqual(report['failed'], 1)
+        self.assertEqual(report['results'][0]['reason'], 'revoked_leak')
+        self.assertNotIn('fixture_amber_42', str(report))

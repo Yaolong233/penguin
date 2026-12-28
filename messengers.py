@@ -9,8 +9,6 @@ from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
-import aiohttp
-
 from agent import MessageSource, SessionManager
 from application import build_agent
 from gateway import Gateway
@@ -23,6 +21,7 @@ class Offline(Exception):
 
 
 async def request(http, url, body=None, *, headers=None, params=None, timeout=15):
+    import aiohttp
     async with http.request(
         'GET' if body is None else 'POST',
         url,
@@ -97,6 +96,7 @@ class PrivateChat:
         raise ValueError('回复为空或进度异常')
 
     async def listen(self, receive):
+        import aiohttp
         delay = 1
         while True:
             started = asyncio.get_running_loop().time()
@@ -111,6 +111,7 @@ class PrivateChat:
 
 
 async def run(options, config):
+    import aiohttp
     import keyring
     from wechat import WeChat
     from qqbot import QQ
