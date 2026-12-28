@@ -27,7 +27,7 @@ TASK_COMMANDS = {
     '/approvals',
     '/approve',
     '/deny',
-    '/audit',
+    '/audit', '/trace', '/usage', '/capabilities',
 }
 SESSION_COMMANDS = {'/context', '/constraints', '/summary', '/history', '/new', '/list', '/switch', '/reset'}
 

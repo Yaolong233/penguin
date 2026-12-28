@@ -123,6 +123,11 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows(), [('COMPLETED',)] * 3)
         self.assertEqual(self.peak, 2)
         self.assertEqual(len(self.parents), 2)
+        self.assertEqual(self.db.execute(
+            "SELECT count(DISTINCT branch_id),count(*) FROM run_events WHERE kind='model' AND component='branch' AND state='MEASURED'"
+        ).fetchone(), (3, 6))
+        task = self.db.execute('SELECT id FROM tasks').fetchone()[0]
+        self.assertIn('并行分支峰值 2', self.m.control(self.key, '/trace', task + ' --timing'))
         content = self.parents[-1][0][-1]['content']
         self.assertLess(content.index('document-a'), content.index('document-b'))
         self.assertIn('document-c', content)
@@ -221,6 +226,9 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.block.set()
         self.m.resume(self.key, '')
         await self.drain()
+        self.assertEqual(self.db.execute(
+            "SELECT count(DISTINCT run_id),count(DISTINCT root) FROM run_events WHERE kind='run'"
+        ).fetchone(), (2, 1))
         self.assertEqual(self.rows(), [('COMPLETED',)] * 3)
         self.assertEqual(
             self.db.execute('SELECT calls FROM delegations ORDER BY rowid LIMIT 1').fetchone(), (2,)

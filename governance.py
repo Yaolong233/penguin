@@ -1,6 +1,8 @@
 """Local stop generation and per-request token reservations shared across processes."""
 
 import argparse
+import asyncio
+import diagnostics
 from contextlib import closing
 from contextvars import ContextVar
 from datetime import datetime
@@ -76,7 +78,7 @@ def admin(path, args):
         print(f'{count} 次请求 · 实测 {measured} · 估算 {estimated} · 在途或未知预留 {held}')
 
 
-def reserve(db, purpose, amount):
+def reserve(db, purpose, amount, model=None):
     uid = uuid4().hex
     root, epoch = ROOT.get() or (uid, None)
     with transaction(db, immediate=True):
@@ -86,21 +88,28 @@ def reserve(db, purpose, amount):
         if limit and sum(usage(db, date)[1:]) + amount > limit:
             raise ValueError('当日 Token 额度不足，未发送模型请求')
         db.execute(
-            "INSERT INTO budget_holds VALUES(?,?,?,?,?,'HELD',?,?)",
-            (uid, root, purpose, date, amount, amount, time.time()),
+            "INSERT INTO budget_holds VALUES(?,?,?,?,?,'HELD',?,?,?)",
+            (uid, root, purpose, date, amount, amount, time.time(), diagnostics.model_label(model)),
         )
+        diagnostics.model(db, root, uid, purpose, "HELD", amount)
     return uid
 
 
-def settle(db, uid, choice, estimated):
+def settle(db, uid, choice, estimated, elapsed=None):
     cost = TokenUsage()
     cost.record(choice, estimated)
     with transaction(db):
-        return db.execute(
+        changed = db.execute(
             """UPDATE budget_holds SET state=?,tokens=?
             WHERE id=? AND state='HELD'""",
             ('ESTIMATED' if cost.estimated else 'MEASURED', cost.total, uid),
         ).rowcount
+        if changed and diagnostics.RUN.get():
+            root, purpose, state = db.execute(
+                'SELECT root,purpose,state FROM budget_holds WHERE id=?', (uid,)
+            ).fetchone()
+            diagnostics.model(db, root, uid, purpose, state, cost.total, elapsed)
+        return changed
 
 
 async def generate(loop, purpose, model, messages, *, tools, max_tokens, timeout, estimate=None):
@@ -110,9 +119,20 @@ async def generate(loop, purpose, model, messages, *, tools, max_tokens, timeout
     if db is not None:
         if estimate is None:
             estimate = estimate_tokens(dict(messages=messages, tools=tools))
-        uid = reserve(db, purpose, math.ceil(estimate * 1.1) + max_tokens)
+        uid = reserve(db, purpose, math.ceil(estimate * 1.1) + max_tokens, model)
     # Cancellation, transport errors and malformed replies leave the original hold intact.
-    choice = await invoke(model, messages, tools=tools, max_tokens=max_tokens, timeout=timeout)
+    started = time.monotonic()
+    try:
+        choice = await invoke(model, messages, tools=tools, max_tokens=max_tokens, timeout=timeout)
+    except (Exception, asyncio.CancelledError) as exc:
+        if db is not None and diagnostics.RUN.get():
+            state = 'CANCELLED' if isinstance(exc, asyncio.CancelledError) else (
+                'TIMEOUT' if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else 'ERROR'
+            )
+            with transaction(db):
+                diagnostics.model(db, ROOT.get()[0], uid, purpose, state, None,
+                                  round((time.monotonic() - started) * 1000))
+        raise
     if db is not None:
-        settle(db, uid, choice, estimate)
+        settle(db, uid, choice, estimate, round((time.monotonic() - started) * 1000))
     return choice

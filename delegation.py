@@ -1,5 +1,6 @@
 """One-level, read-only research branches. Only the root owns a conversation."""
 
+import diagnostics
 import governance
 import asyncio
 from contextlib import asynccontextmanager
@@ -316,6 +317,7 @@ class Team:
             root.tools += limits.tools
             root.usage.total += limits.tokens or 0
             self.run.update()
+        branch = diagnostics.BRANCH.set(uid)
         try:
             state, report = await asyncio.wait_for(self.research(spec, local), limits.seconds)
         except asyncio.CancelledError:
@@ -326,6 +328,7 @@ class Team:
         except Exception as exc:
             report = encode(dict(error=type(exc).__name__))
         finally:
+            diagnostics.BRANCH.reset(branch)
             root.iterations += local.iterations - limits.iterations
             root.models += local.models
             root.tools += local.tools - limits.tools

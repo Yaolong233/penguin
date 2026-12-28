@@ -1,0 +1,325 @@
+"""Local, content-free task timelines. Never serialize an application row or exception."""
+
+from contextvars import ContextVar
+import json
+from functools import partial
+from hashlib import sha256
+import os
+import tempfile
+import time
+
+from storage import transaction
+
+RUN = ContextVar('diagnostic_run', default=None)
+BRANCH = ContextVar('diagnostic_branch', default=None)
+STATES = set(
+    """BUFFERED PENDING RUNNING PAUSED PAUSING CANCELLING COMPLETED CANCELLED INTERRUPTED FAILED
+WAITING_USER PREPARING THINKING EXECUTING_TOOL WAITING_APPROVAL WAITING_AGENTS POLLING COMPACTING FINALIZING
+SUCCEEDED SKIPPED UNKNOWN WAITING APPROVED REJECTED EXPIRED OVERSIZE SUPERSEDED BLOCKED INVALID AUTO DENIED
+UNAVAILABLE STALE TIMEOUT SENDING RETRY ACKED HELD MEASURED ESTIMATED ERROR CHANGED CHECKED SELECTED
+BEFORE AFTER NORMAL EMERGENCY_STOP USER_STOP USER_PAUSE MODEL_ERROR TOOL_ERROR CHILD_ERROR SYSTEM_SHUTDOWN
+MISSING_EVIDENCE PROCESS_CRASH ITERATION_LIMIT TOOL_LIMIT TOKEN_LIMIT TIME_LIMIT CONTEXT_LIMIT LOOP_GUARD POLL_TIMEOUT BUDGET_EXHAUSTED CHILD_TIMEOUT""".split()
+)
+TOOLS = set(
+    """read_file search_text find_files create_file edit_file restore_file recall_history recall_tool_result
+run_command web_fetch web_search load_skill update_plan ask_user spawn_agent list_agents wait_agent cancel_agent
+manage_reminder list_reminders""".split()
+)
+PURPOSES = {'main', 'branch', 'summary', 'extract', 'consolidate', 'final'}
+KINDS = {
+    'task',
+    'phase',
+    'run',
+    'tool',
+    'approval',
+    'delivery',
+    'branch',
+    'model',
+    'plan',
+    'verification',
+    'context',
+    'compression',
+}
+IDS = ('run_id', 'op_id', 'delivery_id', 'request_id', 'branch_id')
+
+
+def model_label(model):
+    from provider import chat
+
+    if isinstance(model, partial):
+        name = model.keywords.get('model')
+        model = model.func
+    else:
+        name = None
+    if model is not chat:
+        return 'injected'
+    name = name or os.getenv('ASSISTANT_MODEL', '')
+    if name in ('deepseek-flash', 'deepseek-pro', 'deepseek-chat', 'deepseek-reasoner'):
+        return name
+    return 'model-' + sha256(name.encode()).hexdigest()[:10]
+
+
+def install(db):
+    if 'model_label' not in {row[1] for row in db.execute('PRAGMA table_info(budget_holds)')}:
+        db.execute("ALTER TABLE budget_holds ADD COLUMN model_label TEXT NOT NULL DEFAULT 'legacy'")
+    db.execute("""CREATE TABLE IF NOT EXISTS run_events(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT NOT NULL,
+        stamp REAL NOT NULL DEFAULT ((julianday('now')-2440587.5)*86400),
+        kind TEXT NOT NULL, state TEXT NOT NULL, component TEXT,
+        run_id TEXT, op_id TEXT, delivery_id TEXT, request_id TEXT, branch_id TEXT,
+        amount INTEGER, elapsed_ms INTEGER)""")
+    db.execute('CREATE INDEX IF NOT EXISTS events_root ON run_events(root,seq)')
+    db.execute('CREATE INDEX IF NOT EXISTS events_stamp ON run_events(stamp)')
+
+    # These expressions are fixed at migration time. The trigger runs in the writer's transaction.
+    def watch(table, kind, root, state, *, column=None, component='NULL', **fields):
+        action = 'INSERT' if not column else 'UPDATE OF ' + column
+        condition = '' if not column else f'WHEN NEW.{column} IS NOT OLD.{column}'
+        allowed = ','.join(repr(x) for x in sorted(STATES))
+        values = dict(
+            root=root,
+            kind=repr(kind),
+            state=f"CASE WHEN {state} IN ({allowed}) THEN {state} ELSE 'UNKNOWN' END",
+            component=component,
+            **fields,
+        )
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS event_{table}_{column or 'insert'}
+            AFTER {action} ON {table} {condition} BEGIN
+            INSERT INTO run_events({','.join(values)}) VALUES({','.join(values.values())}); END""")
+
+    names = ','.join(repr(x) for x in sorted(TOOLS))
+    tool = f"CASE WHEN NEW.name IN ({names}) THEN NEW.name ELSE 'external' END"
+    latest = '(SELECT id FROM task_runs WHERE task=NEW.id AND reason IS NULL ORDER BY rowid DESC LIMIT 1)'
+    for update in (False, True):
+        col = 'state' if update else None
+        watch('tasks', 'task', 'NEW.id', 'NEW.status', column='status' if update else None)
+        watch(
+            'task_ops',
+            'tool',
+            'NEW.task',
+            'NEW.state',
+            column=col,
+            run_id='NEW.run',
+            op_id='NEW.id',
+            component=tool,
+        )
+        watch(
+            'tool_decisions',
+            'approval',
+            '(SELECT task FROM task_ops WHERE id=NEW.op)',
+            'NEW.decision',
+            column='decision' if update else None,
+            op_id='NEW.op',
+            run_id='(SELECT run FROM task_ops WHERE id=NEW.op)',
+        )
+        watch(
+            'deliveries',
+            'delivery',
+            'NEW.task',
+            'NEW.state',
+            column=col,
+            delivery_id='NEW.id',
+            amount='NEW.attempts',
+            run_id='(SELECT id FROM task_runs WHERE id=NEW.id AND task=NEW.task)',
+        )
+        watch(
+            'delegations',
+            'branch',
+            'NEW.parent',
+            'NEW.state',
+            column=col,
+            branch_id='NEW.id',
+            op_id='NEW.op',
+            run_id='coalesce(NEW.run,(SELECT run FROM task_ops WHERE id=NEW.op))',
+        )
+    watch('tasks', 'phase', 'NEW.id', 'NEW.phase', column='phase', run_id=latest)
+    watch('task_runs', 'run', 'NEW.task', "'RUNNING'", run_id='NEW.id')
+    watch('task_runs', 'run', 'NEW.task', 'NEW.reason', column='reason', run_id='NEW.id')
+    watch('plans', 'plan', 'NEW.task', "'CHANGED'", amount='NEW.version')
+    watch('plan_checks', 'verification', 'NEW.task', "'CHECKED'", amount='NEW.version')
+
+
+def prune(db):
+    # Bound retention independently of operations, decisions and token accounting.
+    db.execute('DELETE FROM run_events WHERE stamp<?', (time.time() - 14 * 86400,))
+    db.execute("""DELETE FROM run_events WHERE seq <=
+        (SELECT seq FROM run_events ORDER BY seq DESC LIMIT 1 OFFSET 250000)""")
+
+
+def model(db, root, uid, purpose, state, tokens, elapsed=None):
+    if RUN.get() is None:
+        return
+    db.execute(
+        """INSERT INTO run_events(root,kind,state,component,run_id,request_id,branch_id,amount,elapsed_ms)
+        VALUES(?,'model',?,?,?,?,?,?,?)""",
+        (
+            root,
+            state if state in STATES else 'UNKNOWN',
+            purpose if purpose in PURPOSES else 'external',
+            RUN.get(),
+            uid,
+            BRANCH.get(),
+            tokens,
+            elapsed,
+        ),
+    )
+
+
+def compression(db, before, after):
+    if RUN.get():
+        with transaction(db):
+            db.executemany(
+                """INSERT INTO run_events(root,kind,state,run_id,amount)
+                SELECT task,'compression',?,id,? FROM task_runs WHERE id=?""",
+                [('BEFORE', before, RUN.get()), ('AFTER', after, RUN.get())],
+            )
+
+
+def context(run, count):
+    with transaction(run.db):
+        run.db.execute(
+            """INSERT INTO run_events(root,kind,state,run_id,amount)
+            VALUES(?,'context','SELECTED',?,?)""",
+            (run.task, run.id, count),
+        )
+
+
+def snapshot(manager, key, task):
+    db = manager.db
+    with transaction(db):
+        row = db.execute(
+            """SELECT status FROM tasks WHERE id=? AND scope=? AND session=?
+            AND kind IN ('foreground','background')""",
+            (task, *manager.owner(key)),
+        ).fetchone()
+        if not row:
+            raise ValueError('本会话没有该任务')
+        pending = db.execute(
+            """SELECT id FROM deliveries WHERE task=? AND scope=? AND session=?
+            AND state IN ('RETRY','PENDING')""",
+            (task, *manager.owner(key)),
+        ).fetchall()
+        events = []
+        aliases = {field: {} for field in IDS}
+        for _seq, stamp, kind, state, component, *rest in db.execute(
+            """SELECT seq,stamp,kind,state,component,
+                run_id,op_id,delivery_id,request_id,branch_id,amount,elapsed_ms
+                FROM run_events WHERE root=? ORDER BY seq""",
+            (task,),
+        ):
+            if kind not in KINDS:
+                continue
+            event = dict(
+                seq=len(events) + 1, stamp=stamp, type=kind, status=state if state in STATES else 'UNKNOWN'
+            )
+            if component:
+                event['component'] = component if component in TOOLS | PURPOSES else 'external'
+            for field, value in zip(IDS, rest):
+                if value:
+                    mapping = aliases[field]
+                    event[field] = mapping.setdefault(value, len(mapping) + 1)
+            for field, value in zip(('amount', 'elapsed_ms'), rest[-2:]):
+                if type(value) is int:
+                    event[field] = value
+            events.append(event)
+        return row[0] if row[0] in STATES else 'UNKNOWN', pending, events
+
+
+def export(status, events):
+    # IDs are already task-local aliases. Replace absolute times with offsets.
+    data = dict(schema=1, status=status, events=[])
+    for event in events:
+        item = event.copy()
+        item['offset_ms'] = round((item.pop('stamp') - events[0]['stamp']) * 1000)
+        data['events'].append(item)
+    fd, path = tempfile.mkstemp(prefix='penguin-trace-', suffix='.json')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf8') as out:
+            json.dump(data, out, indent=2, allow_nan=False)
+    except BaseException:
+        os.unlink(path)
+        raise
+    return '已导出脱敏时间线 ' + path
+
+
+def timing(events):
+    duration = round((events[-1]['stamp'] - events[0]['stamp']) * 1000)
+    waits = {}
+    elapsed = {}
+    peak = 0
+    for e in events:
+        kind, state = e['type'], e['status']
+        if kind == 'model':
+            elapsed['模型累计'] = elapsed.get('模型累计', 0) + e.get('elapsed_ms', 0)
+            continue
+        if kind not in ('approval', 'delivery', 'task', 'branch'):
+            continue
+        key = (kind, e.get('op_id'), e.get('delivery_id'), e.get('branch_id'))
+        if key in waits:
+            label, start = waits.pop(key)
+            elapsed[label] = elapsed.get(label, 0) + max(0, round((e['stamp'] - start) * 1000))
+        label = {
+            ('approval', 'WAITING'): '审批等待',
+            ('delivery', 'RETRY'): '重试等待',
+            ('task', 'PENDING'): '排队',
+            ('task', 'WAITING_USER'): '用户等待',
+            ('branch', 'RUNNING'): '分支累计',
+        }.get((kind, state))
+        if label:
+            waits[key] = (label, e['stamp'])
+            peak = max(peak, sum(k[0] == 'branch' for k in waits))
+    return ' · '.join(
+        [
+            f'事件跨度 {duration} ms',
+            *(f'{k} {v} ms' for k, v in elapsed.items()),
+            f'并行分支峰值 {peak}（重叠耗时不相加）',
+        ]
+    )
+
+
+def trace(manager, key, arg):
+    parts = arg.split()
+    if len(parts) not in (1, 2) or len(parts) == 2 and parts[1] not in ('--export', '--timing'):
+        raise ValueError('用法 /trace 任务ID [--timing 或 --export]')
+    status, pending, events = snapshot(manager, key, parts[0])
+    if not events:
+        return f'任务 {status} · 无可用追踪记录（旧任务或记录已清理）'
+    if parts[1:] == ['--export']:
+        return export(status, events)
+    lines = [f'任务 {status} · {len(events)} 条事件']
+    if parts[1:] == ['--timing']:
+        lines.append(timing(events))
+    for e in events:
+        stamp = time.strftime('%H:%M:%S', time.localtime(e['stamp']))
+        ids = ' '.join(f'{k[:-3]}#{e[k]}' for k in IDS if k in e)
+        detail = e.get('component', '')
+        if 'amount' in e:
+            unit = {
+                'model': 'Token',
+                'delivery': '次尝试',
+                'context': '条记忆',
+                'compression': '预计 Token',
+            }.get(e['type'], '版本')
+            detail += f' {e["amount"]} {unit}'
+        if 'elapsed_ms' in e:
+            detail += f' {e["elapsed_ms"]} ms'
+        lines.append(f'{e["seq"]} {stamp} {e["type"]} {e["status"]} {ids} {detail}'.rstrip())
+    lines.extend(f'回复待投递，可用 /retry {mid} 仅补发回复' for (mid,) in pending)
+    return '\n'.join(lines)
+
+
+def today(db):
+    from governance import day, policy
+
+    date = day(policy(db)[3])
+    lines = [f'{date} · 本机模型请求（按用途）']
+    for label_id, purpose, state, n, tokens in db.execute(
+        """SELECT model_label,purpose,state,count(*),sum(tokens)
+        FROM budget_holds WHERE day=? GROUP BY model_label,purpose,state ORDER BY model_label,purpose,state""",
+        (date,),
+    ):
+        label = {'MEASURED': '实测', 'ESTIMATED': '估算', 'HELD': '在途或未知预留'}.get(state, '未知')
+        lines.append(
+            f'{label_id} · {purpose if purpose in PURPOSES else "external"} · {n} 次 · {label} {tokens} Token'
+        )
+    return '\n'.join(lines) if len(lines) > 1 else '今日暂无模型请求'

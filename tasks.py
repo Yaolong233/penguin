@@ -555,6 +555,17 @@ class TaskManager:
 
     def control(self, key, command, arg=''):
         arg = arg.strip()
+        if command in ('/trace', '/usage', '/capabilities'):
+            if key[0] != CLI or self.remote:
+                raise PermissionError('诊断仅限本机终端')
+            import diagnostics
+            if command == '/trace':
+                return diagnostics.trace(self, key, arg)
+            if command == '/capabilities':
+                return self.agent.loop.execute.describe(arg)
+            if arg != 'today':
+                raise ValueError('用法 /usage today')
+            return diagnostics.today(self.db)
         if command in ('/plan', '/answer', '/change') and key[0] == CLI:
             from workflow import control
             return control(self, key, command, arg)

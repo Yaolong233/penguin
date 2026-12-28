@@ -1,4 +1,5 @@
 """Compact a prefix of complete, delivered turns into a rolling checkpoint."""
+import diagnostics
 import governance
 import asyncio
 import json
@@ -202,6 +203,7 @@ class Compactor:
             if after >= window:
                 return fallback()
             self.commit(last, candidate, items)
+            diagnostics.compression(self.db, before, after)
             self.evidence[:] = evidence
             self.summary.clear()
             self.summary.update(candidate)

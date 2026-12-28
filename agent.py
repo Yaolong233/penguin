@@ -1,4 +1,5 @@
 """Request handling and local conversation state."""
+import diagnostics
 import governance
 import asyncio
 from dataclasses import dataclass
@@ -307,6 +308,7 @@ class Agent:
             access = frozenset()
             request = AgentRequest(request.content, request.source, request.session_id, tuple(run.attachments))
         root = (run.task, run.epoch) if run else (uuid4().hex, governance.policy(self.sessions.db)[1])
+        execution = diagnostics.RUN.set(run.id if run else None)
         owner = governance.ROOT.set(root)
         token = TOOL_ACCESS.set(access)
         try:
@@ -314,6 +316,7 @@ class Agent:
         finally:
             TOOL_ACCESS.reset(token)
             governance.ROOT.reset(owner)
+            diagnostics.RUN.reset(execution)
 
     async def _process(self, request, *, run):
         budget = ExecutionBudget(run.limits if run else self.loop.limits)
@@ -342,6 +345,8 @@ class Agent:
                                           (run.task,)).fetchone() if run else None
                 context = await self.build_context(request, name, recall, run.snapshot() if run else None,
                                                    budget, through=boundary[0] if boundary else None)
+                if run:
+                    diagnostics.context(run, len(context.memory.selected) if context.memory else 0)
                 self.loop.trace(context.describe(self.loop.tools))
                 recall.context = context
                 result = await self.loop.run(context.messages, budget, recall=recall, run=run)

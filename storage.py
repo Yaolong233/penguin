@@ -273,7 +273,12 @@ def _version_ten(db):
     db.execute('CREATE INDEX IF NOT EXISTS holds_root ON budget_holds(root)')
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten)
+def _version_eleven(db):
+    from diagnostics import install
+    install(db)
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven)
 
 
 def open_database(path):
@@ -290,6 +295,8 @@ def open_database(path):
             init_search(db)
             from attachments import cleanup
             cleanup(db)
+            from diagnostics import prune
+            prune(db)
         return db
     except BaseException:
         db.close()
