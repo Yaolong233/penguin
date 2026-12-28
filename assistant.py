@@ -89,6 +89,9 @@ def show_usage(response):
 
 
 def main():
+    if sys.argv[1:2] == ['--eval']:
+        from baseline import main as evaluate
+        raise SystemExit(asyncio.run(evaluate(sys.argv[2:])))
     try:
         asyncio.run(cli())
     except KeyboardInterrupt:
@@ -122,7 +125,8 @@ async def console_lines():
 
 
 def parse_options():
-    parser = argparse.ArgumentParser(prog='penguin', description='🐧 Penguin · 本地个人助手')
+    parser = argparse.ArgumentParser(prog='penguin', description='🐧 Penguin · 本地个人助手',
+                                     epilog='离线评测请单独运行 penguin --eval --help')
     parser.add_argument('--version', action='version', version='🐧 Penguin 0.1.0')
     parser.add_argument('--workspace', default='.')
     parser.add_argument('--session', help='切换到指定会话，不存在时创建')
