@@ -15,6 +15,7 @@ from agent import CLI, MessageSource, SessionManager
 from application import RuntimeConfig, build_agent
 from budget import Limits
 from gateway import Gateway, Incoming
+from extensions import Extensions
 from tasks import Channel, TaskManager
 from workspace import Workspace
 
@@ -123,8 +124,7 @@ class PrivateAdapter:
         return None if len(self.sent) == 1 else 'receipt'
 
 
-async def gateway_case(agent, stack):
-    adapter = PrivateAdapter()
+async def gateway_case(agent, stack, adapter):
     gateway = Gateway(agent, adapter, [PEER], channels={PEER.channel: Channel()})
     stack.push_async_callback(gateway.close)
     event = Incoming(PEER, 'sample', 'hello')
@@ -165,7 +165,10 @@ async def scenario(case, metrics):
             list(load_plugins([str(control)]))
             check(control.with_suffix('.ran').exists(), 'plugin_control')
             plugins = (str(plugin),)
+        bundle = Extensions(model_factory=lambda _: model, channel_factory=PrivateAdapter)
+        stack.callback(bundle.close)
         config = RuntimeConfig(
+            extensions=bundle,
             limits=LIMITS,
             multi_agent=case in ('team', 'failure', 'cancel'),
             memory=False,
@@ -180,10 +183,9 @@ async def scenario(case, metrics):
             [],
             lambda _: None,
             config_dir=root / 'settings',
-            model_factory=lambda _: model,
         )
         if case == 'gateway':
-            await gateway_case(agent, stack)
+            await gateway_case(agent, stack, bundle.channel_factory())
         else:
             manager = TaskManager(agent, lambda *_: None)
             stack.push_async_callback(manager.close)

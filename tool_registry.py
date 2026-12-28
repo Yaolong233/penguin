@@ -134,12 +134,20 @@ class Tool:
         return args
 
 
+def file_identity(path):
+    path=Path(path).expanduser()
+    if path.is_file():
+        info=path.stat()
+        return info.st_dev,info.st_ino
+    return path.resolve()
+
+
 def load_plugins(paths, *, disabled=()):
-    blocked = {Path(p).expanduser().resolve() for p in disabled}
+    blocked = {file_identity(p) for p in disabled}
     seen = set()
     for path in paths:
         file = Path(path).expanduser()
-        identity = file.resolve()
+        identity = file_identity(file)
         if identity in blocked:
             continue
         if identity in seen:
@@ -171,6 +179,7 @@ class CallContext:
 class ToolRegistry:
     def __init__(self, tools, *, disabled=(), allow_effects=(), require_approval=(), policies=None):
         self.entries = {}
+        self.revoked = set()
         for tool in tools:
             if tool.name in self.entries:
                 raise ValueError(f'工具名重复：{tool.name}')
@@ -193,7 +202,7 @@ class ToolRegistry:
         if access is not None and (name not in access or name in self.reviewed):
             return False
         tool = self.entries.get(name)
-        if not tool or name in self.disabled or not tool.available():
+        if not tool or name in self.revoked or name in self.disabled or not tool.available():
             return False
         run = CURRENT_RUN.get()
         if run and run.narrowed and tool.policy.side_effect:

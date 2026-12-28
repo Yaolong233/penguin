@@ -1,0 +1,9 @@
+{
+  "id": "local.notes",
+  "version": "1.0.0",
+  "api_major": 1,
+  "kind": "parser",
+  "entry": "notes_plugin:parse",
+  "suffix": ".note",
+  "requested_capabilities": ["attachment.read_selected"]
+}

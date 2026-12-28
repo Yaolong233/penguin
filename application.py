@@ -5,6 +5,7 @@ from functools import partial
 import os
 
 from agent import Agent, CLI
+from extensions import Extensions
 from extraction import Extractor
 from memory import MemoryStore
 from budget import ContextBudget, Limits
@@ -53,6 +54,7 @@ class RuntimeConfig:
     workflow: bool = False
     multi_agent: bool = False
     reminders: bool = False
+    extensions: Extensions | None = None
 
 
 def build_agent(
@@ -67,12 +69,19 @@ def build_agent(
     memory_factory=MemoryStore,
     observer=None,
 ):
+    bundle = config.extensions
+    if bundle and bundle.model_factory:
+        if model_factory:
+            raise ValueError('重复的模型实现')
+        model_factory = bundle.model_factory
     model = model_factory(config) if model_factory else partial(chat, settings=config.timeouts)
     summary = partial(model, model=config.summary_model) if config.summary_model else None
     encoder = None
     if config.embedding_model and config.memory:
         encoder = LocalEmbeddings(config.embedding_model, config.embedding_port, config.embedding_threshold)
     tools = list(load_plugins(config.plugins, disabled=config.disabled_plugins))
+    if bundle:
+        tools.extend(bundle.tools)
     allowed = list(config.allowed)
     if config.reminders:
         from reminders import reminder_tools
@@ -81,7 +90,7 @@ def build_agent(
     for server in servers:
         tools.extend(server.tools)
         allowed.extend(t.name for t in server.tools if t.original in server.allow)
-    return make_agent(
+    agent = make_agent(
         sessions,
         workspace,
         model,
@@ -105,6 +114,10 @@ def build_agent(
         workflow=config.workflow,
         multi_agent=config.multi_agent,
     )
+    if bundle:
+        bundle.bind(agent.loop.execute)
+    agent.parsers = bundle.parsers if bundle else {}
+    return agent
 
 
 def make_agent(

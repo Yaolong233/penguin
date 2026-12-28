@@ -93,7 +93,7 @@ async def extract(name, data):
     return '\n'.join(lines) + ('（已截断）' if used >= 24000 or len(data) > 100000 else '')
 
 
-async def collect(refs, fetch):
+async def collect(refs, fetch, parsers=None):
     if not 1 <= len(refs) <= COUNT:
         raise ValueError('一次最多 5 个附件')
     records = []
@@ -111,7 +111,14 @@ async def collect(refs, fetch):
             entry['字节'] = len(data)
             entry['版本'] = hashlib.sha256(data).hexdigest()[:16]
             entry['文件'] = Path(name).name[:100]
-            content = await extract(name, data)
+            parser = (parsers or {}).get(Path(name).suffix.lower())
+            if parser and not data.startswith((b'%PDF-', b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff')):
+                if not data or len(data) > LIMIT:
+                    raise ValueError('附件为空或超过 20 MiB')
+                entry['解析器'] = parser.item.id + '@' + parser.item.version
+                content = await parser.parse(data)
+            else:
+                content = await extract(name, data)
             entry['摘录'] = content[:24000] + ('（已截断）' if len(content) > 24000 else '')
         except (ValueError, OSError, asyncio.TimeoutError) as exc:
             entry['失败'] = str(exc) if type(exc) is ValueError else '读取失败或超时，请重发'
@@ -175,7 +182,7 @@ async def attach(manager, key, arg):
     async def fetch(name, limit):
         return name, await asyncio.to_thread(local, manager.sessions.root, name)
 
-    records = await collect(parts[:split], fetch)
+    records = await collect(parts[:split], fetch, getattr(manager.agent, "parsers", None))
     if not any('摘录' in r for r in records):
         raise ValueError('；'.join(r['失败'] for r in records))
     mid = uuid4().hex
@@ -221,7 +228,7 @@ async def receive(manager, key, event, adapter):
     try:
         if not claim:
             raise ValueError('附件接收中断，请重发')
-        records = await asyncio.wait_for(collect(event.attachments, fetch), 60)
+        records = await asyncio.wait_for(collect(event.attachments, fetch, getattr(manager.agent, "parsers", None)), 60)
     except (ValueError, asyncio.TimeoutError) as exc:
         records = [{'失败': str(exc) or '附件处理超时，请重发'}]
     receipt = manager.inbox.accept(

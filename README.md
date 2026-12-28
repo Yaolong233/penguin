@@ -211,6 +211,23 @@ description: 从会议记录中提取决议、待办和未解决的问题。
 
 名称须与目录一致，使用小写英文字母、数字和单个连接符，最长 64 字符。文件需为 UTF-8，最大 32 KiB。技能目录最多 64 项，简介合计受上下文预算限制。只加载可信的个人技能，名称和简介可能发送给模型，启用后正文也会发送。程序不自动发现工作区里的技能，不执行附带脚本，不接受技能授予的工具权限。后台任务和其他渠道不会加载个人技能。
 
+### 按清单启用本地插件
+
+项目自带一个只读的 UTF-8 笔记解析器。先在项目目录检查清单，再启动助手。第一条命令不执行插件代码。
+
+```sh
+./penguin --list-plugins --plugin-manifest "$PWD/notes_plugin.json"
+./penguin --online --plugin-manifest "$PWD/notes_plugin.json" --enable-plugin local.notes
+```
+
+在工作区准备好 `meeting.note` 后输入 `/attach meeting.note -- 按行号总结待办`。选中的笔记会按行提取，最多返回 24,000 个字符。在线模式会将摘录发送给模型。微信和 QQ 私聊需要同时开启 `--attachments`，只允许解析器，平台须能提供文件名和内容。
+
+- 每个清单使用一个绝对路径。重复使用 `--plugin-manifest` 和 `--enable-plugin` 可加载多个插件。依赖列表 `requires` 中的 ID 也要显式启用。可选插件可声明 `"optional": true`，启动失败时会打印警告。
+- `--disable-plugin local.notes` 优先于启用，也可指定清单或入口文件的绝对路径。参数仅本次启动有效，修改配置或版本后请重启。升级前请核对代码、依赖和申请的能力。
+- 解析器参见 `notes_plugin.json` 和 `notes_plugin.py`。终端工具插件使用相同的版本和入口格式，将 `kind` 设为 `tool`，去掉 `suffix` 和 `requested_capabilities`。入口为同目录 Python 文件中的无参函数，返回同步上下文管理器，进入时提供 `Tool` 列表，退出时释放资源。工具仍受原有授权和审批规则约束。
+
+仅加载你信任的本机代码。工具插件在主进程执行。解析器在独立进程运行，有超时限制，但仍可能访问本机文件和网络。清单声明无法提供系统级隔离。
+
 ### 查看和扩展工具
 
 使用 `--disable-plugin /绝对路径/example.py` 可在加载前排除指定的 Python 工具插件。仅使用 `--disable-tool` 会阻止单个工具调用，插件文件本身仍会执行。只加载可信代码。

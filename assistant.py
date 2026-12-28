@@ -10,6 +10,8 @@ import stat
 import sys
 from tempfile import TemporaryDirectory
 from contextlib import closing
+from dataclasses import replace
+from extensions import Catalog
 
 from agent import AgentRequest, CLI, SessionManager
 from application import RuntimeConfig, ModelProfile, build_agent, make_agent as assemble
@@ -173,7 +175,10 @@ def parse_options():
     parser.add_argument('--attachments', action='store_true', help='允许微信或 QQ 私聊读取附件并发送文字摘录给模型')
     parser.add_argument('--workflow', action='store_true', help='允许前台计划与主动澄清')
     parser.add_argument('--multi-agent', action='store_true', help='允许终端前台委派只读研究任务')
-    parser.add_argument('--disable-plugin', action='append', default=[], help='加载前排除指定插件路径')
+    parser.add_argument('--plugin-manifest', action='append', default=[], help='可信插件 JSON 清单的绝对路径')
+    parser.add_argument('--enable-plugin', action='append', default=[], help='明确启用指定清单 ID')
+    parser.add_argument('--disable-plugin', action='append', default=[], help='加载前排除指定插件 ID 或路径')
+    parser.add_argument('--list-plugins', action='store_true', help='静态检查清单并退出，不执行入口')
     parser.add_argument('--reminders', action='store_true', help='允许终端模型查看本机提醒、提出变更审批')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--scheduler', action='store_true', help='独立运行本工作区的本机提醒调度器')
@@ -185,6 +190,13 @@ def parse_options():
     modes.add_argument('--feishu-pair', action='store_true', help='仅获取本人的飞书私聊身份')
     parser.add_argument('--feishu-read', action='store_true', help='允许已配对的私聊只读访问工作区')
     options = parser.parse_args()
+    if options.list_plugins:
+        return parser, options, None
+    if (options.plugin_manifest or options.enable_plugin) and (
+        options.scheduler or options.demo or options.wechat_pair or options.qq_pair
+        or options.feishu_pair or options.feishu or ((options.wechat or options.qq) and not options.attachments)
+    ):
+        parser.error('清单仅适用于终端或启用 --attachments 的微信和 QQ 私聊')
     if options.attachments and not (options.wechat or options.qq):
         parser.error('--attachments 用于微信或 QQ 私聊，终端可直接使用 /attach')
     if options.scheduler and (options.demo or options.online or options.mcp or options.tool_plugin):
@@ -283,6 +295,22 @@ def channel_runner(options):
 
 async def cli():
     parser, options, config = parse_options()
+    try:
+        catalog = Catalog(options.plugin_manifest, options.enable_plugin, options.disable_plugin, options.tool_plugin)
+        if options.list_plugins:
+            print(catalog.describe())
+            for entry in options.tool_plugin:
+                print(f'{entry} · 旧式工具入口')
+            return
+        with catalog.start(parsers_only=options.wechat or options.qq) as bundle:
+            for warning in bundle.warnings:
+                print(warning, file=sys.stderr)
+            await run_configured(parser, options, replace(config, extensions=bundle))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+async def run_configured(parser, options, config):
     try:
         runner = channel_runner(options)
     except ImportError as exc:
