@@ -300,7 +300,7 @@ def _version_twelve(db):
 MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve)
 
 
-def open_database(path):
+def open_database(path, *, events_changed=None):
     db = sqlite3.connect(path)
     try:
         with transaction(db, immediate=True):
@@ -316,7 +316,7 @@ def open_database(path):
             cleanup(db)
             from diagnostics import observe, prune
             prune(db)
-            observe(db)
+            observe(db, events_changed=events_changed)
         return db
     except BaseException:
         db.close()

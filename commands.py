@@ -5,6 +5,7 @@ import json
 import sqlite3
 
 from agent import AgentRequest, CLI
+from services import LocalService
 from sharing import Sharing, COMMANDS as SHARE_COMMANDS
 from compaction import load_checkpoint
 import consolidation
@@ -52,6 +53,7 @@ def show_history(sessions, detail, show):
 class LocalCommands:
     def __init__(self, manager, workspace, servers, online, emit):
         self.manager = manager
+        self.service = LocalService(manager, online=online)
         self.workspace = workspace
         self.servers = servers
         self.online = online
@@ -131,13 +133,13 @@ class LocalCommands:
         elif cmd == '/history':
             show_history(sessions, arg.strip(), show)
         elif cmd == '/new':
-            show('新会话 ' + sessions.create(CLI, arg.strip() or None))
+            show('新会话 ' + self.service.create_session(arg.strip() or None))
         elif cmd == '/list':
-            current = sessions.resolve(CLI)
-            for name in sessions.list_sessions(CLI):
+            current = self.service.current_session()
+            for name in self.service.list_sessions():
                 show(('* ' if name == current else '  ') + name)
         elif cmd == '/switch':
-            show('当前会话 ' + sessions.switch(CLI, arg.strip()))
+            show('当前会话 ' + self.service.switch_session(arg.strip()))
             self.startup()
         elif cmd == '/reset':
             manager.reset(key)

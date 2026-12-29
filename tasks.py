@@ -57,6 +57,16 @@ CONTROL_PHRASES = {
 MAX_BACKGROUND = 2
 
 
+@dataclass(frozen=True)
+class Submission:
+    task_id: str
+    action: str
+
+    def describe(self):
+        labels = {'started': '开始任务 ', 'queued': '已排队 ', 'steered': '已补充到任务 '}
+        return labels[self.action] + self.task_id
+
+
 class TaskManager:
     def __init__(self, agent, notify, channels=None, *, on_result=None, remote=False, grants=None):
         self.on_result = on_result
@@ -217,10 +227,13 @@ class TaskManager:
             return '当前任务仍在处理，输入 /status 查看进度。'
         return self.control(key, command)
 
-    def submit(self, key, text, *, mode=None, message_id=None):
+    def _check_submission(self, text):
         governance.require_active(self.db)
         if self.closing or not text.strip():
             raise ValueError('任务入口已关闭或内容为空')
+
+    def submit(self, key, text, *, mode=None, message_id=None):
+        self._check_submission(text)
         channel = self.channel(key)
         if key[0] != CLI:
             receipt = self.inbox.accept(
@@ -239,7 +252,7 @@ class TaskManager:
             timer = loop.call_at(min(until, loop.time() + channel.quiet), self.flush, key)
             self.buffers[key] = (parts, until, timer)
             return '已接收'
-        return self._route(key, [part], mode or channel.mode)
+        return self._route(key, [part], mode or channel.mode).describe()
 
     def flush(self, key):
         if key[0] != CLI:
@@ -247,14 +260,25 @@ class TaskManager:
         if key in self.buffers:
             parts, _, timer = self.buffers.pop(key)
             timer.cancel()
-            return self._route(key, parts, self.channels[key[0].channel].mode)
+            return self._route(key, parts, self.channels[key[0].channel].mode).describe()
+
+    def submit_local(self, key, text, mode):
+        """Explicit local tasks bypass terminal phrase recognition and debounce."""
+        if self.remote or key[0] != CLI:
+            raise PermissionError('仅支持本地任务')
+        self._check_submission(text)
+        if mode not in ('queue', 'steer', 'interrupt'):
+            raise ValueError('提交方式无效')
+        if mode == 'steer' and (key not in self.active or not self.active[key].accepting):
+            raise ValueError('没有可补充的任务')
+        return self._route(key, [(uuid4().hex, time.time(), text)], mode)
 
     def _route(self, key, parts, mode):
         run = self.active.get(key)
         if run and run.accepting and mode != 'queue':
             for mid, at, text in parts:
                 run.add(text, mode == 'interrupt', mid, at)
-            return '已补充到任务 ' + run.task
+            return Submission(run.task, 'steered')
         # Serialize the ownership check, input insertion and foreground claim.
         # No worker may start until the transaction has committed.
         with transaction(self.db, immediate=True):
@@ -268,9 +292,9 @@ class TaskManager:
                 self._claim(claimed, asdict(claimed.limits), False)
         if start:
             self._launch(claimed, False)
-            return '开始任务 ' + task
+            return Submission(task, 'started')
         self._advance(key)
-        return '已排队 ' + task
+        return Submission(task, 'queued')
 
     def _advance(self, key):
         if self.closing or key in self.active or governance.policy(self.db)[0]:
@@ -479,6 +503,9 @@ class TaskManager:
         for part in args:
             k, _, v = part.partition('=')
             extra[k] = int(v)
+        return '继续任务 ' + self.resume_task(key, target, extra, automatic)
+
+    def resume_task(self, key, target, extra=None, automatic=False):
         job = self._job(key, target) if target else None
         if job:
             if job[0] not in (*RESUMABLE, 'PENDING'):
@@ -501,7 +528,7 @@ class TaskManager:
             if policy.side_effect or not policy.safe_retry:
                 raise ValueError(f'{name} 结果未知，已阻止续跑。请先核验操作，再用新任务接续。')
         self._start(key, task, extra, automatic, background=bool(job))
-        return '继续任务 ' + task
+        return task
 
     def recover_channel(self, key):
         recover(self.db, self.owner(key)[0], notify_interruption=self.remote)
@@ -602,7 +629,14 @@ class TaskManager:
             return self.submit(key, arg, mode='steer')
         if command not in ('/stop', '/pause'):
             raise ValueError('未知控制命令')
-        return self._interrupt(key, command, arg, run)
+        outcome = self._interrupt(key, command == '/pause', arg, run)
+        return {
+            'cancelled': '已取消 ' + arg,
+            'all': '已处理本会话的前台队列和后台任务。',
+            'idle': '当前没有前台任务，已处理队列。',
+            'cancelling': '正在取消并清理。',
+            'pausing': '正在暂停并保存进度。',
+        }[outcome]
 
     def _queue(self, key, arg):
         if arg == 'resume':
@@ -629,18 +663,33 @@ class TaskManager:
             )
         if command == '/status':
             return self.status(key, arg, background=bool(job))
+        if self._interrupt_job(key, arg, command == '/pause'):
+            return f'后台任务 {arg} 正在处理请求。'
+        return '已取消 ' + arg
+
+    def interrupt_task(self, key, task, *, pause):
+        """Single-target control. Never interpret a client ID as a bulk action."""
+        if not task or task == 'all':
+            raise ValueError('请指定单个任务 ID')
+        if self._job(key, task):
+            self._interrupt_job(key, task, pause)
+            return
+        self._check_owner(key)
+        self._interrupt(key, pause, task, self.active.get(key))
+
+    def _interrupt_job(self, key, arg, pause):
         worker = self.jobs.get(arg)
         if worker:
-            worker.interrupt('USER_PAUSE' if command == '/pause' else 'USER_STOP')
-            return f'后台任务 {arg} 正在处理请求。'
-        if command == '/stop' and self._cancel_saved(key, arg):
-            return '已取消 ' + arg
+            worker.interrupt('USER_PAUSE' if pause else 'USER_STOP')
+            return True
+        if not pause and self._cancel_saved(key, arg):
+            return False
         raise ValueError('该后台任务未在本进程运行')
 
-    def _interrupt_buffer(self, key, command, run):
+    def _interrupt_buffer(self, key, pause, run):
         if key[0] != CLI:
             self.inbox.cancel_timer(key)
-            if command == '/pause':
+            if pause:
                 self.inbox.flush(key, hold=True)
             else:
                 with transaction(self.db):
@@ -653,33 +702,33 @@ class TaskManager:
         if key in self.buffers:
             parts, _, timer = self.buffers.pop(key)
             timer.cancel()
-            if command == '/pause':
+            if pause:
                 if run and run.accepting:
                     for mid, at, text in parts:
                         run.add(text, False, mid, at)
                 else:
                     self._enqueue(key, parts, True)
 
-    def _interrupt(self, key, command, arg, run):
-        if command == '/pause' and arg and (not run or arg != run.task):
+    def _interrupt(self, key, pause, arg, run):
+        if pause and arg and (not run or arg != run.task):
             raise ValueError('只能暂停本会话正在执行的前台任务')
-        if command == '/stop' and arg and arg != 'all' and (not run or arg != run.task):
+        if not pause and arg and arg != 'all' and (not run or arg != run.task):
             if not self._cancel_saved(key, arg):
                 raise ValueError('当前会话没有该待处理任务')
-            return '已取消 ' + arg
-        self._interrupt_buffer(key, command, run)
+            return 'cancelled'
+        self._interrupt_buffer(key, pause, run)
         self.hold(key, True)
-        if command == '/stop' and arg == 'all':
+        if not pause and arg == 'all':
             self._cancel_saved(key, None)
             for worker in self.jobs.values():
                 if worker.key == key:
                     worker.interrupt('USER_STOP')
             if not run:
-                return '已处理本会话的前台队列和后台任务。'
+                return 'all'
         if not run:
-            return '当前没有前台任务，已处理队列。'
-        run.interrupt('USER_STOP' if command == '/stop' else 'USER_PAUSE')
-        return '正在取消并清理。' if command == '/stop' else '正在暂停并保存进度。'
+            return 'idle'
+        run.interrupt('USER_PAUSE' if pause else 'USER_STOP')
+        return 'pausing' if pause else 'cancelling'
 
     def _cancel_saved(self, key, task, pending_only=False):
         with transaction(self.db, immediate=True):

@@ -35,7 +35,9 @@ class MessageSource:
                 raise ValueError('消息来源信息不完整')
 
 
-CLI = MessageSource('cli', 'local', 'terminal')
+# Historical local principal. The transport never supplies this identity.
+LOCAL_USER = MessageSource('cli', 'local', 'terminal')
+CLI = LOCAL_USER
 
 
 @dataclass(frozen=True)
@@ -102,12 +104,24 @@ def tool_history(messages):
 class SessionManager:
     def __init__(self, path, workspace):
         self.root = str(workspace.root)
-        self.db = open_database(path)
+        self._events_changed = None
+        self.db = open_database(path, events_changed=self._wake_readers)
         self._selected = {}
+
+    def event_signal(self):
+        # All subscribers share a one-shot signal. No reader can clear another's wakeup.
+        if self._events_changed is None:
+            self._events_changed = asyncio.Event()
+        return self._events_changed
+
+    def _wake_readers(self):
+        if self._events_changed is not None:
+            self._events_changed.set()
+            self._events_changed = None
 
     def scope(self, source):
         # Legacy CLI turns use an absolute path. Other keys always start with '['.
-        if source == CLI:
+        if source == LOCAL_USER:
             return self.root
         parts = [self.root, source.channel, source.user_id, source.chat_id, source.chat_type]
         if source.account:
@@ -228,7 +242,7 @@ class SessionManager:
 
 
 def source_is_foreground(run, request):
-    return (request.source == CLI and run.key == run.context_key
+    return (request.source == LOCAL_USER and run.key == run.context_key
             and not run.manager.remote)
 
 
@@ -275,7 +289,7 @@ class Agent:
             if evidence:
                 context.messages[:] = context.render()
                 context.sizes['会话证据'] = estimate_tokens(evidence)
-        if self.memory and request.source == CLI and not request.attachments:
+        if self.memory and request.source == LOCAL_USER and not request.attachments:
             # Load only after reserving room for the question, history, evidence and response.
             limit = MAX_TOKENS
             if window:
@@ -295,7 +309,7 @@ class Agent:
         access = frozenset()
         if run and run.context_key[0] != request.source:
             raise ValueError('请求来源与任务不一致')
-        if request.source == CLI or (run and run.key[0] == CLI):
+        if request.source == LOCAL_USER or (run and run.key[0] == LOCAL_USER):
             access = None
         elif run and run.key == run.context_key and request.source.chat_type == 'private':
             access = run.manager.grants.get(request.source, frozenset())
@@ -369,7 +383,7 @@ class Agent:
                                        text, result.exchanges, commit=(lambda: run.completed(result)) if run else None,
                                        delivered=result.delivered, result_key=recall.key,
                                        accepted=recall.pending if result.delivered else ())
-                    if not request.attachments and self.memory and source == CLI and reason == 'completed' and result.delivered:
+                    if not request.attachments and self.memory and source == LOCAL_USER and reason == 'completed' and result.delivered:
                         try:
                             context.memory.record_hits()
                             notice = self.memory.observe(name, question)

@@ -73,7 +73,7 @@ def install(db):
     db.execute('CREATE INDEX IF NOT EXISTS events_stamp ON run_events(stamp)')
 
 
-def observe(db, *, retire=False):
+def observe(db, *, retire=False, events_changed=None):
     # Only Penguin connections need native callbacks. Never persist a trigger
     # that would require a Python function in other SQLite clients.
     columns = 'root,kind,state,component,run_id,op_id,delivery_id,request_id,branch_id,amount,elapsed_ms'
@@ -82,6 +82,10 @@ def observe(db, *, retire=False):
     def emit(*values):
         try:
             db.execute(insert, values)
+            # Wake readers only. They read committed rows after this synchronous
+            # transaction returns to the event loop, even if it rolls back.
+            if events_changed:
+                events_changed()
         except sqlite3.IntegrityError:
             # An optional event was rejected. Never swallow a transaction rollback.
             if not db.in_transaction:

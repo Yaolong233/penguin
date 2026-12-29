@@ -1,0 +1,213 @@
+"""Transport-independent application boundary for a trusted local client.
+
+Use on the TaskManager's event loop. A workspace is bound at construction,
+and every task operation targets an explicit session, never a window's selection.
+"""
+import asyncio
+from dataclasses import dataclass
+import time
+
+from agent import LOCAL_USER
+from diagnostics import KINDS, PURPOSES, STATES, TOOLS
+from storage import transaction
+from tasks import Submission
+
+
+@dataclass(frozen=True)
+class TaskState:
+    task_id: str
+    kind: str
+    status: str
+    phase: str | None
+    reason: str | None
+    held: bool
+    run_id: str | None
+    owned_here: bool
+    tokens: int
+    incomplete: bool
+    unknown_operations: int
+
+
+@dataclass(frozen=True)
+class PendingApproval:
+    task_id: str
+    run_id: str
+    code: str
+    preview: str
+    remaining_seconds: float
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    session: str
+    cursor: int
+    tasks: tuple[TaskState, ...]
+    approval: PendingApproval | None
+
+
+@dataclass(frozen=True)
+class PublicEvent:
+    seq: int
+    task_id: str
+    kind: str
+    state: str
+    component: str | None
+    run_id: str | None
+    operation_id: str | None
+    branch_id: str | None
+    delivery_id: str | None
+    amount: int | None
+
+
+class SnapshotRequired(ValueError):
+    """The requested cursor is outside the retained event log."""
+
+
+class LocalService:
+    def __init__(self, manager, *, online):
+        if manager.remote:
+            raise PermissionError('外部渠道不能绑定本地应用服务')
+        self._manager = manager
+        self._sessions = manager.sessions
+        self._online = online
+
+    def current_session(self):
+        return self._sessions.resolve(LOCAL_USER)
+
+    def list_sessions(self):
+        return self._sessions.list_sessions(LOCAL_USER)
+
+    def create_session(self, name=None):
+        return self._sessions.create(LOCAL_USER, name)
+
+    def switch_session(self, name):
+        return self._sessions.switch(LOCAL_USER, name)
+
+    def _key(self, session):
+        if not isinstance(session, str) or not session:
+            raise ValueError('请指定会话')
+        return self._manager.key(LOCAL_USER, session)
+
+    def history(self, session, *, limit=50):
+        # Only committed questions and answers. No model exchanges or tool bodies.
+        return list(self._sessions.history(*self._key(session), limit=limit))
+
+    def _require_online(self):
+        if not self._online:
+            raise ValueError('执行任务需要 --online。')
+
+    def submit(self, session, text, *, mode='interrupt') -> Submission:
+        self._require_online()
+        return self._manager.submit_local(self._key(session), text, mode)
+
+    def pause(self, session, task_id):
+        self._manager.interrupt_task(self._key(session), task_id, pause=True)
+        return self.task(session, task_id)
+
+    def cancel(self, session, task_id):
+        self._manager.interrupt_task(self._key(session), task_id, pause=False)
+        return self.task(session, task_id)
+
+    def resume(self, session, task_id, *, extra=None):
+        self._require_online()
+        if not task_id:
+            raise ValueError('请指定任务 ID')
+        self._manager.resume_task(self._key(session), task_id, extra)
+        return self.task(session, task_id)
+
+    def _states(self, key, task_id=None):
+        manager = self._manager
+        rows = manager.db.execute("""
+            SELECT t.id,t.kind,t.status,t.phase,t.reason,t.held,
+                (SELECT id FROM task_runs WHERE task=t.id ORDER BY rowid DESC LIMIT 1),
+                coalesce(sum(r.tokens),0),coalesce(max(r.incomplete),0),
+                (SELECT count(*) FROM task_ops WHERE task=t.id AND state='UNKNOWN')
+            FROM tasks t LEFT JOIN task_runs r ON r.task=t.id
+            WHERE t.scope=? AND t.session=? AND t.kind IN ('foreground','background')
+                AND (? IS NULL OR t.id=?)
+            GROUP BY t.id ORDER BY t.rowid DESC
+        """, (*manager.owner(key), task_id, task_id))
+        for task, kind, status, phase, reason, held, run_id, tokens, incomplete, unknown in rows:
+            run = manager.jobs.get(task) if kind == 'background' else manager.active.get(key)
+            owned = run is not None and run.id == run_id and run.task == task
+            # WAITING_USER stores a question code in reason. Never serialize it here.
+            yield TaskState(task, kind, status, phase, reason if reason in STATES else None,
+                            bool(held), run_id, owned,
+                            tokens, bool(incomplete), unknown)
+
+    def task(self, session, task_id):
+        if not task_id:
+            raise ValueError('请指定任务 ID')
+        state = next(self._states(self._key(session), task_id), None)
+        if state is None:
+            raise ValueError('本会话没有该任务')
+        return state
+
+    def pending_approval(self, session):
+        run = self._manager.active.get(self._key(session))
+        review = run.review if run and not run.requested else None
+        if review and not review.response.done():
+            remaining = review.deadline - time.monotonic()
+            if remaining > 0:
+                return PendingApproval(run.task, run.id, review.code, review.preview, remaining)
+        return None
+
+    def resolve_approval(self, session, task_id, run_id, code, *, allow):
+        run = self._manager.active.get(self._key(session))
+        if (type(allow) is not bool or not run or run.requested or not run.review
+                or run.task != task_id or run.id != run_id):
+            raise ValueError('无效的审批请求')
+        run.review.resolve(code, 'APPROVED' if allow else 'REJECTED')
+
+    def _cursor(self):
+        # sqlite_sequence survives pruning even when no events remain.
+        row = self._manager.db.execute("SELECT seq FROM sqlite_sequence WHERE name='run_events'").fetchone()
+        return row[0] if row else 0
+
+    def snapshot(self, session):
+        key = self._key(session)
+        with transaction(self._manager.db):
+            return Snapshot(session, self._cursor(), tuple(self._states(key)), self.pending_approval(session))
+
+    def events_after(self, session, cursor):
+        """Read one bounded page. Return its next cursor even if all events were filtered."""
+        key = self._key(session)
+        db = self._manager.db
+        with transaction(db):
+            high = self._cursor()
+            first = db.execute('SELECT min(seq) FROM run_events').fetchone()[0]
+            floor = first - 1 if first is not None else high
+            if type(cursor) is not int or not floor <= cursor <= high:
+                raise SnapshotRequired('事件游标失效，请重新获取快照')
+            rows = db.execute("""
+                SELECT e.seq,e.root,e.kind,e.state,e.component,e.run_id,e.op_id,
+                       e.branch_id,e.delivery_id,e.amount
+                FROM run_events e JOIN tasks t ON t.id=e.root
+                WHERE e.seq>? AND t.scope=? AND t.session=? AND t.kind IN ('foreground','background')
+                ORDER BY e.seq LIMIT 256
+            """, (cursor, *self._manager.owner(key)))
+            page = rows.fetchall()
+            events = []
+            for seq, task, kind, state, component, run, op, branch, delivery, amount in page:
+                if kind not in KINDS:
+                    continue
+                if component and component not in TOOLS | PURPOSES:
+                    component = 'external'
+                events.append(PublicEvent(seq, task, kind, state if state in STATES else 'UNKNOWN',
+                                          component, run, op, branch, delivery,
+                                          amount if type(amount) is int else None))
+            return (page[-1][0] if len(page) == 256 else high), tuple(events)
+
+    async def watch(self, session, cursor):
+        """Local writes wake subscribers. Periodic catch-up covers other connections."""
+        while not self._manager.closing:
+            changed = self._sessions.event_signal()
+            cursor, events = self.events_after(session, cursor)
+            if events:
+                for event in events:
+                    yield event
+                continue
+            try:
+                await asyncio.wait_for(changed.wait(), 2)
+            except asyncio.TimeoutError:
+                pass

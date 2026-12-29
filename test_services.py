@@ -1,0 +1,202 @@
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from agent import CLI, SessionManager
+from application import make_agent
+from services import LocalService, SnapshotRequired
+from storage import transaction
+from tasks import TaskManager
+from workspace import Workspace
+
+
+class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.release = asyncio.Event()
+        self.started = asyncio.Event()
+        self.manager, self.service = self.open()
+        self.key = self.manager.key(CLI)
+        self.db = self.manager.db
+
+    def open(self, **options):
+        ws = Workspace(self.root)
+        sessions = SessionManager(self.root / 'test.db', ws)
+        self.addCleanup(sessions.db.close)
+        agent = make_agent(sessions, ws, self.model, config_dir=self.root, trace=lambda _: None,
+                           require_approval=['read_file'])
+        manager = TaskManager(agent, lambda *_: True, **options)
+        self.addAsyncCleanup(manager.close)
+        return manager, LocalService(manager, online=True)
+
+    async def model(self, messages, **kwargs):
+        self.started.set()
+        await self.release.wait()
+        if messages[-1]['content'].endswith('read') and messages[-1]['role'] == 'user':
+            call = dict(id='1', type='function', function=dict(name='read_file', arguments='{"path":"a.md"}'))
+            return dict(finish_reason='tool_calls', message=dict(tool_calls=[call], reasoning_content='PRIVATE'))
+        return dict(finish_reason='stop', message=dict(content='done'))
+
+    async def test_legacy_identity_explicit_session_and_offline(self):
+        s = self.service
+        self.manager.sessions.save(CLI, 'main', 'question', 'answer')
+        self.assertEqual(s.create_session('other'), 'other')
+        self.assertEqual(s.list_sessions(), ['main', 'other'])
+        self.assertEqual(s.history('main')[-1]['content'], 'answer')
+        self.assertEqual(s.current_session(), 'other')
+        self.assertEqual(s.switch_session('main'), 'main')
+        with self.assertRaises(ValueError):
+            s.snapshot(None)
+        with self.assertRaises(ValueError):
+            LocalService(self.manager, online=False).submit('main', 'no')
+        with self.assertRaises(PermissionError):
+            self.open(remote=True)
+        self.assertFalse(s.snapshot('main').tasks)
+
+    async def test_controls_target_one_task_and_keep_cli_compatible(self):
+        s = self.service
+        task = s.submit('main', 'start')
+        self.assertEqual(task.action, 'started')
+        await asyncio.wait_for(self.started.wait(), 2)
+        run = self.manager.active[self.key]
+        self.assertEqual(s.submit('main', 'change', mode='steer').task_id, task.task_id)
+        queued = s.submit('main', 'next', mode='queue')
+        self.assertEqual(queued.action, 'queued')
+        self.assertEqual(s.cancel('main', queued.task_id).status, 'CANCELLED')
+        with self.assertRaises(ValueError):
+            s.cancel('main', 'all')
+        self.assertEqual(s.pause('main', task.task_id).status, 'PAUSING')
+        await run.worker
+        self.assertIn('PAUSED', self.manager.control(self.key, '/status'))
+        state = s.resume('main', task.task_id)
+        self.assertTrue(state.owned_here)
+        self.assertNotEqual(run.id, state.run_id)
+        worker = self.manager.active[self.key].worker
+        s.cancel('main', task.task_id)
+        await worker
+        self.assertEqual(s.task('main', task.task_id).status, 'CANCELLED')
+
+    async def test_foreign_owner_and_session_cannot_control_or_read(self):
+        s = self.service
+        task = s.submit('main', 'private').task_id
+        _, peer = self.open()
+        self.assertFalse(peer.task('main', task).owned_here)
+        with self.assertRaises(ValueError):
+            peer.pause('main', task)
+        with self.assertRaises(ValueError):
+            peer.submit('main', 'conflict')
+        s.create_session('other')
+        self.assertFalse(s.events_after('other', 0)[1])
+        self.assertFalse(s.snapshot('other').tasks)
+        with self.assertRaises(ValueError):
+            s.task('other', task)
+        with self.assertRaises(ValueError):
+            s.cancel('other', task)
+        self.assertEqual(s.task('main', task).status, 'RUNNING')
+
+    async def test_background_task_from_cli(self):
+        self.manager.control(self.key, '/bg', 'work')
+        job, = self.service.snapshot('main').tasks
+        self.assertEqual(job.kind, 'background')
+        worker = self.manager.jobs[job.task_id].worker
+        self.service.pause('main', job.task_id)
+        await worker
+        self.assertEqual(self.service.cancel('main', job.task_id).status, 'CANCELLED')
+
+    async def test_snapshot_replay_and_approval(self):
+        s = self.service
+        (self.root / 'a.md').write_text('sensitive')
+        self.release.set()
+        cursor = s.snapshot('main').cursor
+        task = s.submit('main', 'read').task_id
+        run = self.manager.active[self.key]
+        stream = s.watch('main', cursor)
+        async def pending():
+            async for event in stream:
+                if event.kind == 'approval' and event.state == 'WAITING':
+                    return s.snapshot('main').approval
+
+        review = await asyncio.wait_for(pending(), 1)
+        self.assertIn('a.md', review.preview)
+        self.assertEqual(review.task_id, task)
+        for uid, code, allow in [('wrong', review.code, True), (run.id, 'wrong', True),
+                                 (run.id, review.code, 'false')]:
+            with self.assertRaises(ValueError):
+                s.resolve_approval('main', task, uid, code, allow=allow)
+        s.resolve_approval('main', task, run.id, review.code, allow=True)
+        with self.assertRaises(ValueError):
+            s.resolve_approval('main', task, run.id, review.code, allow=True)
+        await run.worker
+        await stream.aclose()
+        high, events = s.events_after('main', cursor)
+        self.assertTrue(any(e.kind == 'tool' and e.state == 'SUCCEEDED' for e in events))
+        self.assertEqual(high, s.snapshot('main').cursor)
+        self.assertFalse(s.events_after('main', high)[1])
+        self.assertEqual([m['content'] for m in s.history('main')], ['read', 'done'])
+        for secret in ['PRIVATE', 'sensitive', 'a.md', review.code]:
+            self.assertNotIn(secret, repr(events))
+        self.manager.reset(self.key)
+        self.assertFalse(s.events_after('main', cursor)[1])
+        self.assertFalse(s.snapshot('main').tasks)
+
+    async def test_rollback_paging_and_pruning(self):
+        s = self.service
+        task = s.submit('main', 'work').task_id
+        cursor = s.snapshot('main').cursor
+        query = "INSERT INTO run_events(root,kind,state) VALUES(?,'phase','THINKING')"
+        with self.assertRaises(RuntimeError), transaction(self.db):
+            self.db.execute(query, (task,))
+            raise RuntimeError
+        self.assertEqual(s.events_after('main', cursor), (cursor, ()))
+        with self.db:
+            self.db.executemany(query, [(task,)] * 257)
+        page, events = s.events_after('main', cursor)
+        self.assertEqual(len(events), 256)
+        high, tail = s.events_after('main', page)
+        self.assertEqual(len(tail), 1)
+        with self.db:
+            self.db.execute('DELETE FROM run_events')
+        with self.assertRaises(SnapshotRequired):
+            s.events_after('main', page)
+        self.assertEqual(s.snapshot('main').cursor, high)
+
+    async def test_multiple_watchers_and_rejected_read(self):
+        s = self.service
+        (self.root / 'a.md').write_text('secret')
+        cursor = s.snapshot('main').cursor
+        streams = [s.watch('main', cursor) for _ in range(2)]
+        waits = [asyncio.create_task(anext(stream)) for stream in streams]
+        await asyncio.sleep(0)
+        task = s.submit('main', 'read').task_id
+        first, second = await asyncio.wait_for(asyncio.gather(*waits), 1)
+        self.assertEqual(first, second)
+        self.release.set()
+        async def review():
+            async for event in streams[0]:
+                if event.kind == 'approval' and event.state == 'WAITING':
+                    return s.pending_approval('main')
+
+        pending = await asyncio.wait_for(review(), 1)
+        run = self.manager.active[self.key]
+        s.resolve_approval('main', task, run.id, pending.code, allow=False)
+        await run.worker
+        self.assertIsNone(s.pending_approval('main'))
+        events = s.events_after('main', cursor)[1]
+        self.assertIn(('approval', 'REJECTED'), [(e.kind, e.state) for e in events])
+        self.assertNotIn(('tool', 'SUCCEEDED'), [(e.kind, e.state) for e in events])
+        for stream in streams:
+            await stream.aclose()
+
+    async def test_invalid_modes_and_emergency_stop(self):
+        s = self.service
+        for mode in ('steer', 'bad'):
+            with self.assertRaises(ValueError):
+                s.submit('main', 'test', mode=mode)
+        with self.db:
+            self.db.execute('UPDATE governance SET stopped=1')
+        with self.assertRaises(ValueError):
+            s.submit('main', 'test')
+        self.assertFalse(s.snapshot('main').tasks)
