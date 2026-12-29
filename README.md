@@ -682,3 +682,21 @@ async with Gateway(agent, adapter, peers=[peer]) as gateway:
 同一工作区、渠道账号、发送者与会话下的事件 ID 只接收一次。请让适配器在平台重投时提供同一 ID。消息先写入本地数据库，再等待合并。重启后，已接收但尚未执行的消息会继续处理，执行中断的任务不会自动重跑。
 
 回复按会话顺序发送。适配器的 `send(source, reply)` 应使用 `reply.id` 作为幂等键，在平台确认后返回非空回执。发送失败会从 1 秒开始退避重试，间隔最长 5 分钟，期间该会话后续回复会等待。若平台不支持幂等发送，回执丢失时可能重复显示。平台标识、事件 ID、待发送正文和回执均保存在本地明文数据库中。确认后会清除待发送正文，任务与会话历史仍保留。
+
+## 本地 App Server
+
+宿主通过独占的标准输入、输出管道启动 `python app_server.py --workspace 目录`。仅供受信任的本地宿主使用，不监听网络端口。默认离线，指定 `--online` 后读取与 CLI 相同的模型环境变量，可追加 `--require-approval read_file`。默认与 CLI 共用数据库，首次打开会迁移到版本 13，旧版程序无法再打开升级后的库。试用时可用 `--database :memory:` 隔离数据，退出后不保留历史或幂等记录。
+
+协议为 UTF-8 单行 JSON-RPC 2.0，使用具名参数。每个调用带 `id`，无 ID 的客户端通知不会执行操作。以下示例在仓库根目录运行，握手返回协议版本、可用方法和大小限制。
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"runtime.snapshot","params":{"session":"main"}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"shutdown"}' |
+  python app_server.py --workspace . --database :memory: | cat
+```
+
+- 用快照的 `session` 和 `cursor` 调用 `events.subscribe`，按 `events.item` 的事件序号增量处理。收到 `events.reset` 或错误 `-32004` 时重新读取快照并订阅。用 `subscription_id` 取消订阅。
+- `task.submit` 必传 `session`、`text` 和唯一 `request_id`。可选 `mode` 为 `interrupt`（默认）、`steer` 或 `queue`。同工作区同会话重试须沿用原请求 ID 和内容，冲突返回 `-32003`。其他会话、任务控制、审批和投递写操作可传 `request_id`，成功结果仅在本连接内去重。
+- 用 `session.history` 读取已提交问答，确认收到对应回复后通过 `delivery.ack` 提交 `session` 和 `delivery_id`。退出时发送 `shutdown` 并等待进程结束。断开输入会中断活动任务，重连后先检查快照，再决定是否调用 `task.resume`。

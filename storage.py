@@ -297,7 +297,14 @@ def _version_twelve(db):
     db.execute('CREATE INDEX IF NOT EXISTS holds_run ON budget_holds(run_id)')
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve)
+def _version_thirteen(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS local_submissions(
+        scope TEXT NOT NULL, session TEXT NOT NULL, request_id TEXT NOT NULL,
+        input_id TEXT NOT NULL, mode TEXT NOT NULL, action TEXT NOT NULL,
+        PRIMARY KEY(scope, session, request_id))""")
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen)
 
 
 def open_database(path, *, events_changed=None):

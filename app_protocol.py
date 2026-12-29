@@ -1,0 +1,224 @@
+"""Penguin local JSON-RPC v1. Methods require named parameters and a response ID.
+
+task.submit uses durable per-session request IDs. Other mutations can opt into
+connection-local replay with request_id. Notifications never authorize mutations.
+"""
+import asyncio
+from dataclasses import asdict
+from hashlib import sha256
+import json
+import sqlite3
+from uuid import uuid4
+
+from services import SnapshotRequired
+from tasks import SubmissionConflict
+
+VERSION = 1
+MAX_FRAME = 1024 * 1024
+MAX_RESULT = 4 * MAX_FRAME
+MAX_SUBSCRIPTIONS = 16
+MAX_RECEIPTS = 4096
+MUTATIONS = {'session.create', 'session.switch', 'task.pause', 'task.resume', 'task.cancel',
+             'approval.resolve', 'delivery.ack'}
+# Required and optional fields. No attribute lookup from untrusted method names.
+METHODS = {
+    'initialize': ('protocol_version', ''),
+    'shutdown': ('', ''),
+    'runtime.status': ('', ''),
+    'runtime.snapshot': ('session', ''),
+    'session.list': ('', ''),
+    'session.create': ('', 'name'),
+    'session.switch': ('session', ''),
+    'session.history': ('session', 'limit'),
+    'task.submit': ('session text request_id', 'mode'),
+    'task.get': ('session task_id', ''),
+    'task.pause': ('session task_id', ''),
+    'task.resume': ('session task_id', ''),
+    'task.cancel': ('session task_id', ''),
+    'approval.pending': ('session', ''),
+    'approval.resolve': ('session task_id run_id code allow', ''),
+    'delivery.ack': ('session delivery_id', ''),
+    'events.subscribe': ('session cursor', ''),
+    'events.unsubscribe': ('subscription_id', ''),
+}
+
+
+class Fault(Exception):
+    def __init__(self, code, message):
+        self.code, self.message = code, message
+
+
+def error(uid, code, message):
+    return dict(jsonrpc='2.0', id=uid, error=dict(code=code, message=message))
+
+
+def encode(value):
+    return json.dumps(value, default=asdict, ensure_ascii=False, allow_nan=False,
+                      separators=(',', ':')).encode('utf-8')
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
+
+
+def invalid_number(_):
+    raise ValueError
+
+
+def validate(method, params):
+    required, optional = METHODS[method]
+    allowed = set((required + ' ' + optional).split())
+    if method in MUTATIONS:
+        allowed.add('request_id')
+    if not isinstance(params, dict) or not set(required.split()) <= params.keys() <= allowed:
+        raise Fault(-32602, 'Invalid params')
+    for field, value in params.items():
+        if field == 'allow':
+            valid = type(value) is bool
+        elif field in ('limit', 'cursor', 'protocol_version'):
+            valid = type(value) is int and 0 <= value <= 2**53 - 1
+            if field == 'limit':
+                valid = valid and 1 <= value <= 100
+        else:
+            bound = {'text': 131072, 'session': 1024, 'name': 1024}.get(field, 128)
+            valid = isinstance(value, str) and value.strip() and len(value) <= bound
+            if valid:
+                value.encode('utf-8')
+                valid = field == 'text' or value.isprintable()
+        if not valid:
+            raise Fault(-32602, 'Invalid params')
+    if params.get('mode', 'interrupt') not in ('queue', 'interrupt', 'steer'):
+        raise Fault(-32602, 'Invalid submission mode')
+
+
+class Protocol:
+    def __init__(self, service, send, *, online):
+        self.service = service
+        self.send = send
+        self.online = online
+        self.ready = self.stopping = False
+        self.subscriptions = {}
+        self.receipts = {}
+
+    async def close(self):
+        self.stopping = True
+        workers = list(self.subscriptions.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        self.subscriptions.clear()
+
+    async def _stream(self, uid, session, cursor):
+        try:
+            async for event in self.service.watch(session, cursor):
+                await self.send(dict(jsonrpc='2.0', method='events.item',
+                                     params=dict(subscription_id=uid, session=session, event=event)))
+                await asyncio.sleep(0)
+        except (SnapshotRequired, sqlite3.Error, ValueError):
+            await self.send(dict(jsonrpc='2.0', method='events.reset',
+                                 params=dict(subscription_id=uid, session=session)))
+        finally:
+            self.subscriptions.pop(uid, None)
+
+    def call(self, method, p):
+        s = self.service
+        if method == 'initialize':
+            if p['protocol_version'] != VERSION:
+                raise Fault(-32001, 'Unsupported protocol version')
+            if not self.ready:
+                s.recover()
+                s.current_session()
+                self.ready = True
+            return dict(protocol_version=VERSION, online=self.online, methods=sorted(METHODS),
+                        max_frame=MAX_FRAME, max_result=MAX_RESULT)
+        if not self.ready or self.stopping:
+            raise Fault(-32002, 'Runtime not ready')
+        if method == 'shutdown':
+            self.stopping = True
+            return None
+        if method == 'runtime.status':
+            return dict(online=self.online, subscriptions=len(self.subscriptions))
+        if method == 'session.list':
+            return dict(current=s.current_session(), sessions=s.list_sessions())
+        if method == 'session.switch':
+            return s.switch_session(p['session'])
+        if method == 'events.subscribe':
+            if len(self.subscriptions) >= MAX_SUBSCRIPTIONS:
+                raise Fault(-32006, 'Subscription limit reached')
+            s.events_after(**p)  # Check scope and retention before accepting.
+            uid = uuid4().hex
+            self.subscriptions[uid] = asyncio.create_task(self._stream(uid, **p))
+            return dict(subscription_id=uid)
+        if method == 'events.unsubscribe':
+            worker = self.subscriptions.pop(p['subscription_id'], None)
+            if worker:
+                worker.cancel()
+            return bool(worker)
+        operations = {
+            'runtime.snapshot': s.snapshot, 'session.create': s.create_session,
+            'session.history': s.history, 'task.submit': s.submit, 'task.get': s.task,
+            'task.pause': s.pause, 'task.resume': s.resume, 'task.cancel': s.cancel,
+            'approval.pending': s.pending_approval, 'approval.resolve': s.resolve_approval,
+            'delivery.ack': s.acknowledge,
+        }
+        return operations[method](**p)
+
+    def dispatch(self, method, p):
+        if self.stopping:
+            raise Fault(-32002, 'Runtime stopping')
+        if method not in METHODS:
+            raise Fault(-32601, 'Method not found')
+        validate(method, p)
+        if method not in MUTATIONS or 'request_id' not in p:
+            return self.call(method, p)
+        key = p.pop('request_id')
+        digest = sha256(encode([method, sorted(p.items())])).digest()
+        if key in self.receipts:
+            previous, result = self.receipts[key]
+            if previous != digest:
+                raise SubmissionConflict
+            return result
+        if len(self.receipts) >= MAX_RECEIPTS:
+            raise Fault(-32006, 'Receipt limit reached')
+        result = self.call(method, p)
+        self.receipts[key] = digest, result
+        return result
+
+    def request(self, obj):
+        if not isinstance(obj, dict) or obj.get('jsonrpc') != '2.0' or not isinstance(obj.get('method'), str):
+            return error(None, -32600, 'Invalid Request')
+        if 'id' not in obj:
+            return None
+        uid = obj['id']
+        if uid is not None and not (type(uid) is int and abs(uid) < 2**53 or
+                                    isinstance(uid, str) and uid.isprintable() and len(uid) <= 128):
+            return error(None, -32600, 'Invalid Request')
+        try:
+            result = self.dispatch(obj['method'], obj.get('params', {}))
+            return dict(jsonrpc='2.0', id=uid, result=result)
+        except Fault as exc:
+            return error(uid, exc.code, exc.message)
+        except UnicodeError:
+            return error(uid, -32602, 'Invalid params')
+        except SubmissionConflict:
+            return error(uid, -32003, 'Request ID conflict')
+        except SnapshotRequired:
+            return error(uid, -32004, 'Fresh snapshot required')
+        except (ValueError, PermissionError):
+            return error(uid, -32005, 'Operation rejected')
+        except Exception:
+            return error(uid, -32603, 'Internal error')
+
+    def frame(self, line):
+        try:
+            obj = json.loads(line.decode('utf-8'), object_pairs_hook=unique, parse_constant=invalid_number)
+        except (ValueError, RecursionError):
+            return error(None, -32700, 'Parse error')
+        if isinstance(obj, list):
+            if not 1 <= len(obj) <= 32:
+                return error(None, -32600, 'Invalid batch')
+            return [reply for item in obj if (reply := self.request(item)) is not None] or None
+        return self.request(obj)

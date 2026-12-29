@@ -57,6 +57,10 @@ CONTROL_PHRASES = {
 MAX_BACKGROUND = 2
 
 
+class SubmissionConflict(ValueError):
+    """A local request ID is already bound to a different or reset input."""
+
+
 @dataclass(frozen=True)
 class Submission:
     task_id: str
@@ -68,8 +72,9 @@ class Submission:
 
 
 class TaskManager:
-    def __init__(self, agent, notify, channels=None, *, on_result=None, remote=False, grants=None):
+    def __init__(self, agent, notify, channels=None, *, on_result=None, remote=False, grants=None, auto_deliver=True):
         self.on_result = on_result
+        self.auto_deliver = auto_deliver
         self.agent, self._notify = agent, notify
         self.remote = remote
         self.grants = grants or {}
@@ -112,7 +117,8 @@ class TaskManager:
                 f'{label} {self._result_message(run, result.content, result.stop_reason, background)}',
             )
             return
-        self.retry_local(run.key, run.id)
+        if self.auto_deliver:
+            self.retry_local(run.key, run.id)
 
     def retry_local(self, key, delivery):
         if self.remote:
@@ -262,39 +268,63 @@ class TaskManager:
             timer.cancel()
             return self._route(key, parts, self.channels[key[0].channel].mode).describe()
 
-    def submit_local(self, key, text, mode):
+    def submit_local(self, key, text, mode, request_id=None):
         """Explicit local tasks bypass terminal phrase recognition and debounce."""
         if self.remote or key[0] != CLI:
             raise PermissionError('仅支持本地任务')
         self._check_submission(text)
         if mode not in ('queue', 'steer', 'interrupt'):
             raise ValueError('提交方式无效')
-        if mode == 'steer' and (key not in self.active or not self.active[key].accepting):
+        if request_id is None and mode == 'steer' and (key not in self.active or not self.active[key].accepting):
             raise ValueError('没有可补充的任务')
-        return self._route(key, [(uuid4().hex, time.time(), text)], mode)
+        return self._route(key, [(uuid4().hex, time.time(), text)], mode, request_id)
 
-    def _route(self, key, parts, mode):
+    def _route(self, key, parts, mode, request_id=None):
         run = self.active.get(key)
-        if run and run.accepting and mode != 'queue':
+        steer = run and run.accepting and mode != 'queue'
+        if steer and request_id is None:
             for mid, at, text in parts:
                 run.add(text, mode == 'interrupt', mid, at)
             return Submission(run.task, 'steered')
-        # Serialize the ownership check, input insertion and foreground claim.
-        # No worker may start until the transaction has committed.
+        # Claim, input and receipt are indivisible. Launch/wake only after commit.
         with transaction(self.db, immediate=True):
-            self._check_owner(key)
-            pending = self.pending(key)
-            held = bool((pending and pending[0][4]) or (run and run.requested))
-            task = self._insert(key, parts, held)
-            start = not run and (not pending or mode != 'queue')
-            if start:
-                claimed = Run(self, key, task, self.agent.loop.limits)
-                self._claim(claimed, asdict(claimed.limits), False)
-        if start:
+            if request_id is not None:
+                receipt = (*self.owner(key), request_id)
+                old = self.db.execute("""
+                    SELECT t.id,s.action,s.mode,i.text,t.kind FROM local_submissions s
+                    JOIN task_inputs i ON i.id=s.input_id JOIN tasks t ON t.id=i.task
+                    WHERE s.scope=? AND s.session=? AND s.request_id=?
+                """, receipt).fetchone()
+                if old:
+                    if old[2:] != (mode, parts[0][2], 'foreground'):
+                        raise SubmissionConflict('请求 ID 已使用')
+                    return Submission(old[0], old[1])
+                if mode == 'steer' and not steer:
+                    raise ValueError('没有可补充的任务')
+            if steer:
+                mid, received, text = parts[0]
+                self.db.execute('INSERT INTO task_inputs VALUES (?,?,?,?)', (mid, run.task, received, text))
+                result = Submission(run.task, 'steered')
+            else:
+                self._check_owner(key)
+                pending = self.pending(key)
+                held = bool((pending and pending[0][4]) or (run and run.requested))
+                task = self._insert(key, parts, held)
+                start = not run and (not pending or mode != 'queue')
+                if start:
+                    claimed = Run(self, key, task, self.agent.loop.limits)
+                    self._claim(claimed, asdict(claimed.limits), False)
+                result = Submission(task, 'started' if start else 'queued')
+            if request_id is not None:
+                self.db.execute('INSERT INTO local_submissions VALUES(?,?,?,?,?,?)',
+                                (*receipt, parts[0][0], mode, result.action))
+        if steer:
+            run.append_committed(text, mode == 'interrupt')
+        elif start:
             self._launch(claimed, False)
-            return Submission(task, 'started')
-        self._advance(key)
-        return Submission(task, 'queued')
+        else:
+            self._advance(key)
+        return result
 
     def _advance(self, key):
         if self.closing or key in self.active or governance.policy(self.db)[0]:

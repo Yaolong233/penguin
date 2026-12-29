@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,7 +8,7 @@ from agent import CLI, SessionManager
 from application import make_agent
 from services import LocalService, SnapshotRequired
 from storage import transaction
-from tasks import TaskManager
+from tasks import SubmissionConflict, TaskManager
 from workspace import Workspace
 
 
@@ -199,4 +200,38 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             self.db.execute('UPDATE governance SET stopped=1')
         with self.assertRaises(ValueError):
             s.submit('main', 'test')
+        self.assertFalse(s.snapshot('main').tasks)
+
+    async def test_submission_receipt_rolls_back_with_claim_and_steer(self):
+        s = self.service
+        self.db.execute("""CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON local_submissions
+            BEGIN SELECT RAISE(ABORT,'test failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            s.submit('main', 'work', request_id='first')
+        self.assertFalse(s.snapshot('main').tasks)
+        self.assertFalse(self.manager.active)
+        self.manager.submit(self.key, 'cli')
+        run = self.manager.active[self.key]
+        with self.assertRaises(sqlite3.IntegrityError):
+            s.submit('main', 'extra', mode='steer', request_id='second')
+        self.assertFalse(run.waiting)
+        self.assertEqual(run.inputs(), 'cli')
+
+    async def test_submit_deduplicates_across_connections_and_reset(self):
+        s = self.service
+        _, peer = self.open()
+        params = dict(session='main', text='work', request_id='once')
+        receipt = s.submit(**params)
+        self.assertEqual(peer.submit(**params), receipt)
+        with self.assertRaises(SubmissionConflict):
+            peer.submit(**params, mode='queue')
+        queued = s.submit('main', 'next', mode='queue', request_id='next')
+        self.assertEqual(peer.submit('main', 'next', mode='queue', request_id='next'), queued)
+        self.assertEqual(len(s.snapshot('main').tasks), 2)
+        self.release.set()
+        while self.manager.active:
+            await asyncio.wait_for(self.manager.active[self.key].worker, 2)
+        self.manager.reset(self.key)
+        with self.assertRaises(SubmissionConflict):
+            s.submit(**params)
         self.assertFalse(s.snapshot('main').tasks)

@@ -43,6 +43,7 @@ class Snapshot:
     cursor: int
     tasks: tuple[TaskState, ...]
     approval: PendingApproval | None
+    pending_deliveries: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,14 @@ class LocalService:
         self._sessions = manager.sessions
         self._online = online
 
+    def recover(self):
+        from runtime import recover
+        recover(self._manager.db, self._sessions.scope(LOCAL_USER))
+
+    def acknowledge(self, session, delivery_id):
+        key = self._key(session)
+        return bool(self._manager.outbox.local(self._manager.owner(key), delivery_id, lambda _: True))
+
     def current_session(self):
         return self._sessions.resolve(LOCAL_USER)
 
@@ -96,9 +105,9 @@ class LocalService:
         if not self._online:
             raise ValueError('执行任务需要 --online。')
 
-    def submit(self, session, text, *, mode='interrupt') -> Submission:
+    def submit(self, session, text, *, mode='interrupt', request_id=None) -> Submission:
         self._require_online()
-        return self._manager.submit_local(self._key(session), text, mode)
+        return self._manager.submit_local(self._key(session), text, mode, request_id)
 
     def pause(self, session, task_id):
         self._manager.interrupt_task(self._key(session), task_id, pause=True)
@@ -167,7 +176,9 @@ class LocalService:
     def snapshot(self, session):
         key = self._key(session)
         with transaction(self._manager.db):
-            return Snapshot(session, self._cursor(), tuple(self._states(key)), self.pending_approval(session))
+            pending = self._manager.outbox.outstanding(self._manager.owner(key))
+            return Snapshot(session, self._cursor(), tuple(self._states(key)),
+                            self.pending_approval(session), tuple(row[0] for row in pending))
 
     def events_after(self, session, cursor):
         """Read one bounded page. Return its next cursor even if all events were filtered."""
