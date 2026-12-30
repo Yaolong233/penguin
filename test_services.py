@@ -235,3 +235,62 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SubmissionConflict):
             s.submit(**params)
         self.assertFalse(s.snapshot('main').tasks)
+
+    async def test_queue_claim_and_replay_commit_one_turn_per_input(self):
+        s = self.service
+        first = s.submit('main', 'first', request_id='one')
+        active = self.manager.active[self.key]
+        params = dict(session='main', text='second', mode='queue', request_id='two')
+        queued = s.submit(**params)
+        self.assertEqual(queued.action, 'queued')
+        self.assertIsNone(s.task('main', queued.task_id).run_id)
+        self.release.set()
+        async def drain():
+            while self.key in self.manager.active:
+                await self.manager.active[self.key].worker
+        await asyncio.wait_for(drain(), 3)
+        second = s.task('main', queued.task_id)
+        self.assertTrue(second.run_id)
+        self.assertNotEqual(active.id, second.run_id)
+        self.assertEqual(s.task('main', first.task_id).run_id, active.id)
+        _, peer = self.open()
+        self.assertEqual(peer.submit(**params), queued)
+        self.assertFalse(peer.task('main', queued.task_id).owned_here)
+        self.assertEqual([m['content'] for m in peer.history('main')], ['first', 'done', 'second', 'done'])
+
+    async def test_same_request_id_in_two_sessions_is_independent(self):
+        s = self.service
+        s.create_session('other')
+        main = s.submit('main', 'alpha', request_id='shared')
+        other = s.submit('other', 'beta', request_id='shared')
+        run = self.manager.active[self.key]
+        peer = self.manager.active[self.manager.key(CLI, 'other')]
+        self.assertNotEqual(run.id, peer.id)
+        s.cancel('main', main.task_id)
+        await asyncio.wait_for(run.worker, 2)
+        self.assertTrue(s.task('other', other.task_id).owned_here)
+        self.release.set()
+        await asyncio.wait_for(peer.worker, 2)
+        self.assertFalse(s.history('main'))
+        self.assertEqual([m['content'] for m in s.history('other')], ['beta', 'done'])
+
+    async def test_resume_has_one_owner_and_replay_does_not_restart(self):
+        s = self.service
+        params = dict(session='main', text='original', request_id='initial')
+        receipt = s.submit(**params)
+        initial = self.manager.active[self.key]
+        await asyncio.wait_for(self.started.wait(), 2)
+        s.pause('main', receipt.task_id)
+        await asyncio.wait_for(initial.worker, 2)
+        self.assertFalse(s.history('main'))
+        manager, peer = self.open()
+        resumed = peer.resume('main', receipt.task_id)
+        self.assertNotEqual(initial.id, resumed.run_id)
+        with self.assertRaises(ValueError):
+            s.resume('main', receipt.task_id)
+        self.assertEqual(s.submit(**params), receipt)
+        self.assertFalse(self.manager.active)
+        self.assertEqual(s.task('main', receipt.task_id).run_id, resumed.run_id)
+        self.release.set()
+        await asyncio.wait_for(manager.active[self.key].worker, 2)
+        self.assertEqual([m['content'] for m in s.history('main')], ['original', 'done'])
