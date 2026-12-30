@@ -347,6 +347,10 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(self.signal)
         await self.m.close()
         task = self.m.rows(self.key)[0][0]
+        # Simulate a crash before the original shutdown transaction committed.
+        self.db.execute('DELETE FROM run_checkpoints')
+        self.db.execute("UPDATE runs SET status='RUNNING',reason=NULL,pid=NULL,ended=NULL")
+        self.db.execute("UPDATE task_runs SET reason=NULL")
         self.db.execute("UPDATE tasks SET status='RUNNING',reason=NULL,pid=NULL")
         self.db.commit()
         self.open(self.busy)

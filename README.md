@@ -88,10 +88,13 @@ unset ASSISTANT_API_KEY
 |---|---|
 | `/status` 或 `/status 任务ID` | 查看当前会话的任务进度和用量 |
 | `/steer 补充要求` | 补充要求，保留正在进行的模型调用 |
-| `/pause`、`/continue` | 暂停并保存进度，之后从已记录的操作继续。多个任务可恢复时用 `/continue 任务ID` |
+| `/pause`、`/continue` | 暂停并保存进度，之后从已记录的操作继续。多个任务可恢复时用 `/continue 任务ID`，也可用 `/continue 执行ID` |
+| `/retry-run 执行ID` | 仅手动重试标记为 `FAILED` 的执行。用 `/status` 查看 Run ID。重试会调用模型并可能产生费用。`/retry 回复ID` 仍只补发回复 |
 | `/stop`、`/stop 任务ID`、`/stop all` | 取消前台任务、指定任务或本会话全部未完成任务。已完成的操作不会回滚 |
 | `/queue 内容`、`/queue` | 排队执行独立任务，或查看队列 |
 | `/queue resume`、`/queue clear` | 恢复队列或清空等待中的任务 |
+
+暂停、中断或失败后，检查点会保留历史边界和循环保护状态，并引用原有输入、计划和工具记录。恢复和重试都会生成新的 Run ID。检查点只能成功领取一次，旧执行 ID 不能控制新执行。对暂停的执行使用 `/stop 执行ID` 会放弃继续执行的机会。取消不会撤销已经完成的操作。
 
 继续执行会沿用剩余预算，暂停时间不计入用时。可用 `/continue iterations=10` 追加 10 轮，也可给已设上限的 `tools`、`tokens`、`seconds` 追加正整数额度。中断时 Token 统计可能不完整。
 

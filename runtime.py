@@ -5,7 +5,8 @@ import asyncio
 from contextvars import ContextVar
 import json
 import logging
-import os
+import recovery
+from recovery import recover
 import sqlite3
 import time
 from uuid import uuid4
@@ -77,13 +78,25 @@ def usage(db, task):
 
 
 def remaining(db, task, extra=None):
-    stored = json.loads(db.execute('SELECT limits_json FROM tasks WHERE id=?', (task,)).fetchone()[0])
+    previous = recovery.latest(db, task)
+    if previous:
+        uid = previous[0]
+        row = db.execute("""SELECT ceiling_json FROM run_checkpoints
+                            WHERE run_id=? AND revoked=0 AND consumed_by IS NULL""", (uid,)).fetchone()
+        if not row or not row[0]:
+            raise ValueError('找不到可用的执行检查点')
+        stored = json.loads(row[0])
+        spent = db.execute(HISTORY + """SELECT sum(iterations),sum(tools),sum(tokens),sum(elapsed)
+                                      FROM runs WHERE id IN history""", (uid,)).fetchone()
+    else:
+        stored = json.loads(db.execute('SELECT limits_json FROM tasks WHERE id=?', (task,)).fetchone()[0])
+        spent = (0, 0, 0, 0)
     for k, v in (extra or {}).items():
         if k not in stored or stored[k] is None or not isinstance(v, int) or v <= 0:
             raise ValueError('只能给已有上限追加正整数额度')
         stored[k] += v
     available = stored.copy()
-    for k, used in zip(('iterations', 'tools', 'tokens', 'seconds'), usage(db, task)):
+    for k, used in zip(('iterations', 'tools', 'tokens', 'seconds'), spent):
         if stored[k] is not None:
             available[k] -= used
             if available[k] <= 0:
@@ -93,53 +106,6 @@ def remaining(db, task, extra=None):
 
 def policy_for(agent, name):
     return (agent.loop.policies or {}).get(name, POLICIES.get(name, DEFAULT))
-
-
-def recover(db, scope, *, notify_interruption=False):
-    # Never take over another live CLI process.
-    for task, status, pid, reason in db.execute(
-        """SELECT id,status,pid,reason FROM tasks
-            WHERE scope=? AND status IN ('RUNNING','PAUSING','CANCELLING')""",
-        (scope,),
-    ).fetchall():
-        if pid:
-            try:
-                os.kill(pid, 0)
-                continue
-            except PermissionError:
-                continue
-            except ProcessLookupError:
-                pass
-        with db:
-            final = {'CANCELLING': 'CANCELLED', 'PAUSING': 'PAUSED'}.get(status, 'INTERRUPTED')
-            cause = reason if status != 'RUNNING' and reason else 'PROCESS_CRASH'
-            changed = db.execute(
-                """UPDATE tasks SET status=?,reason=?,pid=NULL
-                WHERE id=? AND status=? AND pid IS ?""",
-                (final, cause, task, status, pid),
-            ).rowcount
-            if changed:
-                db.execute("""UPDATE delegations SET state=? WHERE parent=?
-                    AND state IN ('RUNNING','PENDING')""",
-                    ('CANCELLED' if final == 'CANCELLED' else 'PENDING', task))
-                if notify_interruption and final == 'INTERRUPTED':
-                    db.execute("""INSERT INTO deliveries(id,task,scope,session,body)
-                        SELECT r.id,t.id,t.scope,t.session,? FROM task_runs r JOIN tasks t ON t.id=r.task
-                        WHERE r.task=? AND r.reason IS NULL ORDER BY r.rowid DESC LIMIT 1""",
-                        ('任务意外中断，未自动重跑，请联系助手所有者检查运行记录。', task))
-                db.execute("""UPDATE tool_decisions SET decision='CANCELLED',decided=?
-                    WHERE decision='WAITING' AND op IN (SELECT o.id FROM operations o
-                    JOIN task_runs r ON r.id=o.run_id WHERE r.task=? AND r.reason IS NULL)""",
-                           (time.time(), task))
-                db.execute("""UPDATE operations SET state=CASE state
-                    WHEN 'RUNNING' THEN 'UNKNOWN' ELSE 'CANCELLED' END
-                    WHERE run_id IN (SELECT id FROM task_runs WHERE task=? AND reason IS NULL)
-                    AND state IN ('RUNNING','PENDING')""", (task,))
-                db.execute(
-                    """UPDATE task_runs SET reason=?,incomplete=1
-                    WHERE task=? AND reason IS NULL""",
-                    (cause, task),
-                )
 
 
 class Run:
@@ -228,6 +194,10 @@ class Run:
             self._collect_children()
 
     def update(self):
+        if not self.db.execute("""UPDATE runs SET phase=? WHERE id=? AND archived=0
+                                AND status IN ('RUNNING','PAUSING','CANCELLING')""",
+                               (self.phase, self.id)).rowcount:
+            raise ValueError('执行已失效')
         if self.budget:
             b = self.budget
             self.db.execute(
@@ -398,11 +368,12 @@ class Run:
         status = 'CANCELLING' if reason == 'USER_STOP' else 'PAUSING'
         with transaction(self.db):
             changed = self.db.execute(
-                """UPDATE tasks SET status=?,reason=? WHERE id=?
-                   AND status IN ('RUNNING','PAUSING','CANCELLING')
-                   AND (SELECT id FROM task_runs WHERE task=tasks.id ORDER BY rowid DESC LIMIT 1)=?""",
-                (status, reason, self.task, self.id),
+                """UPDATE runs SET status=?,reason=? WHERE id=? AND scope=? AND session=?
+                   AND status IN ('RUNNING','PAUSING') AND archived=0""",
+                (status, reason, self.id, *self.manager.owner(self.key)),
             ).rowcount
+            if changed:
+                self.db.execute('UPDATE tasks SET status=?,reason=? WHERE id=?', (status, reason, self.task))
         if not changed:
             return
         self.requested = reason
@@ -430,17 +401,7 @@ class Run:
     def finish(self, status, reason, answer=None):
         # Caller may commit the final conversation row in this same transaction.
         self.update()
-        self.db.execute(
-            """UPDATE operations SET state='UNKNOWN'
-            WHERE run_id=? AND state='RUNNING'""",
-            (self.id,),
-        )
-        self.db.execute(
-            """UPDATE operations SET state='CANCELLED'
-            WHERE run_id=? AND state='PENDING'""",
-            (self.id,),
-        )
-        self.db.execute('UPDATE task_runs SET reason=? WHERE id=?', (reason, self.id))
+        recovery.settle(self.db, self.id, status, reason)
         self.db.execute(
             """UPDATE tasks SET status=?,reason=?,pid=NULL,answer=?,updated=?
             WHERE id=?""",

@@ -156,3 +156,30 @@ class RunStoreTests(unittest.TestCase):
             self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (15,))
             self.assertEqual(db.execute('SELECT run FROM task_ops').fetchone(), ('missing',))
             self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='prior_attempts'").fetchone())
+
+    def test_detached_crash_recovery_is_scoped_and_idempotent(self):
+        import os
+        from recovery import recover
+
+        with closing(storage.open_database(self.path)) as db:
+            with db:
+                for uid in ('cancel', 'pause', 'shutdown', 'crash', 'live', 'foreign'):
+                    owner = ('elsewhere', 'main') if uid == 'foreign' else OWNER
+                    run_store.start(db, owner, uid, mode='background', started=1, limits={},
+                                    pid=os.getpid() if uid == 'live' else None)
+                db.execute("UPDATE runs SET status='CANCELLING',reason='USER_STOP' WHERE id='cancel'")
+                db.execute("UPDATE runs SET status='PAUSING',reason='USER_PAUSE' WHERE id='pause'")
+                db.execute("UPDATE runs SET status='PAUSING',reason='SYSTEM_SHUTDOWN' WHERE id='shutdown'")
+                db.executemany("""INSERT INTO operations(id,run_id,batch,call_id,name,args,state)
+                                  VALUES(?, ?,1,'call','write','{}',?)""",
+                               [('a','crash','RUNNING'), ('b','crash','PENDING'), ('c','live','PENDING')])
+                db.execute("INSERT INTO tool_decisions VALUES('b','code','WAITING',1,NULL)")
+            recover(db, 'local')
+            recover(db, 'local')
+            self.assertEqual(dict(db.execute('SELECT id,status FROM runs')), {
+                'cancel': 'CANCELLED', 'pause': 'PAUSED', 'shutdown': 'INTERRUPTED', 'crash': 'INTERRUPTED',
+                'live': 'RUNNING', 'foreign': 'RUNNING'})
+            self.assertEqual(dict(db.execute('SELECT id,state FROM operations')),
+                             {'a': 'UNKNOWN', 'b': 'CANCELLED', 'c': 'PENDING'})
+            self.assertEqual(db.execute('SELECT decision FROM tool_decisions').fetchone(), ('CANCELLED',))
+            self.assertEqual(set(db.execute('SELECT run_id FROM run_checkpoints')), {('pause',), ('shutdown',), ('crash',)})

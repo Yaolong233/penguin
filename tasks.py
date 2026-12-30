@@ -2,6 +2,7 @@
 
 import governance
 import run_store
+import recovery
 import approvals
 import logging
 import sqlite3
@@ -274,7 +275,7 @@ class TaskManager:
             (*self.owner(key), task),
         ).fetchone()
 
-    def _start(self, key, task, extra=None, automatic=False, *, background=False):
+    def _start(self, key, task, extra=None, automatic=False, *, background=False, expected=None, retry=False):
         if not background and key in self.active:
             raise ValueError('本会话已有前台任务')
         if background:
@@ -285,47 +286,54 @@ class TaskManager:
         with transaction(self.db, immediate=True):
             if not background:
                 self._check_owner(key)
+            if expected and recovery.latest(self.db, task) != expected:
+                raise ValueError('执行已变化，请刷新状态')
             limits, stored = remaining(self.db, task, extra)
             run = Run(self, key, task, limits)
             if background:
                 run.context_key = context_key
-            self._claim(run, stored, automatic, background=background)
+            self._claim(run, stored, automatic, background=background, retry=retry)
         self._launch(run, background)
+        return run.id
 
-    def _start_record(self, run, *, background=False, previous=None):
+    def _start_record(self, run, *, background=False, previous=None, retry=False):
         started = time.time()
         owner = self.owner(run.key)
         run_store.start(self.db, owner, run.id, started=started, pid=os.getpid(),
                         mode='background' if background else 'foreground',
-                        limits=asdict(run.limits), resumed_from=previous)
+                        limits=asdict(run.limits), resumed_from=None if retry else previous,
+                        retry_of=previous if retry else None)
         self.db.execute("""UPDATE inputs SET run_id=? WHERE batch_id=? AND run_id IS NULL
                            AND mode IS NOT NULL AND scope=? AND session=?""",
                         (run.id, run.task, *owner))
         return started
 
-    def _claim(self, run, stored, automatic, *, background=False, started=None):
+    def _claim(self, run, stored, automatic, *, background=False, started=None, retry=False):
         governance.require_active(self.db, run.epoch)
         task, key = run.task, run.key
         updated = self.db.execute(
             """UPDATE tasks SET status='RUNNING',phase='PREPARING',
             reason=NULL,pid=?,updated=?,limits_json=?,retries=retries+?,held=0
-            WHERE id=? AND scope=? AND session=? AND kind!='archived' AND status IN ('PENDING','PAUSED','INTERRUPTED')""",
-            (os.getpid(), time.time(), encode(stored), int(automatic), task, *self.owner(key)),
+            WHERE id=? AND scope=? AND session=? AND kind!='archived' AND
+            ((?=0 AND status IN ('PENDING','PAUSED','INTERRUPTED')) OR (?=1 AND status='FAILED'))""",
+            (os.getpid(), time.time(), encode(stored), int(automatic), task, *self.owner(key), int(retry), int(retry)),
         )
         if not updated.rowcount:
             raise ValueError('任务状态已变化')
         if started is None:
-            previous = self.db.execute(
-                """SELECT a.id,r.status FROM task_runs a LEFT JOIN runs r ON r.id=a.id
-                   WHERE a.task=? ORDER BY a.rowid DESC LIMIT 1""", (task,)
-            ).fetchone()
-            if previous and previous[1] not in (*RESUMABLE, 'WAITING_USER'):
-                raise ValueError('无法确认前次执行状态，已阻止无上下文续跑')
-            started = self._start_record(run, background=background,
+            previous = recovery.latest(self.db, task)
+            if previous:
+                uid, status = previous
+                allowed = ('FAILED',) if retry else (*RESUMABLE, 'WAITING_USER')
+                if status not in allowed or not recovery.checkpoint(self.db, self.owner(key), uid):
+                    raise ValueError('检查点已失效或已被领取')
+                recovery.check_operations(self.db, uid, lambda name: policy_for(self.agent, name),
+                                          automatic=automatic)
+            elif retry:
+                raise ValueError('缺少失败执行记录')
+            started = self._start_record(run, background=background, retry=retry,
                                          previous=previous[0] if previous else None)
-        self.db.execute("""UPDATE runs SET (guard,last_turn)=(
-            SELECT guard,last_turn FROM runs p WHERE p.id=runs.resumed_from)
-            WHERE id=? AND resumed_from IS NOT NULL""", (run.id,))
+        self.db.execute('UPDATE runs SET ceiling_json=? WHERE id=?', (encode(stored), run.id))
         if self.agent.loop.workflow:
             self.db.execute("""UPDATE runs SET last_turn=(SELECT coalesce(max(rowid),0) FROM turns)
                                WHERE id=? AND last_turn IS NULL""", (run.id,))
@@ -390,7 +398,7 @@ class TaskManager:
         except asyncio.CancelledError:
             run.ended()
         except Exception as exc:
-            if self.db.execute('SELECT status FROM tasks WHERE id=?', (run.task,)).fetchone()[0] in LIVE:
+            if self.db.execute('SELECT status FROM runs WHERE id=?', (run.id,)).fetchone()[0] in LIVE:
                 run.ended(True)
             self.notify(key, f'{label} 任务异常：{exc}')
         finally:
@@ -415,7 +423,7 @@ class TaskManager:
         rows.sort(key=lambda row: row[1] not in LIVE)
         lines = []
         for task, status, phase, reason, held, *_ in rows:
-            if not background and status in ('COMPLETED', 'CANCELLED', 'FAILED') and lines:
+            if not background and status in ('COMPLETED', 'CANCELLED') and lines:
                 continue
             goal = self.db.execute(
                 'SELECT text FROM task_inputs WHERE task=? ORDER BY rowid LIMIT 1', (task,)
@@ -430,10 +438,14 @@ class TaskManager:
                     - self.db.execute('SELECT elapsed FROM task_runs WHERE id=?', (run.id,)).fetchone()[0],
                 )
             desc = '队列暂停' if held and status == 'PENDING' else reason or phase or ''
+            latest = recovery.latest(self.db, task)
+            attempt = f' · Run {latest[0]}' if latest else ''
             lines.append(
-                f'{task} {status} {desc} · {it} 轮 · 工具 {tools} 次 · '
+                f'{task} {status} {desc}{attempt} · {it} 轮 · 工具 {tools} 次 · '
                 f'Token {tokens}{"（不完整）" if incomplete else ""} · {elapsed:.1f}s · {goal[:60]}'
             )
+            if status == 'FAILED' and latest:
+                lines.append(f'  失败后可手动重试：/retry-run {latest[0]}')
             if status == 'WAITING_USER':
                 body, expires = self.db.execute('SELECT body,expires FROM task_questions WHERE code=?',
                                                 (reason,)).fetchone()
@@ -468,6 +480,8 @@ class TaskManager:
         for part in args:
             k, _, v = part.partition('=')
             extra[k] = int(v)
+        if target and self.db.execute('SELECT 1 FROM runs WHERE id=?', (target,)).fetchone():
+            return '继续执行 ' + self.continue_run(key, target, extra=extra)
         return '继续任务 ' + self.resume_task(key, target, extra, automatic)
 
     def resume_task(self, key, target, extra=None, automatic=False):
@@ -481,22 +495,52 @@ class TaskManager:
             if len(matches) != 1:
                 raise ValueError('没有可恢复的任务或有多个候选，请查看 /status 并指定任务 ID')
             task = matches[0][0]
+        expected = recovery.latest(self.db, task)
+        self._continue(key, task, expected, extra, automatic, background=bool(job))
+        return task
+
+    def _run_target(self, key, uid):
+        row = self.db.execute("""SELECT a.task,r.status,r.mode FROM runs r
+            JOIN task_runs a ON a.id=r.id WHERE r.id=? AND r.scope=? AND r.session=?
+            AND r.archived=0 AND r.parent_run_id IS NULL""", (uid, *self.owner(key))).fetchone()
+        if not row or recovery.latest(self.db, row[0]) != (uid, row[1]):
+            raise ValueError('本会话没有该执行或已有后续执行')
+        return row
+
+    def continue_run(self, key, uid, *, retry=False, extra=None):
+        task, status, mode = self._run_target(key, uid)
+        if status not in (('FAILED',) if retry else RESUMABLE):
+            raise ValueError('当前执行状态不允许此操作')
+        return self._continue(key, task, (uid, status), extra, False,
+                              background=mode == 'background', retry=retry)
+
+    def stop_run(self, key, uid, *, pause):
+        task, status, mode = self._run_target(key, uid)
+        run = self.jobs.get(task) if mode == 'background' else self.active.get(key)
+        if not pause and status in (*RESUMABLE, 'WAITING_USER', 'FAILED'):
+            with transaction(self.db, immediate=True):
+                self._run_target(key, uid)
+                if not recovery.checkpoint(self.db, self.owner(key), uid):
+                    raise ValueError('检查点已失效或已被领取')
+                self.session_runtime(key).withdraw(task)
+                self.db.execute("UPDATE tasks SET status='CANCELLED',reason='USER_STOP' WHERE id=?", (task,))
+            return
+        if status not in LIVE or not run or run.id != uid:
+            raise ValueError('只能控制本进程正在执行的 Run')
+        self.interrupt_task(key, task, pause=pause)
+
+    def _continue(self, key, task, expected, extra, automatic, *, background, retry=False):
         if not getattr(self.agent, 'team_factory', None) and self.db.execute(
             "SELECT 1 FROM delegations WHERE parent=? LIMIT 1", (task,)
         ).fetchone():
             raise ValueError('该任务包含子助手，请使用 --online --multi-agent 启动后再恢复。')
-        if key[0] == CLI and not automatic and not job:
+        if expected and not recovery.checkpoint(self.db, self.owner(key), expected[0]):
+            raise ValueError('检查点已失效或已被领取')
+        if expected and key[0] == CLI and not automatic and not background:
             from file_tools import reconcile
-            latest = self.db.execute('SELECT id FROM task_runs WHERE task=? ORDER BY rowid DESC LIMIT 1',
-                                     (task,)).fetchone()
-            if latest:
-                reconcile(self, latest[0])
-        for (name,) in self.db.execute("SELECT name FROM task_ops WHERE task=? AND state='UNKNOWN'", (task,)):
-            policy = policy_for(self.agent, name)
-            if policy.side_effect or not policy.safe_retry:
-                raise ValueError(f'{name} 结果未知，已阻止续跑。请先核验操作，再用新任务接续。')
-        self._start(key, task, extra, automatic, background=bool(job))
-        return task
+            reconcile(self, expected[0])
+        return self._start(key, task, extra, automatic, background=background,
+                           expected=expected, retry=retry)
 
     def recover_channel(self, key):
         recover(self.db, self.owner(key)[0], notify_interruption=self.remote)
@@ -570,6 +614,13 @@ class TaskManager:
             return self.agent.memory.command(key[1], command, arg)
         if command in ('/approvals', '/approve', '/deny', '/audit'):
             return approvals.control(self, key, command, arg)
+        if command == '/retry-run':
+            if key[0] != CLI or self.remote:
+                raise PermissionError('重试执行仅限本机')
+            return '重新执行 ' + self.continue_run(key, arg, retry=True)
+        if command in ('/pause', '/stop') and self.db.execute('SELECT 1 FROM runs WHERE id=?', (arg,)).fetchone():
+            self.stop_run(key, arg, pause=command == '/pause')
+            return '已提交执行控制请求。'
         if command == '/bg':
             return self.background(key, arg)
         if command == '/jobs':
@@ -692,7 +743,7 @@ class TaskManager:
             return count + self.db.execute(
                 """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
                 WHERE scope=? AND session=? AND kind!='archived' AND (id=? OR ? IS NULL) AND
-                ((status='PENDING' AND (?=0 OR kind='foreground')) OR (?=0 AND status IN ('PAUSED','INTERRUPTED','WAITING_USER')))""",
+                ((status='PENDING' AND (?=0 OR kind='foreground')) OR (?=0 AND status IN ('PAUSED','INTERRUPTED','WAITING_USER','FAILED')))""",
                 (*self.owner(key), task, task, int(pending_only), int(pending_only)),
             ).rowcount
 

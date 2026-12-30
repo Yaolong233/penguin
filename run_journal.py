@@ -7,9 +7,9 @@ import sqlite3
 # v15 snapshots carry the older attempts visible at upgrade, without guessing
 # which one was a retry. UNION bounds traversal even on a damaged cycle.
 HISTORY = """WITH RECURSIVE chain(id,previous,scope,session) AS (
-    SELECT id,resumed_from,scope,session FROM runs WHERE id=? AND archived=0
+    SELECT id,coalesce(resumed_from,retry_of),scope,session FROM runs WHERE id=? AND archived=0
     UNION
-    SELECT r.id,r.resumed_from,r.scope,r.session FROM runs r JOIN chain c
+    SELECT r.id,coalesce(r.resumed_from,r.retry_of),r.scope,r.session FROM runs r JOIN chain c
       ON r.id=c.previous AND r.scope=c.scope AND r.session=c.session WHERE r.archived=0
 ), history(id) AS (
     SELECT id FROM chain UNION

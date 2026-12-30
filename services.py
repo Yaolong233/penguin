@@ -124,6 +124,20 @@ class LocalService:
         self._manager.resume_task(self._key(session), task_id, extra)
         return self.task(session, task_id)
 
+    def pause_run(self, session, run_id):
+        self._manager.stop_run(self._key(session), run_id, pause=True)
+
+    def cancel_run(self, session, run_id):
+        self._manager.stop_run(self._key(session), run_id, pause=False)
+
+    def resume_run(self, session, run_id, *, extra=None):
+        self._require_online()
+        return self._manager.continue_run(self._key(session), run_id, extra=extra)
+
+    def retry_run(self, session, run_id, *, extra=None):
+        self._require_online()
+        return self._manager.continue_run(self._key(session), run_id, retry=True, extra=extra)
+
     def _states(self, key, task_id=None):
         manager = self._manager
         rows = manager.db.execute("""

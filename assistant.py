@@ -383,7 +383,7 @@ def welcome(agent, ws, servers, online):
         print('/attach 文件1 文件2 -- 问题（摘录将发给模型）')
     print('/links   /link   /unlink   /share   /shares   /unshare   /proposals   /adopt   /discard')
     print('/remind   /schedules   /inbox [跳过条数]')
-    print('/deliveries   /retry 回复ID')
+    print('/deliveries   /retry 回复ID（仅补发）   /retry-run 执行ID（重试失败的执行）')
     print('/trace 任务ID [--timing 或 --export]   /usage today   /capabilities [工具名]')
     if agent.loop.workflow:
         print('/plan [任务ID]   /answer 问题编号 回答   /change 问题编号 缩小范围')

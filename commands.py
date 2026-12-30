@@ -17,7 +17,7 @@ TASK_COMMANDS = {
     '/plan', '/answer', '/change',
     '/status',
     '/pause',
-    '/continue',
+    '/continue', '/retry-run',
     '/stop',
     '/cancel-agent',
     '/steer',
@@ -95,7 +95,7 @@ class LocalCommands:
             self.emit(self.manager.control(key, cmd, arg))
 
     def _task(self, key, cmd, arg):
-        requires_model = cmd in ('/answer', '/change', '/continue', '/steer', '/bg') or (
+        requires_model = cmd in ('/answer', '/change', '/continue', '/retry-run', '/steer', '/bg') or (
             cmd == '/queue' and arg not in ('', 'clear')
         )
         if requires_model and not self.online:

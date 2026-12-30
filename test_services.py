@@ -375,3 +375,84 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.manager.active)
         with self.assertRaises(ValueError):
             s.submit('main', 'stale', mode='steer', request_id='stale')
+
+    async def paused_run(self):
+        self.service.submit('main', 'pause me')
+        run = self.manager.active[self.key]
+        await asyncio.wait_for(self.started.wait(), 2)
+        self.service.pause_run('main', run.id)
+        await asyncio.wait_for(run.worker, 2)
+        return run.id
+
+    async def test_checkpoint_rollback_restore_and_stale_controls(self):
+        uid = await self.paused_run()
+        s = self.service
+        self.db.execute("""CREATE TEMP TRIGGER fail_link BEFORE INSERT ON task_runs
+                           BEGIN SELECT RAISE(ABORT,'fault'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            s.resume_run('main', uid)
+        self.assertFalse(self.manager.active)
+        self.assertEqual(self.db.execute('SELECT consumed_by FROM run_checkpoints').fetchone(), (None,))
+        self.db.execute('DROP TRIGGER fail_link')
+        new = s.resume_run('main', uid)
+        self.assertNotEqual(new, uid)
+        self.assertEqual(self.db.execute('SELECT consumed_by FROM run_checkpoints').fetchone(), (new,))
+        _, other = self.open()
+        for control in (other.resume_run, s.cancel_run, s.pause_run, s.retry_run):
+            with self.assertRaises(ValueError):
+                control('main', uid)
+        self.assertIsNone(self.manager.active[self.key].requested)
+        self.release.set()
+        await self.manager.active[self.key].worker
+        self.assertEqual([m['content'] for m in s.history('main')], ['pause me', 'done'])
+
+    async def test_abandon_checkpoint_keeps_original_pause_and_revokes_replay(self):
+        uid = await self.paused_run()
+        s = self.service
+        s.create_session('elsewhere')
+        with self.assertRaises(ValueError):
+            s.cancel_run('elsewhere', uid)
+        s.cancel_run('main', uid)
+        self.assertEqual(self.db.execute('SELECT revoked FROM run_checkpoints').fetchone(), (1,))
+        self.assertEqual(self.db.execute('SELECT status FROM runs').fetchone(), ('PAUSED',))
+        with self.assertRaises(ValueError):
+            s.resume_run('main', uid)
+        self.assertFalse(self.manager.active)
+
+    async def test_retry_failed_preparation_creates_one_new_run(self):
+        from unittest.mock import patch
+        s = self.service
+        with patch.object(self.manager.agent, 'build_context', side_effect=ValueError('fault')):
+            s.submit('main', 'try again')
+            first = self.manager.active[self.key]
+            await first.worker
+        self.assertEqual(self.db.execute('SELECT status FROM runs').fetchone(), ('FAILED',))
+        with self.assertRaises(ValueError):
+            s.resume_run('main', first.id)
+        self.release.set()
+        info = self.manager.control(self.key, '/retry-run', first.id)
+        second = self.manager.active[self.key]
+        self.assertIn(second.id, info)
+        await second.worker
+        self.assertEqual(self.db.execute('SELECT status,retry_of,resumed_from FROM runs ORDER BY rowid').fetchall(),
+                         [('FAILED', None, None), ('COMPLETED', first.id, None)])
+        self.assertEqual([m['content'] for m in s.history('main')], ['try again', 'done'])
+        with self.assertRaises(ValueError):
+            s.retry_run('main', first.id)
+
+    async def test_interrupted_execution_restores_guard_and_historical_boundary(self):
+        s = self.service
+        s.submit('main', 'work')
+        run = self.manager.active[self.key]
+        await asyncio.wait_for(self.started.wait(), 2)
+        with self.db:
+            self.db.execute("UPDATE runs SET last_turn=42,guard='{}' WHERE id=?", (run.id,))
+        run.interrupt('SYSTEM_SHUTDOWN')
+        await run.worker
+        with self.db:
+            self.db.execute('UPDATE runs SET last_turn=NULL,guard=NULL WHERE id=?', (run.id,))
+        new = s.resume_run('main', run.id)
+        self.assertEqual(self.db.execute('SELECT guard,last_turn FROM runs WHERE id=?', (new,)).fetchone(),
+                         ('{}', 42))
+        s.cancel_run('main', new)
+        await self.manager.active[self.key].worker
