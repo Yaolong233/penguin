@@ -242,7 +242,26 @@ class RunManager:
     def background(self, key, text):
         return '已启动后台执行 ' + self.start_background(key, text)
 
-    def start_background(self, key, text):
+    def start_local_run(self, key, text, *, background=False, on_claim=None):
+        """Claim a dedicated CLI run. A synchronous binding must commit before launch."""
+        if self.remote or key[0] != CLI:
+            raise PermissionError('仅限本地终端')
+        self._check_submission(text)
+        if background:
+            return self.start_background(key, text, on_claim=on_claim)
+        runtime = self.session_runtime(key)
+        with transaction(self.db, immediate=True):
+            runtime.check_owner()
+            if runtime.active or runtime.pending() or runtime.buffered():
+                raise ValueError('当前会话有前台执行或待处理输入，请稍后再试')
+            batch = runtime.enqueue([(uuid4().hex, time.time(), text)])
+            run = runtime.claim(batch)
+            if on_claim:
+                on_claim(run.id)
+        self._launch(run, False)
+        return run.id
+
+    def start_background(self, key, text, *, on_claim=None):
         governance.require_active(self.db)
         if not text.strip():
             raise ValueError('请用 /bg 任务内容')
@@ -252,6 +271,8 @@ class RunManager:
             self._claim(run, asdict(run.limits), False, background=True)
             self.session_runtime(key).write(run.timeline_id, [(uuid4().hex, time.time(), text)],
                                             'background', run.id)
+            if on_claim:
+                on_claim(run.id)
         self._launch(run, True)
         return run.id
 

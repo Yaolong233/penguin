@@ -167,6 +167,8 @@ class LocalCommands:
             show(ws.find_files(arg))
         elif cmd == '/read':
             show(ws.read_file(arg))
+        elif cmd in getattr(agent, 'local_commands', {}):
+            show(agent.local_commands[cmd](manager, key, self.online, arg.strip()))
         else:
             show('未知命令')
 

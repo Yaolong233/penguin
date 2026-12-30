@@ -1,0 +1,8 @@
+{
+  "id": "local.tasks",
+  "version": "1.0.0",
+  "api_major": 1,
+  "kind": "command",
+  "entry": "task_plugin:start",
+  "requested_capabilities": ["terminal.command"]
+}

@@ -385,6 +385,8 @@ def welcome(agent, ws, servers, online):
     print('/remind   /schedules   /inbox [跳过条数]')
     print('/deliveries   /retry 回复ID（仅补发）   /retry-run 执行ID（重试失败的执行）')
     print('/trace 任务ID [--timing 或 --export]   /usage today   /capabilities [工具名]')
+    if getattr(agent, 'local_commands', None):
+        print('本地插件命令 · ' + '   '.join(sorted(agent.local_commands)))
     if agent.loop.workflow:
         print('/plan [任务ID]   /answer 问题编号 回答   /change 问题编号 缩小范围')
     print('/status   /pause   /continue [ID]   /stop [ID|all]   /steer 内容   /queue [内容|clear|resume]')

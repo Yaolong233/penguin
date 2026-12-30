@@ -42,7 +42,7 @@ def read_manifest(path):
         caps = data.pop('requested_capabilities', [])
         suffix = data.pop('suffix', '')
         optional = data.pop('optional', False)
-        if data or type(optional) != bool or type(api) != int or kind not in ('parser', 'tool'):
+        if data or type(optional) != bool or type(api) != int or kind not in ('parser', 'tool', 'command'):
             raise ValueError
         if not re.fullmatch('[a-z][a-z0-9_.-]{0,63}', name) or not re.fullmatch(r'\d+\.\d+\.\d+', version):
             raise ValueError
@@ -66,6 +66,9 @@ def read_manifest(path):
             }:
                 raise ValueError
             if caps != ['attachment.read_selected']:
+                raise ValueError
+        elif kind == 'command':
+            if suffix or caps != ['terminal.command']:
                 raise ValueError
         elif suffix != '' or caps != []:
             raise ValueError
@@ -170,6 +173,7 @@ class Extensions:
     channel_factory: Callable | None = None
     tools: list = field(default_factory=list)
     parsers: dict = field(default_factory=dict)
+    commands: dict = field(default_factory=dict)
     active: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
 
@@ -189,11 +193,21 @@ class Extensions:
             namespace = {'__file__': str(item.file), '__name__': item.id}
             exec(compiled, namespace)
             with ExitStack() as local:
-                tools = local.enter_context(namespace[item.symbol]())
-                if not isinstance(tools, (list, tuple)) or not all(isinstance(t, Tool) for t in tools):
-                    raise ValueError('工具列表无效')
+                provided = local.enter_context(namespace[item.symbol]())
+                if item.kind == 'command':
+                    if not isinstance(provided, dict) or not provided or not all(
+                        isinstance(k, str) and re.fullmatch('/[a-z][a-z0-9_-]{0,31}', k) and callable(v)
+                        for k, v in provided.items()
+                    ):
+                        raise ValueError('终端命令无效')
+                    if self.commands.keys() & provided.keys():
+                        raise ValueError('插件命令重复')
+                    self.commands.update(provided)
+                else:
+                    if not isinstance(provided, (list, tuple)) or not all(isinstance(t, Tool) for t in provided):
+                        raise ValueError('工具列表无效')
+                    self.tools.extend(provided)
                 self.cleanup.callback(local.pop_all().close)
-                self.tools.extend(tools)
         self.active[item.id] = item.version
 
     def close(self):
@@ -202,6 +216,7 @@ class Extensions:
         self.active.clear()
         self.tools.clear()
         self.parsers.clear()
+        self.commands.clear()
         self.cleanup.close()
 
 

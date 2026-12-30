@@ -190,3 +190,33 @@ def background(db, owner, uid):
     if row is None:
         raise ValueError('本会话没有该后台执行')
     return row
+
+
+def root_timeline(db, owner, uid):
+    """Resolve a visible root Run in exactly one session."""
+    row = db.execute("""SELECT timeline_id FROM runs WHERE id=? AND scope=? AND session=?
+        AND parent_run_id IS NULL AND archived=0""", (uid, *owner)).fetchone()
+    if not row:
+        raise ValueError('请指定当前会话未归档的主执行 ID')
+    return row[0]
+
+
+@dataclass(frozen=True)
+class Attempt:
+    sequence: int
+    id: str
+    session: str
+    mode: str
+    status: str
+    latest: bool
+
+
+def timeline_history(db, scope, timeline):
+    """Return root attempts in execution order, excluding archived runs and content."""
+    rows = db.execute("""SELECT r.execution_seq,r.id,r.session,r.mode,coalesce(s.status,r.status),
+        h.run_id IS NOT NULL
+        FROM runs r LEFT JOIN run_heads_view h ON h.run_id=r.id
+        LEFT JOIN session_items s ON s.id=h.id
+        WHERE r.timeline_id=? AND r.scope=? AND r.archived=0 AND r.parent_run_id IS NULL
+        ORDER BY r.execution_seq""", (timeline, scope))
+    return [Attempt(*row[:-1], bool(row[-1])) for row in rows]

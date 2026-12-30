@@ -117,6 +117,7 @@ def build_agent(
     if bundle:
         bundle.bind(agent.loop.execute)
     agent.parsers = bundle.parsers if bundle else {}
+    agent.local_commands = bundle.commands if bundle else {}
     return agent
 
 
