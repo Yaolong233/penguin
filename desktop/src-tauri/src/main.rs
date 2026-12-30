@@ -1,0 +1,272 @@
+use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+
+type Reply = Result<Value, String>;
+const MAX_LINE: u64 = 4 * 1024 * 1024 + 1;
+
+struct Server {
+    child: Child,
+    input: ChildStdin,
+    replies: mpsc::Receiver<Value>,
+    events: Arc<Mutex<VecDeque<Value>>>,
+    next: u64,
+    disconnected: Arc<AtomicBool>,
+}
+
+impl Server {
+    fn spawn(app: &AppHandle) -> Result<Self, String> {
+        let runtime = app
+            .path()
+            .resource_dir()
+            .map_err(|e| e.to_string())?
+            .join("runtime");
+        let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let workspace = data.join("sample");
+        fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let sample = workspace.join("sample.md");
+        if !sample.exists() {
+            fs::write(sample, "# Penguin\nPENGUIN-42\n").map_err(|e| e.to_string())?;
+        }
+        let mut child = Command::new(runtime.join("bin/python3.11"))
+            .args(["-I", "-S", "-B"])
+            .arg(runtime.join("probe.py"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--database")
+            .arg(data.join("probe.sqlite3"))
+            .args(["--online", "--require-approval", "read_file"])
+            .env_clear()
+            .env("HOME", &data)
+            .current_dir(&data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Python 启动失败 · {e}"))?;
+        let pid = child.id();
+        let input = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let (tx, replies) = mpsc::sync_channel(2);
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let history = Arc::clone(&events);
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let lost = disconnected.clone();
+        let handle = app.clone();
+        thread::spawn(move || {
+            loop {
+                let mut line = Vec::new();
+                if reader
+                    .by_ref()
+                    .take(MAX_LINE)
+                    .read_until(b'\n', &mut line)
+                    .is_err()
+                    || !line.ends_with(b"\n")
+                {
+                    break;
+                }
+                let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+                    break;
+                };
+                if frame["method"] == "events.item" {
+                    let event = &frame["params"]["event"];
+                    {
+                        let mut log = history.lock().unwrap();
+                        if log.len() >= 64 {
+                            log.pop_front();
+                        }
+                        log.push_back(event.clone());
+                    }
+                    let _ = handle.emit_to("main", "progress", json!({"pid":pid,"event":event}));
+                } else if frame["method"] == "events.reset" {
+                    break;
+                } else if tx.send(frame).is_err() {
+                    break;
+                }
+            }
+            lost.store(true, Ordering::Release);
+            let _ = handle.emit_to("main", "offline", pid);
+        });
+        let mut server = Self {
+            child,
+            input,
+            replies,
+            events,
+            next: 0,
+            disconnected,
+        };
+        let version = server.call("initialize", json!({"protocol_version":1}))?;
+        if version["protocol_version"] != 1 {
+            return Err("协议版本不匹配".into());
+        }
+        let cursor = server.call("runtime.snapshot", json!({"session":"main"}))?["cursor"].clone();
+        server.call(
+            "events.subscribe",
+            json!({"session":"main","cursor":cursor}),
+        )?;
+        Ok(server)
+    }
+
+    // The host serializes calls. The reader continues processing events during each wait.
+    fn call(&mut self, method: &str, params: Value) -> Reply {
+        self.next += 1;
+        let request = json!({"jsonrpc":"2.0","method":method,"id":self.next,"params":params});
+        writeln!(self.input, "{request}").map_err(|_| "运行时连接中断")?;
+        let response = self
+            .replies
+            .recv_timeout(Duration::from_secs(7))
+            .map_err(|_| {
+                self.disconnected.store(true, Ordering::Release);
+                "运行时未响应"
+            })?;
+        if response["id"] != self.next || response["jsonrpc"] != "2.0" {
+            self.disconnected.store(true, Ordering::Release);
+            return Err("响应序号或协议错误".into());
+        }
+        if let Some(error) = response.get("error") {
+            return Err(format!("{} · {}", error["code"], error["message"]));
+        }
+        Ok(response["result"].clone())
+    }
+
+    fn inspect(&mut self) -> Reply {
+        let snap = self.call("runtime.snapshot", json!({"session":"main"}))?;
+        let messages = self.call("session.history", json!({"session":"main","limit":1}))?;
+        Ok(
+            json!({"pid":self.child.id(),"snapshot":snap,"messages":messages,
+                  "events":&*self.events.lock().unwrap()}),
+        )
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = writeln!(
+                self.input,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"shutdown","id":0})
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Default)]
+struct Host {
+    runtime: Mutex<Option<Server>>,
+}
+
+// No executable, filesystem path, arbitrary method or model configuration crosses this boundary.
+fn request(action: &str, mut params: Value) -> Result<(&'static str, Value), String> {
+    let method = match action {
+        "submit" => "task.submit",
+        "pause" => "task.pause",
+        "resume" => "task.resume",
+        "cancel" => "task.cancel",
+        "decide" => "approval.resolve",
+        "ack" => "delivery.ack",
+        _ => return Err("不支持的操作".into()),
+    };
+    if !params.is_object() || params.to_string().len() > 2048 {
+        return Err("参数无效".into());
+    }
+    params["session"] = json!("main");
+    if action == "submit" {
+        params["text"] = json!("读取 sample.md 并核对校验值");
+        params["mode"] = json!("queue");
+    }
+    Ok((method, params))
+}
+
+#[tauri::command]
+async fn probe(app: AppHandle, action: String, params: Value) -> Reply {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Host>();
+        let mut guard = state.runtime.lock().unwrap();
+        if action == "connect" {
+            if guard.as_mut().is_some_and(|s| {
+                s.disconnected.load(Ordering::Acquire) || !matches!(s.child.try_wait(), Ok(None))
+            }) {
+                guard.take();
+            }
+            if guard.is_none() {
+                *guard = Some(Server::spawn(&app)?);
+            }
+        }
+        let server = guard.as_mut().ok_or("未连接")?;
+        match action.as_str() {
+            "connect" | "inspect" => server.inspect(),
+            _ => {
+                let (method, body) = request(&action, params)?;
+                server.call(method, body)
+            }
+        }
+    })
+    .await
+    .map_err(|_| "宿主调用失败")?
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main(app)
+        }))
+        .manage(Host::default())
+        .invoke_handler(tauri::generate_handler![probe])
+        .on_window_event(|win, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = win.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("Penguin probe")
+        .run(|app, event| match event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                show_main(app);
+            }
+            RunEvent::Exit => {
+                app.state::<Host>().runtime.lock().unwrap().take();
+            }
+            _ => {}
+        });
+}
+
+#[test]
+fn bridge_limits() {
+    assert!(request("shutdown", json!({})).is_err());
+    assert!(request("submit", Value::Null).is_err());
+    let (_, body) = request("submit", json!({"session":"other","text":"replace"})).unwrap();
+    assert_eq!(body["session"], "main");
+    assert_eq!(body["mode"], "queue");
+    assert_ne!(body["text"], "replace");
+}

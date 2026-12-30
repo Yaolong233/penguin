@@ -29,7 +29,7 @@ class Output(asyncio.streams.FlowControlMixin):
         self.disconnected.set()
 
 
-async def serve(options, output):
+async def serve(options, output, *, model_factory=None):
     loop = asyncio.get_running_loop()
     disconnected = asyncio.Event()
     reader = asyncio.StreamReader(limit=MAX_FRAME)
@@ -60,7 +60,7 @@ async def serve(options, output):
         config = RuntimeConfig(profile=ModelProfile.configured(), reviewed=tuple(options.require_approval))
         sessions = SessionManager(options.database, ws)
         with closing(sessions.db):
-            agent = build_agent(sessions, ws, config, [], lambda _: None)
+            agent = build_agent(sessions, ws, config, [], lambda _: None, model_factory=model_factory)
             # Events signal pending approvals. Replies stay pending until delivery.ack.
             manager = TaskManager(agent, lambda *_: True, auto_deliver=False)
             service = LocalService(manager, online=options.online)
@@ -106,7 +106,7 @@ async def serve(options, output):
             outgoing.abort()
 
 
-def main():
+def main(*, model_factory=None):
     parser = argparse.ArgumentParser(description='Penguin local JSON-RPC server (stdio pipes)')
     parser.add_argument('--workspace', required=True)
     parser.add_argument('--database', type=Path, default=Path(__file__).resolve().with_name('.sessions.sqlite3'))
@@ -118,9 +118,9 @@ def main():
         os.dup2(sink.fileno(), 1)
         logging.disable(logging.CRITICAL)
         try:
-            if options.online:
+            if options.online and model_factory is None:
                 configuration()
-            asyncio.run(serve(options, output))
+            asyncio.run(serve(options, output, model_factory=model_factory))
         except Exception as exc:
             print(f'Penguin server stopped ({type(exc).__name__})', file=sys.stderr)
             return 1

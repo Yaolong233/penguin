@@ -700,3 +700,18 @@ printf '%s\n' \
 - 用快照的 `session` 和 `cursor` 调用 `events.subscribe`，按 `events.item` 的事件序号增量处理。收到 `events.reset` 或错误 `-32004` 时重新读取快照并订阅。用 `subscription_id` 取消订阅。
 - `task.submit` 必传 `session`、`text` 和唯一 `request_id`。可选 `mode` 为 `interrupt`（默认）、`steer` 或 `queue`。同工作区同会话重试须沿用原请求 ID 和内容，冲突返回 `-32003`。其他会话、任务控制、审批和投递写操作可传 `request_id`，成功结果仅在本连接内去重。
 - 用 `session.history` 读取已提交问答，确认收到对应回复后通过 `delivery.ack` 提交 `session` 和 `delivery_id`。退出时发送 `shutdown` 并等待进程结束。断开输入会中断活动任务，重连后先检查快照，再决定是否调用 `task.resume`。
+
+## macOS 桌面通信验证版
+
+`desktop/` 提供 Apple Silicon 上的 Tauri 2 验证窗口。它用离线脚本模型和真实 App Server 读取内置样例，数据保存在 `~/Library/Application Support/local.penguin.probe/`，不使用 CLI 会话或模型密钥。点击「运行验证」后可在审批时刷新页面或关闭窗口，从 Dock 重开。按 ⌘Q 退出宿主和 Python。
+
+构建需要 Xcode 命令行工具、Rust stable、Node.js 22.12+ 和可迁移的 macOS arm64 CPython 3.11（含 `bin/python3.11` 和相对路径加载的 `lib/libpython3.11.dylib`）。将下方示例路径替换为解释器安装根目录。
+
+```sh
+cd desktop
+npm ci
+PENGUIN_CPYTHON=/path/to/relocatable-python npm run desktop
+open "src-tauri/target/release/bundle/macos/Penguin Probe.app"
+```
+
+构建脚本会执行本机临时签名、校验和包内子进程测试。此包仅用于本地验证，尚未完成 Developer ID 签名和公证。

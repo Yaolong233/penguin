@@ -1,0 +1,77 @@
+// Exercise the staged or bundled interpreter without the user's Python or model configuration.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { resolve, join } from 'node:path'
+import { createInterface } from 'node:readline'
+
+const runtime = resolve(process.argv[2] || 'src-tauri/runtime')
+const home = mkdtempSync(join(tmpdir(), 'penguin-probe-'))
+writeFileSync(join(home, 'sample.md'), 'PENGUIN-42')
+const child = spawn(
+  join(runtime, 'bin/python3.11'),
+  [
+    '-I',
+    '-S',
+    '-B',
+    join(runtime, 'probe.py'),
+    '--workspace',
+    home,
+    '--database',
+    join(home, 'test.sqlite3'),
+    '--online',
+    '--require-approval',
+    'read_file',
+  ],
+  { cwd: home, env: { HOME: home }, stdio: ['pipe', 'pipe', 'inherit'] },
+)
+const timeout = setTimeout(() => child.kill(), 15000)
+const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+const events = []
+const exit = once(child, 'exit')
+let id = 0
+async function read() {
+  const line = await lines.next()
+  assert(!line.done, 'Python exited before completing the probe')
+  const frame = JSON.parse(line.value)
+  if (frame.method === 'events.item') events.push(frame.params.event)
+  return frame
+}
+async function call(method, params = {}) {
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n')
+  for (;;) {
+    const result = await read()
+    if (result.method) continue
+    assert.equal(result.id, id)
+    assert.equal(result.error, undefined)
+    return result.result
+  }
+}
+async function waitFor(kind, state) {
+  while (!events.some((e) => e.kind === kind && e.state === state)) await read()
+}
+try {
+  const session = 'main'
+  await call('initialize', { protocol_version: 1 })
+  const { cursor } = await call('runtime.snapshot', { session })
+  await call('events.subscribe', { session, cursor })
+  const { task_id } = await call('task.submit', { session, text: 'verify', request_id: 'one' })
+  await waitFor('approval', 'WAITING')
+  const { approval } = await call('runtime.snapshot', { session })
+  assert.equal(approval.task_id, task_id)
+  const { code, run_id } = approval
+  await call('approval.resolve', { session, task_id, code, run_id, allow: true })
+  await waitFor('delivery', 'PENDING')
+  assert.match((await call('session.history', { session })).at(-1).content, /PENGUIN-42/)
+  assert(await call('delivery.ack', { session, delivery_id: run_id }))
+  await waitFor('delivery', 'ACKED')
+  await call('shutdown')
+  assert.equal((await exit)[0], 0)
+  console.log('Bundled Python · read approved · result acknowledged · clean shutdown')
+} finally {
+  clearTimeout(timeout)
+  if (child.exitCode === null) child.kill()
+  rmSync(home, { recursive: true, force: true })
+}

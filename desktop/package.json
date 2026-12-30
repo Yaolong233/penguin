@@ -1,0 +1,22 @@
+{
+  "name": "penguin-probe",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tauri icon icon.svg -o src-tauri/icons && tsc --noEmit && vite build && node stage.mjs",
+    "desktop": "tauri build --bundles app && node sign-local.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "react": "^19",
+    "react-dom": "^19"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "typescript": "^5.9",
+    "vite": "^7"
+  }
+}
