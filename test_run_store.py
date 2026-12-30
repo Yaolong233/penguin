@@ -183,3 +183,36 @@ class RunStoreTests(unittest.TestCase):
                              {'a': 'UNKNOWN', 'b': 'CANCELLED', 'c': 'PENDING'})
             self.assertEqual(db.execute('SELECT decision FROM tool_decisions').fetchone(), ('CANCELLED',))
             self.assertEqual(set(db.execute('SELECT run_id FROM run_checkpoints')), {('pause',), ('shutdown',), ('crash',)})
+
+    def test_upgrade_background_history_and_delegations(self):
+        with closing(self.legacy()) as db, db:
+            db.executemany("""INSERT INTO tasks(id,scope,session,status,limits_json,updated,kind,answer)
+                VALUES(?,'local','main','COMPLETED','{}',1,?,?)""",
+                [('job', 'background', 'final'), ('work', 'foreground', 'summary')])
+            db.executemany("INSERT INTO task_runs(id,task,started,reason) VALUES(?,?,1,?)",
+                           [('first', 'job', 'USER_PAUSE'), ('last', 'job', 'NORMAL'),
+                            ('root', 'work', 'NORMAL')])
+            db.execute("""INSERT INTO delegations(id,parent,revision,op,spec,state,run,report)
+                VALUES('b','work',1,'op','{}','COMPLETED','root','report')""")
+            for migration in storage.MIGRATIONS[13:17]:
+                migration(db)
+            db.execute('PRAGMA user_version=17')
+        with closing(storage.open_database(self.path)) as db:
+            self.assertEqual(db.execute('SELECT run_id,context_id,answer FROM background_runs ORDER BY run_id')
+                             .fetchall(), [('first', 'job', None), ('last', 'job', 'final')])
+            self.assertEqual(db.execute('SELECT parent,report FROM delegations').fetchall(), [('root', 'report')])
+            self.assertFalse(db.execute('SELECT id FROM runs WHERE parent_run_id IS NOT NULL').fetchall())
+
+    def test_child_cannot_create_grandchild_or_claim_own_checkpoint(self):
+        with closing(storage.open_database(self.path)) as db, db:
+            def start(uid, **links):
+                run_store.start(db, OWNER, uid, started=1, mode='foreground', pid=2, limits={}, **links)
+
+            start('root')
+            start('child', parent_run_id='root')
+            with self.assertRaises(ValueError):
+                start('nested', parent_run_id='child')
+            db.execute("UPDATE runs SET status='INTERRUPTED' WHERE id='root'")
+            self.assertEqual(db.execute('SELECT run_id FROM run_checkpoints').fetchall(), [('root',)])
+            with self.assertRaises(ValueError):
+                start('bypass', resumed_from='child')

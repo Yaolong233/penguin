@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import dataclass
 import time
 
+import run_store
 from agent import LOCAL_USER
 from diagnostics import KINDS, PURPOSES, STATES, TOOLS
 from storage import transaction
@@ -124,6 +125,14 @@ class LocalService:
         self._manager.resume_task(self._key(session), task_id, extra)
         return self.task(session, task_id)
 
+    def start_background(self, session, text):
+        self._require_online()
+        return self._manager.start_background(self._key(session), text)
+
+    def background_result(self, session, run_id):
+        owner = self._manager.owner(self._key(session))
+        return run_store.background(self._manager.db, owner, run_id)
+
     def pause_run(self, session, run_id):
         self._manager.stop_run(self._key(session), run_id, pause=True)
 
@@ -151,7 +160,7 @@ class LocalService:
             GROUP BY t.id ORDER BY t.updated DESC,t.id
         """, (*manager.owner(key), task_id, task_id))
         for task, kind, status, phase, reason, held, run_id, tokens, incomplete, unknown in rows:
-            run = manager.jobs.get(task) if kind == 'background' else manager.active.get(key)
+            run = manager.jobs.get(run_id) if kind == 'background' else manager.active.get(key)
             owned = run is not None and run.id == run_id and run.task == task
             # WAITING_USER stores a question code in reason. Never serialize it here.
             yield TaskState(task, kind, status, phase, reason if reason in STATES else None,

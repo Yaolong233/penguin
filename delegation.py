@@ -1,5 +1,10 @@
 """One-level, read-only research branches. Only the root owns a conversation."""
 
+from dataclasses import asdict
+import time
+
+import run_store
+from run_journal import revision
 import diagnostics
 import governance
 import asyncio
@@ -12,7 +17,7 @@ from budget import ExecutionBudget, Limits, add_known
 from file_tools import load, digest
 from loop import AgentLoop
 from loop_guard import ToolPolicy
-from runtime import CURRENT_RUN, TOOL_ACCESS, encode, goal_revision
+from runtime import CURRENT_RUN, TOOL_ACCESS, encode
 from storage import transaction
 from tool_registry import Tool, ToolRegistry
 
@@ -121,7 +126,7 @@ class Team:
             return await governance.generate(self.loop, purpose, self.loop.model, messages, **options)
 
     def _revision(self):
-        return goal_revision(self.db, self.run.task)
+        return revision(self.db, self.run.id)
 
     def readable(self):
         registry = self.loop.execute
@@ -134,7 +139,7 @@ class Team:
             return '工具失败：不能委派读取该文件'
         version = digest(load(self.workspace.root, path).data) if path else ''
         spec = encode(dict(goal=goal.strip(), role=role, path=path, version=version))
-        parent = self.run.task
+        parent = self.run.id
         with transaction(self.db, immediate=True):
             governance.require_active(self.db, self.run.epoch)
             row = self.db.execute(
@@ -169,7 +174,7 @@ class Team:
         for uid, spec, state, report in self.db.execute(
             """SELECT id,spec,state,report FROM delegations
             WHERE parent=? AND revision=? ORDER BY rowid""",
-            (self.run.task, self.revision),
+            (self.run.id, self.revision),
         ):
             spec = json.loads(spec)
             item = dict(id=uid, role=spec['role'], state=state)
@@ -204,7 +209,7 @@ class Team:
             self.db.execute(
                 """UPDATE delegations SET state='SUPERSEDED'
                 WHERE parent=? AND revision=? AND state IN ('PENDING','RUNNING')""",
-                (self.run.task, self.revision),
+                (self.run.id, self.revision),
             )
 
     def pending(self):
@@ -235,7 +240,7 @@ class Team:
             changed = self.db.execute(
                 """UPDATE delegations SET state='CANCELLED'
                 WHERE parent=? AND revision=? AND id=? AND state IN ('PENDING','RUNNING')""",
-                (self.run.task, self.revision, uid),
+                (self.run.id, self.revision, uid),
             ).rowcount
         if not changed:
             return '工具失败：该分支不存在或已结束'
@@ -254,7 +259,7 @@ class Team:
         rows = self.db.execute(
             """SELECT id,spec FROM delegations WHERE parent=? AND revision=?
             AND state='PENDING' ORDER BY rowid""",
-            (self.run.task, self.revision),
+            (self.run.id, self.revision),
         ).fetchall()
         if child_id:
             rows.sort(key=lambda r: r[0] != child_id)
@@ -306,13 +311,19 @@ class Team:
         root = self.run.budget
         state = 'FAILED'
         report = None
+        child = uuid4().hex
+        started = time.monotonic()
         # Reserve a disjoint slice before generating, including while wait_agent returns early.
         with transaction(self.db):
             if not self.db.execute(
-                "UPDATE delegations SET state='RUNNING',run=? WHERE id=? AND state='PENDING'",
-                (self.run.id, uid),
+                "UPDATE delegations SET state='RUNNING',run=? WHERE id=? AND parent=? AND state='PENDING'",
+                (self.run.id, uid, self.run.id),
             ).rowcount:
                 return
+            run_store.start(self.db, self.run.manager.owner(self.run.key), child,
+                            mode='foreground', limits=asdict(limits), pid=os.getpid(),
+                            started=time.time(), parent_run_id=self.run.id, branch_id=uid)
+            self.db.execute("UPDATE runs SET phase='RESEARCH' WHERE id=?", (child,))
             root.iterations += limits.iterations
             root.tools += limits.tools
             root.usage.total += limits.tokens or 0
@@ -350,7 +361,14 @@ class Team:
                     WHERE id=? AND run=?""",
                     (state, report, local.models, charge, uid, self.run.id),
                 )
-            actual = self.db.execute('SELECT state FROM delegations WHERE id=?', (uid,)).fetchone()[0]
+                actual = self.db.execute('SELECT state FROM delegations WHERE id=?', (uid,)).fetchone()[0]
+                outcome = {'COMPLETED': 'COMPLETED', 'PENDING': 'INTERRUPTED',
+                           'CANCELLED': 'CANCELLED', 'SUPERSEDED': 'CANCELLED'}.get(actual, 'FAILED')
+                self.db.execute("""UPDATE runs SET status=?,reason=?,ended=?,pid=NULL,
+                    elapsed=?,iterations=?,calls=?,tools=?,tokens=?,incomplete=?
+                    WHERE id=? AND parent_run_id=? AND status='RUNNING'""",
+                    (outcome, actual, time.time(), time.monotonic()-started, local.iterations,
+                     local.models, local.tools, charge, int(local.usage.incomplete), child, self.run.id))
             self.run.observe('branch', actual)
 
     async def research(self, spec, budget):

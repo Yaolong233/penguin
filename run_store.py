@@ -28,6 +28,7 @@ class RunRecord:
     tokens: int
     incomplete: bool
     result_key: str | None
+    branch_id: str | None
 
 
 def get(db, owner, uid):
@@ -43,21 +44,29 @@ def get(db, owner, uid):
 
 
 def start(db, owner, uid, *, mode, limits, pid, started, resumed_from=None, retry_of=None,
-          parent_run_id=None):
+          parent_run_id=None, branch_id=None):
     """Caller owns the transaction. Links point to existing runs of the same owner."""
     if mode not in ('foreground', 'background'):
         raise ValueError('无效的执行方式')
+    if branch_id is not None and parent_run_id is None:
+        raise ValueError('委派分支缺少父执行')
+    if parent_run_id is not None and (resumed_from or retry_of):
+        raise ValueError('子执行不能独立恢复')
     for source, states in ((resumed_from, ('PAUSED', 'INTERRUPTED', 'WAITING_USER')),
                            (retry_of, ('FAILED',)), (parent_run_id, ('RUNNING',))):
         if source is not None:
             previous = get(db, owner, source)
-            if previous is None or previous.status not in states:
+            if previous is None or previous.parent_run_id is not None or previous.status not in states:
                 raise ValueError('无效的执行关联')
+    if parent_run_id and not db.execute(
+        "SELECT 1 FROM runs WHERE id=? AND archived=0 AND mode=?", (parent_run_id, mode)
+    ).fetchone():
+        raise ValueError('父执行已归档或模式不匹配')
     db.execute("""INSERT INTO runs(id,scope,session,mode,status,phase,started,pid,
-                  limits_json,resumed_from,retry_of,parent_run_id)
-                  VALUES(?,?,?,?,'RUNNING','PREPARING',?,?,?,?,?,?)""",
+                  limits_json,resumed_from,retry_of,parent_run_id,branch_id)
+                  VALUES(?,?,?,?,'RUNNING','PREPARING',?,?,?,?,?,?,?)""",
                (uid, *owner, mode, started, pid, json.dumps(limits), resumed_from,
-                retry_of, parent_run_id))
+                retry_of, parent_run_id, branch_id))
 
 
 def install(db):
@@ -128,3 +137,52 @@ def _bridge_v13(db):
         WHERE id=(SELECT id FROM task_runs WHERE task=NEW.id ORDER BY rowid DESC LIMIT 1)
           AND status IN ('RUNNING','PAUSING','CANCELLING');
         END""")
+
+
+def install_parallel(db):
+    """v18. A branch follows the current attempt. Each child retains its original parent."""
+    db.execute('ALTER TABLE runs ADD COLUMN branch_id TEXT')
+    db.execute('CREATE INDEX runs_children ON runs(parent_run_id,branch_id) WHERE parent_run_id IS NOT NULL')
+    db.execute("""CREATE TABLE background_runs(
+        run_id TEXT PRIMARY KEY REFERENCES runs(id), context_id TEXT NOT NULL, answer TEXT)""")
+    # v17 retained only the latest background answer, and keyed private history by batch.
+    db.execute("""INSERT INTO background_runs
+        SELECT r.id,a.task,CASE WHEN a.rowid=(SELECT max(rowid) FROM task_runs WHERE task=a.task)
+          THEN t.answer END FROM runs r JOIN task_runs a ON a.id=r.id JOIN tasks t ON t.id=a.task
+        WHERE r.mode='background' AND r.parent_run_id IS NULL""")
+    db.execute('DROP TRIGGER cancel_delegations')
+    db.execute("""UPDATE delegations SET parent=(SELECT id FROM task_runs
+        WHERE task=delegations.parent ORDER BY rowid DESC LIMIT 1)""")
+    db.execute("""CREATE TRIGGER inherit_branches AFTER INSERT ON runs
+        WHEN NEW.resumed_from IS NOT NULL OR NEW.retry_of IS NOT NULL BEGIN
+        UPDATE delegations SET parent=NEW.id WHERE parent=coalesce(NEW.resumed_from,NEW.retry_of);
+        END""")
+    db.execute("""CREATE TRIGGER abandon_branches AFTER UPDATE OF revoked ON run_checkpoints
+        WHEN NEW.revoked=1 BEGIN
+        UPDATE delegations SET state='CANCELLED' WHERE parent=NEW.run_id AND state IN ('RUNNING','PENDING');
+        END""")
+    db.execute("""CREATE TRIGGER close_branches AFTER UPDATE OF status ON runs
+        WHEN NEW.parent_run_id IS NULL AND NEW.status IN
+        ('COMPLETED','CANCELLED','INTERRUPTED','FAILED','PAUSED','WAITING_USER') BEGIN
+        UPDATE delegations SET state=CASE WHEN NEW.status IN ('COMPLETED','CANCELLED')
+            THEN 'CANCELLED' ELSE 'PENDING' END
+            WHERE parent=NEW.id AND state IN ('PENDING','RUNNING');
+        UPDATE runs SET status=CASE WHEN NEW.status IN ('COMPLETED','CANCELLED')
+            THEN 'CANCELLED' ELSE 'INTERRUPTED' END,ended=NEW.ended,pid=NULL,
+            incomplete=1,reason='PARENT_ENDED'
+            WHERE parent_run_id=NEW.id AND status='RUNNING';
+        END""")
+    # A child can only be re-dispatched by its parent, never directly resumed.
+    from recovery import install_checkpoint_trigger
+    db.execute('DROP TRIGGER save_run_checkpoint')
+    install_checkpoint_trigger(db)
+    db.execute("""UPDATE run_checkpoints SET revoked=1 WHERE run_id IN
+        (SELECT id FROM runs WHERE parent_run_id IS NOT NULL)""")
+
+
+def background(db, owner, uid):
+    row = db.execute("""SELECT r.status,b.answer FROM background_runs b JOIN runs r ON r.id=b.run_id
+        WHERE r.scope=? AND r.session=? AND r.id=? AND r.archived=0""", (*owner, uid)).fetchone()
+    if row is None:
+        raise ValueError('本会话没有该后台执行')
+    return row

@@ -484,9 +484,12 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         await self.m.jobs[task].worker
         self.assertIn('PAUSED', self.command('/jobs'))
         self.assertIn(self.key, self.m.active)
-        self.command('/continue', task)
-        self.command('/stop', task)
-        await self.m.jobs[task].worker
+        resumed = self.command('/continue', task).split()[-1]
+        self.assertNotEqual(task, resumed)
+        with self.assertRaises(ValueError):
+            self.command('/stop', task)
+        self.command('/stop', resumed)
+        await self.m.jobs[resumed].worker
         self.assertIn('CANCELLED', self.command('/jobs'))
         self.assertIn(self.key, self.m.active)
         self.command('/stop')
@@ -522,12 +525,15 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.m.jobs)
         self.assertIn('INTERRUPTED', self.command('/jobs'))
         self.wait.set()
-        self.command('/continue', task)
-        await self.m.jobs[task].worker
-        self.assertEqual(self.command('/result', task), '完成')
+        resumed = self.command('/continue', task).split()[-1]
+        await self.m.jobs[resumed].worker
+        self.assertIn('INTERRUPTED', self.command('/result', task))
+        self.assertEqual(self.command('/result', resumed), '完成')
+        self.assertEqual(self.db.execute('SELECT context_id FROM background_runs ORDER BY rowid').fetchall(),
+                         [(task,), (task,)])
         await self.m.close()
         self.open(self.busy)
-        self.assertEqual(self.command('/result', task), '完成')
+        self.assertEqual(self.command('/result', resumed), '完成')
 
     def second_manager(self):
         sessions = SessionManager(self.root / 'db', self.ws)

@@ -61,13 +61,6 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def goal_revision(db, task):
-    # Ordinary answers clarify the existing goal and retain its plans and reports.
-    return db.execute('''SELECT count(*) FROM task_inputs i WHERE i.task=?
-        AND NOT EXISTS (SELECT 1 FROM task_questions q WHERE q.task=i.task
-                        AND q.answer=i.id AND q.changed=0)''', (task,)).fetchone()[0]
-
-
 def usage(db, task):
     return db.execute(
         """SELECT coalesce(sum(iterations),0),coalesce(sum(tools),0),
@@ -402,6 +395,7 @@ class Run:
         # Caller may commit the final conversation row in this same transaction.
         self.update()
         recovery.settle(self.db, self.id, status, reason)
+        self.db.execute('UPDATE background_runs SET answer=? WHERE run_id=?', (answer, self.id))
         self.db.execute(
             """UPDATE tasks SET status=?,reason=?,pid=NULL,answer=?,updated=?
             WHERE id=?""",

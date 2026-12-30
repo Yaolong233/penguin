@@ -324,7 +324,12 @@ def _version_seventeen(db):
     install(db)
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen, _version_sixteen, _version_seventeen)
+def _version_eighteen(db):
+    from run_store import install_parallel
+    install_parallel(db)
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen, _version_sixteen, _version_seventeen, _version_eighteen)
 
 
 def open_database(path, *, events_changed=None):

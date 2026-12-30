@@ -99,13 +99,38 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             s.cancel('other', task)
         self.assertEqual(s.task('main', task).status, 'RUNNING')
 
+    async def test_background_result_is_owned_by_attempt(self):
+        s = self.service
+        uid = s.start_background('main', 'work')
+        await self.started.wait()
+        worker = self.manager.jobs[uid].worker
+        s.pause_run('main', uid)
+        await worker
+        resumed = s.resume_run('main', uid)
+        self.release.set()
+        await self.manager.jobs[resumed].worker
+        self.assertEqual(s.background_result('main', uid), ('PAUSED', None))
+        self.assertEqual(s.background_result('main', resumed), ('COMPLETED', 'done'))
+        s.create_session('other')
+        with self.assertRaises(ValueError):
+            s.background_result('other', resumed)
+
+    async def test_failed_background_start_is_atomic(self):
+        self.db.execute("""CREATE TEMP TRIGGER reject_job BEFORE INSERT ON task_runs
+                           BEGIN SELECT RAISE(ABORT, 'reject'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.service.start_background('main', 'work')
+        for table in ('inputs', 'runs', 'tasks', 'background_runs'):
+            self.assertIsNone(self.db.execute(f'SELECT 1 FROM {table}').fetchone())
+        self.assertFalse(self.manager.jobs)
+
     async def test_background_task_from_cli(self):
         self.manager.control(self.key, '/bg', 'work')
         job, = self.service.snapshot('main').tasks
         self.assertEqual(job.kind, 'background')
         record = run_store.get(self.db, self.manager.owner(self.key), job.run_id)
         self.assertEqual(record.mode, 'background')
-        worker = self.manager.jobs[job.task_id].worker
+        worker = self.manager.jobs[job.run_id].worker
         self.service.pause('main', job.task_id)
         await worker
         self.assertEqual(self.service.cancel('main', job.task_id).status, 'CANCELLED')

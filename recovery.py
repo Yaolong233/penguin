@@ -28,13 +28,7 @@ def install(db):
           AND NOT EXISTS (SELECT 1 FROM task_runs a JOIN tasks t ON t.id=a.task WHERE a.id=r.id
               AND (t.status IN ('CANCELLED','COMPLETED') OR EXISTS (
                   SELECT 1 FROM task_runs later WHERE later.task=a.task AND later.rowid>a.rowid)))""")
-    db.execute("""CREATE TRIGGER save_run_checkpoint AFTER UPDATE OF status ON runs
-        WHEN NEW.status IN ('PAUSED','INTERRUPTED','FAILED','WAITING_USER')
-          AND OLD.status!=NEW.status AND NEW.archived=0 BEGIN
-        INSERT INTO run_checkpoints(run_id,version,status,created,last_turn,guard,ceiling_json)
-        VALUES(NEW.id,NEW.version,NEW.status,coalesce(NEW.ended,NEW.started),NEW.last_turn,
-               NEW.guard,coalesce(NEW.ceiling_json,NEW.limits_json));
-        END""")
+    install_checkpoint_trigger(db)
     # Consume in the same statement as the successor insert, including for
     # callers outside TaskManager. A failed insert cannot spend a checkpoint.
     db.execute("""CREATE TRIGGER claim_run_checkpoint AFTER INSERT ON runs
@@ -61,6 +55,16 @@ def install(db):
         WHEN NEW.status='CANCELLED' BEGIN
         UPDATE run_checkpoints SET revoked=1 WHERE consumed_by IS NULL
           AND run_id IN (SELECT id FROM task_runs WHERE task=NEW.id);
+        END""")
+
+
+def install_checkpoint_trigger(db):
+    db.execute("""CREATE TRIGGER save_run_checkpoint AFTER UPDATE OF status ON runs
+        WHEN NEW.parent_run_id IS NULL AND NEW.status IN ('PAUSED','INTERRUPTED','FAILED','WAITING_USER')
+          AND OLD.status!=NEW.status AND NEW.archived=0 BEGIN
+        INSERT INTO run_checkpoints(run_id,version,status,created,last_turn,guard,ceiling_json)
+        VALUES(NEW.id,NEW.version,NEW.status,coalesce(NEW.ended,NEW.started),NEW.last_turn,
+               NEW.guard,coalesce(NEW.ceiling_json,NEW.limits_json));
         END""")
 
 
@@ -102,7 +106,7 @@ def settle(db, uid, status, reason, *, crash=False):
 
 def recover(db, scope, *, notify_interruption=False):
     """Only settle dead owners. Recheck the exact run after obtaining the SQLite write lock."""
-    rows = db.execute("""SELECT id,status,pid,reason FROM runs WHERE scope=? AND archived=0
+    rows = db.execute("""SELECT id,status,pid,reason FROM runs WHERE scope=? AND archived=0 AND parent_run_id IS NULL
                          AND status IN ('RUNNING','PAUSING','CANCELLING')""", (scope,)).fetchall()
     for uid, status, pid, reason in rows:
         if pid:
@@ -129,8 +133,6 @@ def recover(db, scope, *, notify_interruption=False):
                 continue
             task = row[0]
             db.execute("UPDATE tasks SET status=?,reason=?,pid=NULL WHERE id=?", (final, cause, task))
-            db.execute("""UPDATE delegations SET state=? WHERE parent=? AND state IN ('RUNNING','PENDING')""",
-                       ('CANCELLED' if final == 'CANCELLED' else 'PENDING', task))
             if notify_interruption and final == 'INTERRUPTED':
                 db.execute("""INSERT INTO deliveries(id,task,scope,session,body)
                     SELECT ?,id,scope,session,? FROM tasks WHERE id=?""",

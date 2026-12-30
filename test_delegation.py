@@ -123,6 +123,11 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows(), [('COMPLETED',)] * 3)
         self.assertEqual(self.peak, 2)
         self.assertEqual(len(self.parents), 2)
+        self.assertEqual(self.db.execute("""SELECT count(*),count(DISTINCT c.branch_id),sum(c.calls)
+            FROM runs c JOIN delegations d ON d.id=c.branch_id AND d.parent=c.parent_run_id
+            JOIN runs p ON p.id=c.parent_run_id WHERE c.status='COMPLETED'
+            AND p.scope=c.scope AND p.session=c.session AND p.parent_run_id IS NULL""").fetchone(), (3, 3, 6))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM task_runs").fetchone(), (1,))
         self.assertEqual(self.db.execute(
             "SELECT count(DISTINCT branch_id),count(*) FROM run_events WHERE kind='model' AND component='branch' AND state='MEASURED'"
         ).fetchone(), (3, 6))
@@ -220,6 +225,8 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.m.control(self.key, '/pause', '')
         await self.drain()
         self.assertEqual(self.rows()[:2], [('COMPLETED',), ('PENDING',)])
+        self.assertEqual(self.db.execute('SELECT count(*) FROM run_checkpoints').fetchone(), (1,))
+        old, = self.db.execute('SELECT run_id FROM run_checkpoints').fetchone()
         await self.m.close()
         self.db.close()
         self.open()
@@ -233,6 +240,25 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.db.execute('SELECT calls FROM delegations ORDER BY rowid LIMIT 1').fetchone(), (2,)
         )
+        new, = self.db.execute('SELECT id FROM runs WHERE resumed_from=?', (old,)).fetchone()
+        self.assertEqual(self.db.execute('SELECT DISTINCT parent FROM delegations').fetchall(), [(new,)])
+        self.assertEqual(self.db.execute('''SELECT parent_run_id,status FROM runs WHERE branch_id=(
+            SELECT id FROM delegations ORDER BY rowid LIMIT 1 OFFSET 1) ORDER BY rowid''').fetchall(),
+            [(old, 'INTERRUPTED'), (new, 'COMPLETED')])
+
+    async def test_cancel_saved_parent_revokes_unfinished_branches(self):
+        self.open()
+        self.stall = True
+        self.m.submit(self.key, 'question')
+        await asyncio.wait_for(self.started.wait(), 1)
+        parent = self.m.active[self.key].id
+        self.m.stop_run(self.key, parent, pause=True)
+        await self.drain()
+        self.assertIn(('PENDING',), self.rows())
+        self.m.stop_run(self.key, parent, pause=False)
+        self.assertNotIn(('PENDING',), self.rows())
+        with self.assertRaises(ValueError):
+            self.m.continue_run(self.key, parent)
 
     async def test_abort(self):
         self.open()
@@ -309,10 +335,13 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         with self.db:
             self.db.execute("UPDATE tasks SET status='RUNNING',pid=NULL")
             self.db.execute('UPDATE task_runs SET reason=NULL')
-            self.db.execute("UPDATE runs SET status='RUNNING',reason=NULL,ended=NULL")
+            self.db.execute('''UPDATE runs SET status='RUNNING',reason=NULL,ended=NULL,pid=NULL
+                WHERE parent_run_id IS NULL OR branch_id=(SELECT id FROM delegations WHERE rowid=2)''')
             self.db.execute("UPDATE delegations SET state='RUNNING',report=NULL WHERE rowid=2")
         recover(self.db, self.sessions.scope(CLI))
         self.assertEqual(self.rows(), [('COMPLETED',), ('PENDING',)])
+        self.assertEqual(self.db.execute('SELECT status FROM runs WHERE parent_run_id IS NOT NULL ORDER BY rowid')
+                         .fetchall(), [('COMPLETED',), ('INTERRUPTED',)])
         plain = make_agent(self.sessions, self.ws, self.model, trace=lambda _: None)
         manager = TaskManager(plain, lambda *_: None)
         with self.assertRaisesRegex(ValueError, 'multi-agent'):

@@ -159,12 +159,12 @@ def observe(db, *, retire=False, events_changed=None):
         watch(
             'delegations',
             'branch',
-            'NEW.parent',
+            '(SELECT task FROM task_runs WHERE id=NEW.parent)',
             'NEW.state',
             column=col,
             branch_id='NEW.id',
             op_id='NEW.op',
-            run_id='coalesce(NEW.run,(SELECT run_id FROM operations WHERE id=NEW.op))',
+            run_id='NEW.parent',
         )
     watch('tasks', 'phase', 'NEW.id', 'NEW.phase', column='phase', run_id=latest)
     watch('task_runs', 'run', 'NEW.task', "'RUNNING'", run_id='NEW.id')

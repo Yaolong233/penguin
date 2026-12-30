@@ -92,7 +92,7 @@ class TaskManager:
             body = result if isinstance(result, str) else result.text
         else:
             background = run.context_key != run.key
-            label = f'[{run.key[1]} · {"后台 " if background else ""}{run.task}]'
+            label = f'[{run.key[1]} · {"后台 " + run.id if background else run.task}]'
             body = f'{label} {self._result_message(run, result.text, result.stop_reason, background)}'
         self.outbox.stage(run, body)
 
@@ -137,10 +137,6 @@ class TaskManager:
 
     def _check_owner(self, key):
         self.session_runtime(key).check_owner()
-
-    def _enqueue(self, key, parts, held=False, kind='foreground'):
-        with transaction(self.db):
-            return self._insert(key, parts, held, kind)
 
     def _insert(self, key, parts, held, kind='foreground'):
         if kind == 'foreground':
@@ -260,13 +256,26 @@ class TaskManager:
             raise ValueError('后台任务入口已关闭或并发已满，请稍后再试。')
 
     def background(self, key, text):
+        return '已启动后台执行 ' + self.start_background(key, text)
+
+    def start_background(self, key, text):
         governance.require_active(self.db)
         if not text.strip():
             raise ValueError('请用 /bg 任务内容')
         self._check_slot()
-        task = self._enqueue(key, [(uuid4().hex, time.time(), text)], kind='background')
-        self._start(key, task, background=True)
-        return '已启动后台任务 ' + task
+        with transaction(self.db, immediate=True):
+            run = Run(self, key, uuid4().hex[:12], self.agent.loop.limits)
+            started = self._start_record(run, background=True)
+            self._legacy_row(key, run.task, False, 'background')
+            self.session_runtime(key).write(run.task, [(uuid4().hex, time.time(), text)],
+                                            'background', run.id)
+            self._claim(run, asdict(run.limits), False, background=True, started=started)
+        self._launch(run, True)
+        return run.id
+
+    def _background_worker(self, task):
+        latest = recovery.latest(self.db, task)
+        return self.jobs.get(latest[0]) if latest else None
 
     def _job(self, key, task):
         return self.db.execute(
@@ -280,9 +289,6 @@ class TaskManager:
             raise ValueError('本会话已有前台任务')
         if background:
             self._check_slot()
-            # Control and notifications stay with the owner. Model history is private to the job.
-            source = MessageSource('background', key[0].user_id, task)
-            context_key = self.key(source)
         with transaction(self.db, immediate=True):
             if not background:
                 self._check_owner(key)
@@ -290,8 +296,6 @@ class TaskManager:
                 raise ValueError('执行已变化，请刷新状态')
             limits, stored = remaining(self.db, task, extra)
             run = Run(self, key, task, limits)
-            if background:
-                run.context_key = context_key
             self._claim(run, stored, automatic, background=background, retry=retry)
         self._launch(run, background)
         return run.id
@@ -306,6 +310,19 @@ class TaskManager:
         self.db.execute("""UPDATE inputs SET run_id=? WHERE batch_id=? AND run_id IS NULL
                            AND mode IS NOT NULL AND scope=? AND session=?""",
                         (run.id, run.task, *owner))
+        if background:
+            # Only explicit continuations inherit a private conversation.
+            context = run.id
+            if previous:
+                context, = self.db.execute('SELECT context_id FROM background_runs WHERE run_id=?',
+                                           (previous,)).fetchone()
+            elif self._job(run.key, run.task):  # pre-v18 queued item
+                context = run.task
+            self.db.execute('INSERT INTO background_runs(run_id,context_id) VALUES(?,?)', (run.id, context))
+            source = MessageSource('background', run.key[0].user_id, context)
+            self.db.execute("INSERT OR IGNORE INTO sessions(scope,name,active) VALUES(?,'main',1)",
+                            (self.sessions.scope(source),))
+            run.context_key = source, 'main'
         return started
 
     def _claim(self, run, stored, automatic, *, background=False, started=None, retry=False):
@@ -342,7 +359,7 @@ class TaskManager:
     def _launch(self, run, background):
         task, key = run.task, run.key
         if background:
-            self.jobs[task] = run
+            self.jobs[run.id] = run
         else:
             self.session_runtime(key).activate(run)
         run.worker = asyncio.create_task(self._drive(run))
@@ -360,11 +377,11 @@ class TaskManager:
                 message += '\n任务中断，可用 /status 检查进度。'
         if background:
             if run.requested == 'USER_PAUSE':
-                message = f'已暂停，可用 /continue {run.task} 恢复。'
+                message = f'已暂停，可用 /continue {run.id} 恢复。'
             elif stop_reason == 'completed':
-                message = f'已完成，用 /result {run.task} 查看结果。'
+                message = f'已完成，用 /result {run.id} 查看结果。'
             elif not run.requested:
-                message = f'任务未完成，用 /status {run.task} 检查进度。'
+                message = f'任务未完成，用 /status {run.id} 检查进度。'
         return message
 
     async def _watch_stop(self, run):
@@ -378,8 +395,8 @@ class TaskManager:
 
     async def _drive(self, run):
         key = run.key
-        background = run.task in self.jobs
-        label = f'[{key[1]} · {"后台 " if background else ""}{run.task}]'
+        background = run.id in self.jobs
+        label = f'[{key[1]} · {"后台 " + run.id if background else run.task}]'
         run.worker_started = True
         token = CURRENT_RUN.set(run)
         monitor = asyncio.create_task(self._watch_stop(run))
@@ -410,7 +427,7 @@ class TaskManager:
                 await asyncio.gather(run.timer, return_exceptions=True)
             await run.close_children()
             if background:
-                del self.jobs[run.task]
+                del self.jobs[run.id]
             else:
                 self.session_runtime(key).release(run)
 
@@ -429,7 +446,7 @@ class TaskManager:
                 'SELECT text FROM task_inputs WHERE task=? ORDER BY rowid LIMIT 1', (task,)
             ).fetchone()[0]
             it, tools, tokens, elapsed, incomplete = usage(self.db, task)
-            run = self.jobs.get(task) if background else self.active.get(key)
+            run = self._background_worker(task) if background else self.active.get(key)
             if run and task == run.task:
                 elapsed += max(
                     0,
@@ -439,9 +456,10 @@ class TaskManager:
                 )
             desc = '队列暂停' if held and status == 'PENDING' else reason or phase or ''
             latest = recovery.latest(self.db, task)
-            attempt = f' · Run {latest[0]}' if latest else ''
+            display = latest[0] if background and latest else task
+            attempt = f' · Run {latest[0]}' if latest and not background else ''
             lines.append(
-                f'{task} {status} {desc}{attempt} · {it} 轮 · 工具 {tools} 次 · '
+                f'{display} {status} {desc}{attempt} · {it} 轮 · 工具 {tools} 次 · '
                 f'Token {tokens}{"（不完整）" if incomplete else ""} · {elapsed:.1f}s · {goal[:60]}'
             )
             if status == 'FAILED' and latest:
@@ -451,7 +469,8 @@ class TaskManager:
                                                 (reason,)).fetchone()
                 lines.append(body + ('（已过期）' if expires <= time.time() else ''))
             for uid, state, calls, spent in self.db.execute(
-                'SELECT id,state,calls,tokens FROM delegations WHERE parent=? ORDER BY rowid', (task,)
+                'SELECT id,state,calls,tokens FROM delegations WHERE parent=? ORDER BY rowid',
+                (latest[0] if latest else None,)
             ):
                 lines.append(f'  子助手 {uid} {state} · 模型 {calls} 次 · Token {spent}')
             if target:
@@ -516,7 +535,7 @@ class TaskManager:
 
     def stop_run(self, key, uid, *, pause):
         task, status, mode = self._run_target(key, uid)
-        run = self.jobs.get(task) if mode == 'background' else self.active.get(key)
+        run = self._background_worker(task) if mode == 'background' else self.active.get(key)
         if not pause and status in (*RESUMABLE, 'WAITING_USER', 'FAILED'):
             with transaction(self.db, immediate=True):
                 self._run_target(key, uid)
@@ -531,7 +550,7 @@ class TaskManager:
 
     def _continue(self, key, task, expected, extra, automatic, *, background, retry=False):
         if not getattr(self.agent, 'team_factory', None) and self.db.execute(
-            "SELECT 1 FROM delegations WHERE parent=? LIMIT 1", (task,)
+            "SELECT 1 FROM delegations WHERE parent=? LIMIT 1", (expected[0] if expected else None,)
         ).fetchone():
             raise ValueError('该任务包含子助手，请使用 --online --multi-agent 启动后再恢复。')
         if expected and not recovery.checkpoint(self.db, self.owner(key), expected[0]):
@@ -556,7 +575,8 @@ class TaskManager:
         recover(self.db, self.owner(key)[0])
         if not self.hold(key, True, startup=True):
             return '本会话正由其他终端执行，未改变任务队列。'
-        jobs = [r[0] for r in self.rows(key, 'background') if r[1] in (*RESUMABLE, 'PENDING')]
+        jobs = [(recovery.latest(self.db, r[0]) or r)[0] for r in self.rows(key, 'background')
+                if r[1] in (*RESUMABLE, 'PENDING')]
         if jobs:
             self.notify(key, '后台任务未自动恢复：' + '、'.join(jobs) + '。用 /continue ID 继续。')
         rows = self.rows(key)
@@ -594,6 +614,14 @@ class TaskManager:
 
     def control(self, key, command, arg=''):
         arg = arg.strip()
+        if command in ('/status', '/result', '/trace', '/audit', '/plan') and arg:
+            target, sep, options = arg.partition(' ') if command == '/trace' else (arg, '', '')
+            record = run_store.get(self.db, self.owner(key), target)
+            if record and record.mode == 'background' and record.parent_run_id is None:
+                if command == '/result':
+                    return self._job_control(key, command, arg, run_store.background(self.db, self.owner(key), arg))
+                batch, _, _ = self._run_target(key, target)
+                arg = batch + sep + options
         if command in ('/trace', '/usage', '/capabilities'):
             if key[0] != CLI or self.remote:
                 raise PermissionError('诊断仅限本机终端')
@@ -697,7 +725,7 @@ class TaskManager:
         self._interrupt(key, pause, task, self.active.get(key))
 
     def _interrupt_job(self, key, arg, pause):
-        worker = self.jobs.get(arg)
+        worker = self._background_worker(arg)
         if worker:
             worker.interrupt('USER_PAUSE' if pause else 'USER_STOP')
             return True
