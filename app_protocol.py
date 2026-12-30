@@ -1,6 +1,6 @@
 """Penguin local JSON-RPC v1. Methods require named parameters and a response ID.
 
-task.submit uses durable per-session request IDs. Other mutations can opt into
+input.submit and task.submit use durable per-session request IDs. Other mutations can opt into
 connection-local replay with request_id. Notifications never authorize mutations.
 """
 import asyncio
@@ -19,7 +19,8 @@ MAX_RESULT = 4 * MAX_FRAME
 MAX_SUBSCRIPTIONS = 16
 MAX_RECEIPTS = 4096
 MUTATIONS = {'session.create', 'session.switch', 'task.pause', 'task.resume', 'task.cancel',
-             'approval.resolve', 'delivery.ack'}
+             'approval.resolve', 'delivery.ack', 'input.withdraw', 'run.pause', 'run.resume',
+             'run.cancel', 'run.retry', 'run.decide', 'run.background'}
 # Required and optional fields. No attribute lookup from untrusted method names.
 METHODS = {
     'initialize': ('protocol_version', ''),
@@ -30,6 +31,16 @@ METHODS = {
     'session.create': ('', 'name'),
     'session.switch': ('session', ''),
     'session.history': ('session', 'limit'),
+    'input.submit': ('session text request_id', 'mode'),
+    'input.withdraw': ('session input_id', ''),
+    'run.get': ('session run_id', ''),
+    'run.pause': ('session run_id', ''),
+    'run.resume': ('session run_id', ''),
+    'run.cancel': ('session run_id', ''),
+    'run.retry': ('session run_id', ''),
+    'run.decide': ('session run_id code allow', ''),
+    'run.background': ('session text', ''),
+    'run.result': ('session run_id', ''),
     'task.submit': ('session text request_id', 'mode'),
     'task.get': ('session task_id', ''),
     'task.pause': ('session task_id', ''),
@@ -102,6 +113,7 @@ class Protocol:
         self.ready = self.stopping = False
         self.subscriptions = {}
         self.receipts = {}
+        self.observed = {}  # v1 batch handles are valid only for the observed attempt
 
     async def close(self):
         self.stopping = True
@@ -157,10 +169,48 @@ class Protocol:
             if worker:
                 worker.cancel()
             return bool(worker)
+        if method == 'runtime.snapshot':
+            snap = s.snapshot(**p)
+            for item in snap.tasks:
+                self.observed[snap.session, item.task_id] = item.run_id
+            return snap
+        if method == 'task.submit':
+            receipt = s.submit(**p)
+            # Replaying an old input must never authorize a successor Run.
+            _, original = s.input_binding(p['session'], p['request_id'])
+            self.observed.setdefault((p['session'], receipt.task_id), original)
+            return receipt
+        if method.startswith('task.'):
+            key = p['session'], p['task_id']
+            item = s.task(*key)
+            if method != 'task.get':
+                if key not in self.observed or self.observed[key] != item.run_id:
+                    raise SnapshotRequired
+                if item.run_id:
+                    control = {'task.pause': s.pause_run, 'task.resume': s.resume_run,
+                               'task.cancel': s.cancel_run}[method]
+                    control(key[0], item.run_id)
+                elif method == 'task.cancel':
+                    s.withdraw_batch(*key)
+                else:
+                    raise SnapshotRequired
+                item = s.task(*key)
+            self.observed[key] = item.run_id
+            return item
+        if method in ('run.pause', 'run.cancel', 'run.resume', 'run.retry'):
+            control = {'run.pause': s.pause_run, 'run.cancel': s.cancel_run,
+                       'run.resume': s.resume_run, 'run.retry': s.retry_run}[method]
+            uid = control(**p)
+            return s.run(p['session'], uid or p['run_id'])
+        if method == 'run.background':
+            return s.run(p['session'], s.start_background(**p))
+        if method == 'run.result':
+            status, answer = s.background_result(**p)
+            return dict(status=status, answer=answer)
         operations = {
-            'runtime.snapshot': s.snapshot, 'session.create': s.create_session,
-            'session.history': s.history, 'task.submit': s.submit, 'task.get': s.task,
-            'task.pause': s.pause, 'task.resume': s.resume, 'task.cancel': s.cancel,
+            'session.create': s.create_session, 'session.history': s.history,
+            'input.submit': s.submit_input, 'input.withdraw': s.withdraw_input,
+            'run.get': s.run, 'run.decide': s.decide,
             'approval.pending': s.pending_approval, 'approval.resolve': s.resolve_approval,
             'delivery.ack': s.acknowledge,
         }

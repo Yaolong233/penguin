@@ -329,7 +329,35 @@ def _version_eighteen(db):
     install_parallel(db)
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen, _version_sixteen, _version_seventeen, _version_eighteen)
+def _version_nineteen(db):
+    # Timeline groups attempts for legacy readers. Ownership always comes from the Run.
+    db.execute('DROP TRIGGER sync_run_metrics')
+    db.execute("""CREATE TRIGGER project_run_metrics
+        AFTER UPDATE OF elapsed,iterations,calls,tools,tokens,incomplete,result_key ON runs
+        WHEN NEW.parent_run_id IS NULL BEGIN
+        UPDATE task_runs SET elapsed=NEW.elapsed,iterations=NEW.iterations,calls=NEW.calls,
+            tools=NEW.tools,tokens=NEW.tokens,incomplete=NEW.incomplete,result_key=NEW.result_key
+            WHERE id=NEW.id;
+        END""")
+    # Accept late v1 totals only where no request ledger exists.
+    db.execute("""CREATE TRIGGER legacy_token_adjustment AFTER UPDATE OF tokens ON task_runs
+        WHEN NEW.tokens IS NOT (SELECT tokens FROM runs WHERE id=NEW.id)
+        AND NOT EXISTS (SELECT 1 FROM budget_holds WHERE run_id=NEW.id) BEGIN
+        UPDATE runs SET tokens=NEW.tokens WHERE id=NEW.id;
+        END""")
+    db.execute('ALTER TABLE runs ADD COLUMN timeline_id TEXT')
+    db.execute("""UPDATE runs SET timeline_id=coalesce(
+        (SELECT task FROM task_runs WHERE id=runs.id),id)""")
+    db.execute("""UPDATE runs SET timeline_id=(SELECT p.timeline_id FROM runs p WHERE p.id=runs.parent_run_id)
+        WHERE parent_run_id IS NOT NULL""")
+    db.execute('CREATE INDEX runs_timeline ON runs(timeline_id)')
+    db.execute('CREATE INDEX events_run ON run_events(run_id,seq)')
+    db.execute('ALTER TABLE budget_holds ADD COLUMN actor_run_id TEXT')
+    db.execute("UPDATE budget_holds SET actor_run_id=run_id WHERE purpose!='branch'")
+    db.execute('CREATE INDEX holds_actor ON budget_holds(actor_run_id)')
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen, _version_sixteen, _version_seventeen, _version_eighteen, _version_nineteen)
 
 
 def open_database(path, *, events_changed=None):

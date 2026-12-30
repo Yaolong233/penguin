@@ -39,12 +39,32 @@ class PendingApproval:
 
 
 @dataclass(frozen=True)
+class RunState:
+    run_id: str
+    mode: str
+    status: str
+    phase: str | None
+    reason: str | None
+    parent_run_id: str | None
+    branch_id: str | None
+    resumed_from: str | None
+    retry_of: str | None
+    calls: int
+    tokens: int
+    incomplete: bool
+    owned_here: bool
+
+
+@dataclass(frozen=True)
 class Snapshot:
     session: str
     cursor: int
     tasks: tuple[TaskState, ...]
     approval: PendingApproval | None
     pending_deliveries: tuple[str, ...] = ()
+    foreground: RunState | None = None
+    runs: tuple[RunState, ...] = ()
+    pending_inputs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,6 +129,60 @@ class LocalService:
     def submit(self, session, text, *, mode='interrupt', request_id=None) -> Submission:
         self._require_online()
         return self._manager.submit_local(self._key(session), text, mode, request_id)
+
+    def submit_input(self, session, text, request_id, mode='interrupt'):
+        admission = self.submit(session, text, mode=mode, request_id=request_id)
+        uid, run = self.input_binding(session, request_id)
+        return dict(input_id=uid, action=admission.action, run_id=run)
+
+    def input_binding(self, session, request_id):
+        owner = self._manager.owner(self._key(session))
+        return self._manager.db.execute("""SELECT i.id,i.run_id FROM local_submissions s
+            JOIN inputs i ON i.id=s.input_id WHERE s.scope=? AND s.session=? AND s.request_id=?""",
+            (*owner, request_id)).fetchone()
+
+    def withdraw_batch(self, session, task_id):
+        runtime = self._manager.session_runtime(self._key(session))
+        with transaction(self._manager.db, immediate=True):
+            if not runtime.withdraw(task_id):
+                raise SnapshotRequired('输入已被领取或撤回')
+
+    def withdraw_input(self, session, input_id):
+        key = self._key(session)
+        db = self._manager.db
+        with transaction(db, immediate=True):
+            row = db.execute("""SELECT batch_id FROM inputs WHERE id=? AND scope=? AND session=?
+                                AND run_id IS NULL""", (input_id, *self._manager.owner(key))).fetchone()
+            if not row or not self._manager.session_runtime(key).withdraw(row[0]):
+                raise ValueError('输入已被领取或撤回')
+        return True
+
+    def _runs(self, key, uid=None, *, foreground=False):
+        manager = self._manager
+        sql = """SELECT r.id,r.mode,CASE WHEN c.revoked=1 THEN 'CANCELLED' ELSE r.status END,
+            r.phase,r.reason,r.parent_run_id,r.branch_id,r.resumed_from,r.retry_of,
+            r.calls,r.tokens,r.incomplete
+            FROM runs r LEFT JOIN run_checkpoints c ON c.run_id=r.id
+            WHERE r.scope=? AND r.session=? AND r.archived=0"""
+        args = manager.owner(key)
+        if uid is not None:
+            sql += ' AND r.id=?'
+            args += (uid,)
+        if foreground:
+            sql += " AND r.mode='foreground' AND r.parent_run_id IS NULL"
+        sql += """ ORDER BY r.status IN ('RUNNING','PAUSING','CANCELLING') DESC,
+                   r.rowid DESC LIMIT ?"""
+        for row in manager.db.execute(sql, (*args, 1 if foreground else 100)):
+            worker = manager.jobs.get(row[0]) if row[1] == 'background' else manager.active.get(key)
+            owned = worker is not None and worker.id == (row[5] or row[0])
+            safe = [v if v in STATES else None for v in row[3:5]]
+            yield RunState(*row[:3], *safe, *row[5:-1], bool(row[-1]), owned)
+
+    def run(self, session, run_id):
+        record = next(self._runs(self._key(session), run_id), None)
+        if record is None:
+            raise ValueError('本会话没有该执行')
+        return record
 
     def pause(self, session, task_id):
         self._manager.interrupt_task(self._key(session), task_id, pause=True)
@@ -184,6 +258,12 @@ class LocalService:
                 return PendingApproval(run.task, run.id, review.code, review.preview, remaining)
         return None
 
+    def decide(self, session, run_id, code, allow):
+        run = self._manager.active.get(self._key(session))
+        if not run or run.id != run_id:
+            raise ValueError('审批对应的执行已失效')
+        self.resolve_approval(session, run.task, run_id, code, allow=allow)
+
     def resolve_approval(self, session, task_id, run_id, code, *, allow):
         run = self._manager.active.get(self._key(session))
         if (type(allow) is not bool or not run or run.requested or not run.review
@@ -200,8 +280,13 @@ class LocalService:
         key = self._key(session)
         with transaction(self._manager.db):
             pending = self._manager.outbox.outstanding(self._manager.owner(key))
+            inputs = self._manager.db.execute("""SELECT i.id FROM inputs i
+                JOIN input_queue q ON q.id=i.batch_id WHERE q.scope=? AND q.session=?
+                AND q.status='PENDING' ORDER BY i.rowid""", self._manager.owner(key))
             return Snapshot(session, self._cursor(), tuple(self._states(key)),
-                            self.pending_approval(session), tuple(row[0] for row in pending))
+                            self.pending_approval(session), tuple(row[0] for row in pending),
+                            next(self._runs(key, foreground=True), None), tuple(self._runs(key)),
+                            tuple(row[0] for row in inputs))
 
     def events_after(self, session, cursor):
         """Read one bounded page. Return its next cursor even if all events were filtered."""
@@ -216,10 +301,13 @@ class LocalService:
             rows = db.execute("""
                 SELECT e.seq,e.root,e.kind,e.state,e.component,e.run_id,e.op_id,
                        e.branch_id,e.delivery_id,e.amount
-                FROM run_events e JOIN session_items t ON t.id=e.root
-                WHERE e.seq>? AND t.scope=? AND t.session=? AND t.kind IN ('foreground','background')
+                FROM run_events e LEFT JOIN runs r ON r.id=e.run_id
+                LEFT JOIN session_items t ON e.run_id IS NULL AND t.id=e.root
+                WHERE e.seq>? AND (
+                    (r.scope=? AND r.session=? AND r.archived=0 AND r.timeline_id=e.root)
+                    OR (e.run_id IS NULL AND t.scope=? AND t.session=? AND t.kind IN ('foreground','background')))
                 ORDER BY e.seq LIMIT 256
-            """, (cursor, *self._manager.owner(key)))
+            """, (cursor, *self._manager.owner(key), *self._manager.owner(key)))
             page = rows.fetchall()
             events = []
             for seq, task, kind, state, component, run, op, branch, delivery, amount in page:

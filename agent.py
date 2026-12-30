@@ -321,7 +321,7 @@ class Agent:
         if run and run.attachments:
             access = frozenset()
             request = AgentRequest(request.content, request.source, request.session_id, tuple(run.attachments))
-        root = (run.task, run.epoch) if run else (uuid4().hex, governance.policy(self.sessions.db)[1])
+        root = (run.id, run.epoch) if run else (uuid4().hex, governance.policy(self.sessions.db)[1])
         execution = diagnostics.RUN.set(run.id if run else None)
         owner = governance.ROOT.set(root)
         token = TOOL_ACCESS.set(access)
@@ -354,7 +354,7 @@ class Agent:
                 if run:
                     run.at('PREPARING')
                     with transaction(run.db):
-                        run.db.execute('UPDATE task_runs SET result_key=? WHERE id=?',(recall.key,run.id))
+                        run.db.execute('UPDATE runs SET result_key=? WHERE id=?',(recall.key,run.id))
                 boundary = run.db.execute('SELECT last_turn FROM runs WHERE id=?',
                                           (run.id,)).fetchone() if run else None
                 context = await self.build_context(request, name, recall, run.snapshot() if run else None,

@@ -12,7 +12,6 @@ import time
 from storage import transaction
 
 RUN = ContextVar('diagnostic_run', default=None)
-BRANCH = ContextVar('diagnostic_branch', default=None)
 STATES = set(
     """BUFFERED PENDING RUNNING PAUSED PAUSING CANCELLING COMPLETED CANCELLED INTERRUPTED FAILED
 WAITING_USER PREPARING THINKING EXECUTING_TOOL WAITING_APPROVAL WAITING_AGENTS POLLING COMPACTING FINALIZING
@@ -31,6 +30,7 @@ KINDS = {
     'task',
     'phase',
     'run',
+    'child',
     'tool',
     'approval',
     'delivery',
@@ -101,6 +101,9 @@ def observe(db, *, retire=False, events_changed=None):
             # A fresh foreground run already emitted PENDING on admission.
             condition = """WHEN NOT EXISTS (SELECT 1 FROM inputs
                 WHERE batch_id=NEW.id AND run_id IS NOT NULL)"""
+        if table == 'runs':
+            predicate = 'NEW.parent_run_id IS NOT NULL' if kind == 'child' else 'NEW.parent_run_id IS NULL'
+            condition = (condition + ' AND ' if condition else 'WHEN ') + predicate
         allowed = ','.join(repr(x) for x in sorted(STATES))
         values = dict(
             root=root,
@@ -110,6 +113,8 @@ def observe(db, *, retire=False, events_changed=None):
             **fields,
         )
         name = f"event_{table}_{column or 'insert'}"
+        if kind == 'child':
+            name += '_child'
         if retire:
             db.execute(f'DROP TRIGGER IF EXISTS main.{name}')
             return
@@ -123,14 +128,13 @@ def observe(db, *, retire=False, events_changed=None):
         watch('input_queue', 'task', 'NEW.id', 'NEW.status', column='status')
     names = ','.join(repr(x) for x in sorted(TOOLS))
     tool = f"CASE WHEN NEW.name IN ({names}) THEN NEW.name ELSE 'external' END"
-    latest = '(SELECT id FROM task_runs WHERE task=NEW.id AND reason IS NULL ORDER BY rowid DESC LIMIT 1)'
     for update in (False, True):
         col = 'state' if update else None
         watch('tasks', 'task', 'NEW.id', 'NEW.status', column='status' if update else None)
         watch(
             'task_ops' if retire else 'operations',
             'tool',
-            '(SELECT task FROM task_runs WHERE id=NEW.run_id)',
+            '(SELECT timeline_id FROM runs WHERE id=NEW.run_id)',
             'NEW.state',
             column=col,
             run_id='NEW.run_id',
@@ -140,7 +144,7 @@ def observe(db, *, retire=False, events_changed=None):
         watch(
             'tool_decisions',
             'approval',
-            '(SELECT r.task FROM operations o JOIN task_runs r ON r.id=o.run_id WHERE o.id=NEW.op)',
+            '(SELECT r.timeline_id FROM operations o JOIN runs r ON r.id=o.run_id WHERE o.id=NEW.op)',
             'NEW.decision',
             column='decision' if update else None,
             op_id='NEW.op',
@@ -154,23 +158,30 @@ def observe(db, *, retire=False, events_changed=None):
             column=col,
             delivery_id='NEW.id',
             amount='NEW.attempts',
-            run_id='(SELECT id FROM task_runs WHERE id=NEW.id AND task=NEW.task)',
+            run_id='(SELECT id FROM runs WHERE id=NEW.id AND timeline_id=NEW.task)',
         )
         watch(
             'delegations',
             'branch',
-            '(SELECT task FROM task_runs WHERE id=NEW.parent)',
+            '(SELECT timeline_id FROM runs WHERE id=NEW.parent)',
             'NEW.state',
             column=col,
             branch_id='NEW.id',
             op_id='NEW.op',
             run_id='NEW.parent',
         )
-    watch('tasks', 'phase', 'NEW.id', 'NEW.phase', column='phase', run_id=latest)
-    watch('task_runs', 'run', 'NEW.task', "'RUNNING'", run_id='NEW.id')
-    watch('task_runs', 'run', 'NEW.task', 'NEW.reason', column='reason', run_id='NEW.id')
-    watch('plans', 'plan', '(SELECT task FROM task_runs WHERE id=NEW.run_id)', "'CHANGED'", run_id='NEW.run_id', amount='NEW.version')
-    watch('plan_checks', 'verification', '(SELECT task FROM task_runs WHERE id=NEW.run_id)', "'CHECKED'", run_id='NEW.run_id', amount='NEW.version')
+    if retire:
+        for name in ('tasks_phase', 'task_runs_insert', 'task_runs_reason'):
+            db.execute(f'DROP TRIGGER IF EXISTS main.event_{name}')
+    else:
+        for column in (None, 'status'):
+            watch('runs', 'child', 'NEW.timeline_id', 'NEW.status', column=column,
+                  run_id='NEW.id', branch_id='NEW.branch_id')
+        watch('runs', 'phase', 'NEW.timeline_id', 'NEW.phase', column='phase', run_id='NEW.id')
+        watch('runs', 'run', 'NEW.timeline_id', 'NEW.status', run_id='NEW.id')
+        watch('runs', 'run', 'NEW.timeline_id', 'NEW.status', column='status', run_id='NEW.id')
+    watch('plans', 'plan', '(SELECT timeline_id FROM runs WHERE id=NEW.run_id)', "'CHANGED'", run_id='NEW.run_id', amount='NEW.version')
+    watch('plan_checks', 'verification', '(SELECT timeline_id FROM runs WHERE id=NEW.run_id)', "'CHECKED'", run_id='NEW.run_id', amount='NEW.version')
 
 
 def prune(db):
@@ -180,22 +191,17 @@ def prune(db):
         (SELECT seq FROM run_events ORDER BY seq DESC LIMIT 1 OFFSET 250000)""")
 
 
-def model(db, root, uid, purpose, state, tokens, elapsed=None):
-    if RUN.get() is None:
+def model(db, uid, state, tokens, elapsed=None):
+    # Settlement may arrive after the originating context has gone away.
+    row = db.execute("""SELECT r.timeline_id,r.id,r.branch_id,h.purpose
+        FROM budget_holds h JOIN runs r ON r.id=coalesce(h.actor_run_id,h.run_id)
+        WHERE h.id=?""", (uid,)).fetchone()
+    if not row:
         return
-    db.execute(
-        "SELECT penguin_event(?,'model',?,?,?,NULL,NULL,?,?,?,?)",
-        (
-            root,
-            state if state in STATES else 'UNKNOWN',
-            purpose if purpose in PURPOSES else 'external',
-            RUN.get(),
-            uid,
-            BRANCH.get(),
-            tokens,
-            elapsed,
-        ),
-    )
+    timeline, actor, branch, purpose = row
+    db.execute("SELECT penguin_event(?,'model',?,?,?,NULL,NULL,?,?,?,?)",
+               (timeline, state if state in STATES else 'UNKNOWN',
+                purpose if purpose in PURPOSES else 'external', actor, uid, branch, tokens, elapsed))
 
 
 def compression(db, before, after):
@@ -203,23 +209,28 @@ def compression(db, before, after):
         with transaction(db):
             for state, amount in [('BEFORE', before), ('AFTER', after)]:
                 db.execute(
-                    """SELECT penguin_event(task,'compression',?,NULL,id,NULL,NULL,NULL,NULL,?,NULL)
-                       FROM task_runs WHERE id=?""", (state, amount, RUN.get())
+                    """SELECT penguin_event(timeline_id,'compression',?,NULL,id,NULL,NULL,NULL,NULL,?,NULL)
+                       FROM runs WHERE id=?""", (state, amount, RUN.get())
                 )
 
 
 def context(run, count):
     with transaction(run.db):
         run.db.execute(
-            "SELECT penguin_event(?,'context','SELECTED',NULL,?,NULL,NULL,NULL,NULL,?,NULL)",
-            (run.task, run.id, count),
+            "SELECT penguin_event(timeline_id,'context','SELECTED',NULL,id,NULL,NULL,NULL,NULL,?,NULL) "
+            "FROM runs WHERE id=?", (count, run.id),
         )
 
 
 def snapshot(manager, key, task):
     db = manager.db
     with transaction(db):
-        row = db.execute(
+        record = db.execute("""SELECT timeline_id,status FROM runs WHERE scope=? AND session=?
+                               AND id=? AND archived=0""", (*manager.owner(key), task)).fetchone()
+        uid = task if record else None
+        if record:
+            task = record[0]
+        row = (record[1],) if record else db.execute(
             """SELECT status FROM tasks WHERE id=? AND scope=? AND session=?
             AND kind IN ('foreground','background')""",
             (task, *manager.owner(key)),
@@ -227,17 +238,18 @@ def snapshot(manager, key, task):
         if not row:
             raise ValueError('本会话没有该任务')
         pending = db.execute(
-            """SELECT id FROM deliveries WHERE task=? AND scope=? AND session=?
+            """SELECT id FROM deliveries WHERE task=? AND scope=? AND session=? AND (? IS NULL OR id=?)
             AND state IN ('RETRY','PENDING')""",
-            (task, *manager.owner(key)),
+            (task, *manager.owner(key), uid, uid),
         ).fetchall()
         events = []
         aliases = {field: {} for field in IDS}
         for _seq, stamp, kind, state, component, *rest in db.execute(
             """SELECT seq,stamp,kind,state,component,
                 run_id,op_id,delivery_id,request_id,branch_id,amount,elapsed_ms
-                FROM run_events WHERE root=? ORDER BY seq""",
-            (task,),
+                FROM run_events WHERE root=? AND (? IS NULL OR run_id=? OR run_id IN
+                    (SELECT id FROM runs WHERE parent_run_id=?)) ORDER BY seq""",
+            (task, uid, uid, uid),
         ):
             if kind not in KINDS:
                 continue

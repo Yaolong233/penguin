@@ -143,6 +143,11 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.execute(
             "SELECT count(DISTINCT root),sum(tokens),sum(purpose='branch') FROM budget_holds"
         ).fetchone(), (1, 120, 6))
+        self.assertEqual(self.db.execute('''SELECT count(*),count(DISTINCT actor_run_id)
+            FROM budget_holds h JOIN runs r ON r.id=h.actor_run_id
+            WHERE h.purpose='branch' AND h.run_id=r.parent_run_id AND h.root=h.run_id''').fetchone(), (6, 3))
+        self.assertEqual(self.db.execute('''SELECT count(*) FROM run_events e JOIN runs r ON r.id=e.run_id
+            WHERE e.kind='model' AND e.state='MEASURED' AND e.branch_id=r.branch_id''').fetchone(), (6,))
         self.assertEqual(self.db.execute('SELECT a FROM turns').fetchall(), [('summary',)])
         self.assertEqual(self.db.execute('SELECT count(*) FROM deliveries').fetchone(), (1,))
         self.assertEqual(len([e for e in self.events if e['event'] == 'branch']), 3)

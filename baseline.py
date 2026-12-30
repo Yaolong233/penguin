@@ -177,10 +177,11 @@ async def scenario(case, metrics):
                 manager.control(key, '/stop')
             await run.worker
         calls, tools, tokens, incomplete = db.execute(
-            'SELECT calls,tools,tokens,incomplete FROM task_runs'
+            'SELECT calls,tools,tokens,incomplete FROM runs WHERE parent_run_id IS NULL'
         ).fetchone()
         branches = db.execute('SELECT state,report FROM delegations ORDER BY rowid').fetchall()
-        status, body = db.execute('SELECT status,answer FROM tasks').fetchone()
+        status, body = db.execute('''SELECT r.status,t.answer FROM runs r JOIN tasks t ON t.id=r.timeline_id
+               WHERE r.parent_run_id IS NULL''').fetchone()
         metrics.update(
             model_calls=model.calls,
             recorded_calls=calls,
@@ -220,7 +221,7 @@ async def scenario(case, metrics):
             evidence = {
                 json.loads(args)['path']
                 for args, result in db.execute(
-                    "SELECT args,result FROM task_ops WHERE name='read_file' AND state='SUCCEEDED'"
+                    "SELECT args,result FROM operations WHERE name='read_file' AND state='SUCCEEDED'"
                 )
                 if '1| ' + FILES[json.loads(args)['path']] in result
             }

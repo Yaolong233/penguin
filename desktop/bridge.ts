@@ -1,16 +1,14 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
-export type Task = {
-  task_id: string
+export type Run = {
   run_id: string
   status: string
-  phase: string
+  phase: string | null
   reason: string | null
 }
 type Review = {
   code: string
-  task_id: string
   run_id: string
   preview: string
   remaining_seconds: number
@@ -20,20 +18,20 @@ export type Trace = {
   kind: string
   state: string
   component: string | null
-  task_id: string
+  run_id: string | null
 }
 export type View = {
   pid: number
-  snapshot: { tasks: Task[]; approval: Review | null; cursor: number; pending_deliveries: string[] }
+  snapshot: { foreground: Run | null; runs: Run[]; approval: Review | null; cursor: number; pending_deliveries: string[] }
   messages: { role: string; content: string }[]
   events: Trace[]
 }
 type Params = {
   submit: { request_id: string }
-  pause: { task_id: string }
-  cancel: { task_id: string }
-  resume: { task_id: string }
-  decide: Pick<Review, 'task_id' | 'run_id' | 'code'> & { allow: boolean }
+  pause: { run_id: string }
+  cancel: { run_id: string }
+  resume: { run_id: string }
+  decide: Pick<Review, 'run_id' | 'code'> & { allow: boolean }
   ack: { delivery_id: string }
 }
 export const inspect = (connect = false) =>

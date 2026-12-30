@@ -481,3 +481,68 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
                          ('{}', 42))
         s.cancel_run('main', new)
         await self.manager.active[self.key].worker
+
+    async def test_input_binding_queue_and_foreground_selection(self):
+        s = self.service
+        original = s.submit_input('main', 'one', 'first')
+        job = s.start_background('main', 'second')
+        queued = s.submit_input('main', 'third', 'third', 'queue')
+        snap = s.snapshot('main')
+        self.assertEqual(snap.foreground.run_id, original['run_id'])
+        self.assertEqual(snap.runs[0].run_id, job)
+        self.assertEqual(snap.pending_inputs, (queued['input_id'],))
+        self.assertIsNone(queued['run_id'])
+        self.assertTrue(s.withdraw_input('main', queued['input_id']))
+        with self.assertRaises(ValueError):
+            s.withdraw_input('main', original['input_id'])
+        self.assertFalse(s.snapshot('main').pending_inputs)
+        s.create_session('other')
+        with self.assertRaises(ValueError):
+            s.run('other', job)
+        self.release.set()
+        await asyncio.gather(self.manager.active[self.key].worker, self.manager.jobs[job].worker)
+        self.assertEqual(s.snapshot('main').foreground.run_id, original['run_id'])
+
+    async def test_v1_stale_control_cannot_cancel_new_attempt(self):
+        from app_protocol import Protocol
+        def connect():
+            client = Protocol(self.service, None, online=True)
+            client.call('initialize', {'protocol_version': 1})
+            return client
+
+        old = connect()
+        params = dict(session='main', text='one', request_id='one')
+        receipt = old.call('task.submit', params)
+        original = self.manager.active[self.key]
+        control = dict(session='main', run_id=original.id)
+        peer = connect()
+        peer.call('run.pause', control)
+        await original.worker
+        resumed = peer.call('run.resume', control)
+        self.assertEqual(resumed.resumed_from, original.id)
+        self.assertEqual(peer.call('input.submit', params)['run_id'], original.id)
+        target = dict(session='main', task_id=receipt.task_id)
+        for stale in (old, connect()):
+            stale.call('task.submit', params)
+            reply = stale.request(dict(jsonrpc='2.0', id=1, method='task.cancel', params=target))
+            self.assertEqual(reply['error']['code'], -32004)
+        self.assertEqual(self.service.run('main', resumed.run_id).status, 'RUNNING')
+        old.call('runtime.snapshot', dict(session='main'))
+        old.call('task.cancel', target)
+        await self.manager.active[self.key].worker
+        self.assertEqual(self.service.run('main', resumed.run_id).status, 'CANCELLED')
+
+    async def test_run_only_event_scope_and_redaction(self):
+        s = self.service
+        cursor = s.snapshot('main').cursor
+        with self.db:
+            run_store.start(self.db, self.manager.owner(self.key), 'solo', started=1,
+                            mode='foreground', limits={}, pid=None)
+            self.db.execute("UPDATE runs SET phase='PRIVATE',reason='SECRET' WHERE id='solo'")
+        self.assertFalse(s.snapshot('main').tasks)
+        self.assertEqual(s.snapshot('main').foreground.run_id, 'solo')
+        self.assertNotIn('SECRET', repr(s.run('main', 'solo')))
+        events = s.events_after('main', cursor)[1]
+        self.assertEqual([(e.run_id, e.state) for e in events], [('solo', 'RUNNING'), ('solo', 'UNKNOWN')])
+        s.create_session('other')
+        self.assertFalse(s.events_after('other', cursor)[1])

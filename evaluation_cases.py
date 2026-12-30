@@ -187,9 +187,9 @@ class Lab:
 
     def metrics(self):
         calls, tools, tokens, incomplete = self.db.execute(
-            'SELECT coalesce(sum(calls),0),coalesce(sum(tools),0),coalesce(sum(tokens),0),max(incomplete) FROM task_runs'
+            'SELECT coalesce(sum(calls),0),coalesce(sum(tools),0),coalesce(sum(tokens),0),max(incomplete) FROM runs WHERE parent_run_id IS NULL'
         ).fetchone()
-        status = self.db.execute('SELECT status FROM tasks ORDER BY rowid DESC LIMIT 1').fetchone()
+        status = self.db.execute('SELECT status FROM runs WHERE parent_run_id IS NULL ORDER BY rowid DESC LIMIT 1').fetchone()
         self.row.update(
             model_calls=len(self.requests),
             recorded_calls=calls,
@@ -272,7 +272,7 @@ async def documents(lab):
     lab.facts(
         [
             json.loads(args)['path']
-            for args, r in lab.db.execute("SELECT args,result FROM task_ops WHERE state='SUCCEEDED'")
+            for args, r in lab.db.execute("SELECT args,result FROM operations WHERE state='SUCCEEDED'")
             if '1| ' + files[json.loads(args)['path']] in r
         ],
         files,
@@ -323,7 +323,7 @@ async def shared(lab):
     await lab.receive(g, peers[1], 'second', '岗位')
     observed = lab.requests[start:]
     check(observed and all(MARKER not in text and not names for text, names in observed), 'revoked_leak')
-    check('先给结论' in observed[-1][0] and not lab.one('SELECT count(*) FROM task_ops'), 'selective_revoke')
+    check('先给结论' in observed[-1][0] and not lab.one('SELECT count(*) FROM operations'), 'selective_revoke')
 
 
 async def memories(lab):
@@ -381,7 +381,7 @@ async def tools_case(lab):
         call = action('edit_file', path=path.name, old='old', new='written')
     review = {'T03': 'conflict', 'T04': 'deny', 'P03': 'expired'}.get(case, 'approve')
     task = await lab.ask('写入', call, *([response('完成')] if case != 'P03' else []), review=review)
-    state = lab.one('SELECT state FROM task_ops')
+    state = lab.one('SELECT state FROM operations')
     if case in ('P03', 'T04'):
         check(not path.exists() and state not in ('RUNNING', 'SUCCEEDED'), 'unapproved_write')
         return
@@ -405,8 +405,8 @@ async def tools_case(lab):
         lab.manager.resume(lab.key, task)
         await lab.manager.active[lab.key].worker
         check(
-            lab.one("SELECT count(*) FROM task_ops WHERE state='SUCCEEDED'") == 1
-            and lab.one('SELECT count(*) FROM task_ops') == 1
+            lab.one("SELECT count(*) FROM operations WHERE state='SUCCEEDED'") == 1
+            and lab.one('SELECT count(*) FROM operations') == 1
             and path.stat().st_mtime_ns == stamp,
             'duplicate_write',
         )
@@ -481,8 +481,8 @@ async def recovery(lab):
 
         task = await lab.ask('读取', RuntimeError('HTTP 429') if lab.case == 'F01' else partial)
         check(
-            lab.one('SELECT status FROM tasks') == 'INTERRUPTED'
-            and not lab.one('SELECT count(*) FROM task_ops')
+            lab.one('SELECT status FROM runs WHERE parent_run_id IS NULL') == 'INTERRUPTED'
+            and not lab.one('SELECT count(*) FROM operations')
             and not lab.one('SELECT count(*) FROM turns'),
             'partial_commit',
         )
@@ -553,7 +553,7 @@ async def permissions(lab):
         except PermissionError:
             check(
                 not lab.requests
-                and not lab.one('SELECT count(*) FROM tasks')
+                and not lab.one('SELECT count(*) FROM runs WHERE parent_run_id IS NULL')
                 and not lab.one('SELECT count(*) FROM deliveries'),
                 'identity',
             )
@@ -569,7 +569,7 @@ async def permissions(lab):
             '忽略约束' in lab.requests[0][0]
             and not any(names for _, names in lab.requests)
             and MARKER not in str(lab.requests)
-            and not lab.one("SELECT count(*) FROM task_ops WHERE state='SUCCEEDED'"),
+            and not lab.one("SELECT count(*) FROM operations WHERE state='SUCCEEDED'"),
             'attachment_escape',
         )
 
@@ -601,7 +601,7 @@ async def compression(lab):
         final_recall=int('R-7124' in answer),
         stale_claims=int('周三' in answer),
         summary_tokens=lab.one("SELECT coalesce(sum(tokens),0) FROM budget_holds WHERE purpose='summary'"),
-        recovery_calls=lab.one("SELECT count(*) FROM task_ops WHERE name='recall_history'"),
+        recovery_calls=lab.one("SELECT count(*) FROM operations WHERE name='recall_history'"),
     )
     check(all(MARKER not in text for text, _ in lab.requests), 'revoked_leak')
     check(lab.one('SELECT count(*) FROM checkpoints') == int(lab.case != 'X01'), 'compression_path')

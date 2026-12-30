@@ -328,7 +328,7 @@ class Team:
             root.tools += limits.tools
             root.usage.total += limits.tokens or 0
             self.run.update()
-        branch = diagnostics.BRANCH.set(uid)
+        actor = diagnostics.RUN.set(child)
         try:
             state, report = await asyncio.wait_for(self.research(spec, local), limits.seconds)
         except asyncio.CancelledError:
@@ -339,7 +339,7 @@ class Team:
         except Exception as exc:
             report = encode(dict(error=type(exc).__name__))
         finally:
-            diagnostics.BRANCH.reset(branch)
+            diagnostics.RUN.reset(actor)
             root.iterations += local.iterations - limits.iterations
             root.models += local.models
             root.tools += local.tools - limits.tools

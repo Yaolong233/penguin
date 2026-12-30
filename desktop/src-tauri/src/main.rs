@@ -107,7 +107,13 @@ impl Server {
             disconnected,
         };
         let version = server.call("initialize", json!({"protocol_version":1}))?;
-        if version["protocol_version"] != 1 {
+        if version["protocol_version"] != 1
+            || !version["methods"].as_array().is_some_and(|methods| {
+                ["input.submit", "run.pause", "run.resume", "run.cancel", "run.decide"]
+                    .iter()
+                    .all(|name| methods.iter().any(|method| method.as_str() == Some(*name)))
+            })
+        {
             return Err("协议版本不匹配".into());
         }
         let cursor = server.call("runtime.snapshot", json!({"session":"main"}))?["cursor"].clone();
@@ -179,11 +185,11 @@ struct Host {
 // No executable, filesystem path, arbitrary method or model configuration crosses this boundary.
 fn request(action: &str, mut params: Value) -> Result<(&'static str, Value), String> {
     let method = match action {
-        "submit" => "task.submit",
-        "pause" => "task.pause",
-        "resume" => "task.resume",
-        "cancel" => "task.cancel",
-        "decide" => "approval.resolve",
+        "submit" => "input.submit",
+        "pause" => "run.pause",
+        "resume" => "run.resume",
+        "cancel" => "run.cancel",
+        "decide" => "run.decide",
         "ack" => "delivery.ack",
         _ => return Err("不支持的操作".into()),
     };

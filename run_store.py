@@ -44,7 +44,7 @@ def get(db, owner, uid):
 
 
 def start(db, owner, uid, *, mode, limits, pid, started, resumed_from=None, retry_of=None,
-          parent_run_id=None, branch_id=None):
+          parent_run_id=None, branch_id=None, timeline_id=None):
     """Caller owns the transaction. Links point to existing runs of the same owner."""
     if mode not in ('foreground', 'background'):
         raise ValueError('无效的执行方式')
@@ -62,11 +62,14 @@ def start(db, owner, uid, *, mode, limits, pid, started, resumed_from=None, retr
         "SELECT 1 FROM runs WHERE id=? AND archived=0 AND mode=?", (parent_run_id, mode)
     ).fetchone():
         raise ValueError('父执行已归档或模式不匹配')
+    origin = parent_run_id or resumed_from or retry_of
+    if origin:
+        timeline_id, = db.execute('SELECT timeline_id FROM runs WHERE id=?', (origin,)).fetchone()
     db.execute("""INSERT INTO runs(id,scope,session,mode,status,phase,started,pid,
-                  limits_json,resumed_from,retry_of,parent_run_id,branch_id)
-                  VALUES(?,?,?,?,'RUNNING','PREPARING',?,?,?,?,?,?,?)""",
+                  limits_json,resumed_from,retry_of,parent_run_id,branch_id,timeline_id)
+                  VALUES(?,?,?,?,'RUNNING','PREPARING',?,?,?,?,?,?,?,?)""",
                (uid, *owner, mode, started, pid, json.dumps(limits), resumed_from,
-                retry_of, parent_run_id, branch_id))
+                retry_of, parent_run_id, branch_id, timeline_id or uid))
 
 
 def install(db):
@@ -181,7 +184,8 @@ def install_parallel(db):
 
 
 def background(db, owner, uid):
-    row = db.execute("""SELECT r.status,b.answer FROM background_runs b JOIN runs r ON r.id=b.run_id
+    row = db.execute("""SELECT CASE WHEN c.revoked=1 THEN 'CANCELLED' ELSE r.status END,b.answer
+        FROM background_runs b JOIN runs r ON r.id=b.run_id LEFT JOIN run_checkpoints c ON c.run_id=r.id
         WHERE r.scope=? AND r.session=? AND r.id=? AND r.archived=0""", (*owner, uid)).fetchone()
     if row is None:
         raise ValueError('本会话没有该后台执行')

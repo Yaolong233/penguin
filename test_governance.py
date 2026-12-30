@@ -121,3 +121,32 @@ finally:
         manager.submit(key, 'third')
         await manager.active[key].worker
         self.assertEqual(self.model.await_count, 2)
+
+    def test_late_settlement_uses_original_budget_and_actor_without_task(self):
+        import diagnostics
+        import run_store
+        db = self.db
+        with db:
+            for uid, parent in [('one', None), ('child', 'one')]:
+                run_store.start(db, ('here', 'main'), uid, parent_run_id=parent, started=1,
+                                mode='foreground', limits={}, pid=None)
+        root = governance.ROOT.set(('one', governance.require_active(db)))
+        actor = diagnostics.RUN.set('child')
+        try:
+            request = governance.reserve(db, 'branch', 100)
+        finally:
+            diagnostics.RUN.reset(actor)
+            governance.ROOT.reset(root)
+        with db:
+            db.execute("UPDATE runs SET status='COMPLETED' WHERE id='child'")
+            db.execute("UPDATE runs SET status='PAUSED' WHERE id='one'")
+            run_store.start(db, ('here', 'main'), 'next', resumed_from='one', started=2,
+                            mode='foreground', limits={}, pid=None)
+        self.assertTrue(governance.settle(db, request, answer('ok'), 10))
+        self.assertFalse(governance.settle(db, request, answer('duplicate'), 100))
+        self.assertEqual(db.execute('SELECT root,run_id,actor_run_id,tokens FROM budget_holds').fetchall(),
+                         [('one', 'one', 'child', 15)])
+        self.assertEqual(db.execute('SELECT id,tokens FROM runs WHERE parent_run_id IS NULL ORDER BY rowid')
+                         .fetchall(), [('one', 15), ('next', 0)])
+        self.assertEqual(db.execute("SELECT run_id,state FROM run_events WHERE kind='model' ORDER BY seq")
+                         .fetchall(), [('child', 'HELD'), ('child', 'MEASURED')])

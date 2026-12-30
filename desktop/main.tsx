@@ -25,10 +25,10 @@ function Probe() {
   const pid = useRef(0)
   const serial = useRef(0)
   const log = useRef<HTMLDivElement>(null)
-  const task = view?.snapshot.tasks[0]
+  const run = view?.snapshot.foreground
   const review = view?.snapshot.approval
-  const suspended = task && ['PAUSED', 'INTERRUPTED'].includes(task.status)
-  const active = task && ['RUNNING', 'PAUSING', 'CANCELLING', 'PENDING'].includes(task.status)
+  const suspended = run && ['PAUSED', 'INTERRUPTED'].includes(run.status)
+  const active = run && ['RUNNING', 'PAUSING', 'CANCELLING', 'PENDING'].includes(run.status)
 
   async function refresh(connect = false) {
     const generation = ++serial.current
@@ -79,8 +79,8 @@ function Probe() {
   }, [review])
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight
-    if (!view || !live || !view.messages.length || task?.status !== 'COMPLETED') return
-    const id = task.run_id
+    if (!view || !live || !view.messages.length || run?.status !== 'COMPLETED') return
+    const id = run.run_id
     if (view.snapshot.pending_deliveries.includes(id)) {
       void act('ack', { delivery_id: id }).catch((e) => setError(String(e)))
     }
@@ -109,8 +109,8 @@ function Probe() {
   const disabled = busy || !live
   const decide = (allow: boolean) => {
     if (!review) return
-    const { code, run_id, task_id } = review
-    void perform(() => act('decide', { code, run_id, task_id, allow }))
+    const { code, run_id } = review
+    void perform(() => act('decide', { code, run_id, allow }))
   }
   return (
     <>
@@ -140,29 +140,29 @@ function Probe() {
                 运行验证
               </button>
             ) : (
-              task && (
+              run && (
                 <>
                   {suspended ? (
                     <button
                       className="primary"
                       disabled={disabled}
-                      onClick={() => perform(() => act('resume', { task_id: task.task_id }))}
+                      onClick={() => perform(() => act('resume', { run_id: run.run_id }))}
                     >
                       继续任务
                     </button>
                   ) : (
                     <button
-                      disabled={disabled || task.status !== 'RUNNING'}
-                      onClick={() => perform(() => act('pause', { task_id: task.task_id }))}
+                      disabled={disabled || run.status !== 'RUNNING'}
+                      onClick={() => perform(() => act('pause', { run_id: run.run_id }))}
                     >
                       暂停
                     </button>
                   )}
                   <button
                     disabled={disabled}
-                    onClick={() => perform(() => act('cancel', { task_id: task.task_id }))}
+                    onClick={() => perform(() => act('cancel', { run_id: run.run_id }))}
                   >
-                    取消任务
+                    取消执行
                   </button>
                 </>
               )
@@ -171,11 +171,11 @@ function Probe() {
           {error && <p role="alert">{error}</p>}
           <article>
             <strong>
-              {review ? '等待读取审批' : task ? (labels[task.status] ?? task.status) : '等待开始'}
+              {review ? '等待读取审批' : run ? (labels[run.status] ?? run.status) : '等待开始'}
             </strong>
-            {task && (
+            {run && (
               <div className="meta">
-                任务 {task.task_id} · {task.reason || task.phase || task.status}
+                执行 {run.run_id} · {run.reason || run.phase || run.status}
               </div>
             )}
             {review && (
@@ -196,9 +196,9 @@ function Probe() {
                 </div>
               </>
             )}
-            {task?.status === 'COMPLETED' && <p>{view?.messages.at(-1)?.content}</p>}
-            {task?.status === 'INTERRUPTED' && <p>任务已中断。确认后可从已保存的进度继续。</p>}
-            {!task && <p>运行后可在审批期间刷新页面，或关闭窗口后从 Dock 重新打开。</p>}
+            {run?.status === 'COMPLETED' && <p>{view?.messages.at(-1)?.content}</p>}
+            {run?.status === 'INTERRUPTED' && <p>任务已中断。确认后可从已保存的进度继续。</p>}
+            {!run && <p>运行后可在审批期间刷新页面，或关闭窗口后从 Dock 重新打开。</p>}
           </article>
         </section>
         <aside>
@@ -208,7 +208,7 @@ function Probe() {
           <div ref={log} className="log">
             {!view?.events.length && <p>等待新的运行时事件</p>}
             {view?.events.map((e) => (
-              <div key={e.seq} title={e.component ?? e.task_id}>
+              <div key={e.seq} title={e.component ?? e.run_id ?? e.kind}>
                 <span>{e.seq}</span>
                 <span>{e.kind}</span>
                 <b>{e.state}</b>

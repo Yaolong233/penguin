@@ -65,7 +65,7 @@ def usage(db, task):
     return db.execute(
         """SELECT coalesce(sum(iterations),0),coalesce(sum(tools),0),
         coalesce(sum(tokens),0),coalesce(sum(elapsed),0),coalesce(max(incomplete),0)
-        FROM task_runs WHERE task=?""",
+        FROM runs WHERE timeline_id=? AND parent_run_id IS NULL""",
         (task,),
     ).fetchone()
 
@@ -194,7 +194,7 @@ class Run:
         if self.budget:
             b = self.budget
             self.db.execute(
-                """UPDATE task_runs SET elapsed=?,iterations=?,calls=?,tools=?,tokens=?,
+                """UPDATE runs SET elapsed=?,iterations=?,calls=?,tools=?,tokens=?,
                 incomplete=? WHERE id=?""",
                 (
                     time.monotonic() - self.started,

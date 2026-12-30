@@ -65,7 +65,7 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
     async def test_write_then_delivery_failure_and_redacted_export(self):
         run, code = await self.execute()
         self.assertEqual(self.target.read_text(), self.marker)
-        await self.console.execute('/trace ' + run.task + ' --timing')
+        await self.console.execute('/trace ' + run.id + ' --timing')
         text = self.sent[-1]
         for token in (
             'tool SUCCEEDED',

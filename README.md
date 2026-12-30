@@ -124,7 +124,7 @@ unset ASSISTANT_API_KEY
 
 ### 查看任务时间线
 
-在本机终端用 `/status` 或 `/jobs` 找到任务 ID，然后在所属会话执行以下命令。私聊不能调用诊断命令。
+在本机终端用 `/status` 或 `/jobs` 找到 Run ID。`/trace 执行ID` 只显示当次执行及子助手的事件，使用旧任务 ID 则查看整条时间线。父执行用量已经包括子助手，汇总时请勿重复相加。私聊不能调用诊断命令。
 
 | 命令 | 用途 |
 |---|---|
@@ -690,7 +690,7 @@ async with Gateway(agent, adapter, peers=[peer]) as gateway:
 
 ## 本地 App Server
 
-宿主通过独占的标准输入、输出管道启动 `python app_server.py --workspace 目录`。仅供受信任的本地宿主使用，不监听网络端口。默认离线，指定 `--online` 后读取与 CLI 相同的模型环境变量，可追加 `--require-approval read_file`。默认与 CLI 共用数据库，首次打开会迁移到版本 13，旧版程序无法再打开升级后的库。试用时可用 `--database :memory:` 隔离数据，退出后不保留历史或幂等记录。
+宿主通过独占的标准输入、输出管道启动 `python app_server.py --workspace 目录`。仅供受信任的本地宿主使用，不监听网络端口。默认离线，指定 `--online` 后读取与 CLI 相同的模型环境变量，可追加 `--require-approval read_file`。默认与 CLI 共用数据库，首次打开会迁移到版本 19，旧版程序无法再打开升级后的库。试用时可用 `--database :memory:` 隔离数据，退出后不保留历史或幂等记录。
 
 协议为 UTF-8 单行 JSON-RPC 2.0，使用具名参数。每个调用带 `id`，无 ID 的客户端通知不会执行操作。以下示例在仓库根目录运行，握手返回协议版本、可用方法和大小限制。
 
@@ -703,8 +703,12 @@ printf '%s\n' \
 ```
 
 - 用快照的 `session` 和 `cursor` 调用 `events.subscribe`，按 `events.item` 的事件序号增量处理。收到 `events.reset` 或错误 `-32004` 时重新读取快照并订阅。用 `subscription_id` 取消订阅。
-- `task.submit` 必传 `session`、`text` 和唯一 `request_id`。可选 `mode` 为 `interrupt`（默认）、`steer` 或 `queue`。同工作区同会话重试须沿用原请求 ID 和内容，冲突返回 `-32003`。其他会话、任务控制、审批和投递写操作可传 `request_id`，成功结果仅在本连接内去重。
-- 用 `session.history` 读取已提交问答，确认收到对应回复后通过 `delivery.ack` 提交 `session` 和 `delivery_id`。退出时发送 `shutdown` 并等待进程结束。断开输入会中断活动任务，重连后先检查快照，再决定是否调用 `task.resume`。
+- `runtime.snapshot.foreground` 给出正在运行的前台执行，空闲时返回最近一次前台执行。没有前台记录时为 `null`。`runs` 最多列出 100 次执行，优先列出活动执行，包含后台执行和子助手。用 `run.get` 按 ID 查询单次执行。
+- `input.submit` 返回 `input_id`、`action`、`run_id`。排队期间 `run_id` 为空，可通过 `input.withdraw` 撤回。重复提交原请求可以查询输入绑定的执行，恢复后仍指向原执行。
+- `run.pause`、`run.cancel`、`run.resume`、`run.retry` 使用 `session` 和 `run_id`，恢复和重试返回新执行。用 `run.decide` 额外传入 `code` 和布尔值 `allow` 来审批。`run.background` 使用 `session` 和 `text`，用 `run.result` 查询后台结果。
+- 保留 v1 的 `task.*` 和 `snapshot.tasks`。旧客户端必须先观察目标执行，若已由其他连接恢复，控制请求返回 `-32004`。请刷新并重新确认。
+- `input.submit` 和 `task.submit` 必传 `session`、`text` 和唯一 `request_id`。可选 `mode` 为 `interrupt`（默认）、`steer` 或 `queue`。同工作区同会话重试须沿用原请求 ID 和内容，冲突返回 `-32003`。其他会话、任务控制、审批和投递写操作可传 `request_id`，成功结果仅在本连接内去重。
+- 用 `session.history` 读取已提交问答，确认收到对应回复后通过 `delivery.ack` 提交 `session` 和 `delivery_id`。退出时发送 `shutdown` 并等待进程结束。断开输入会中断活动任务，重连后先检查快照，再决定是否调用 `run.resume`。
 
 ## macOS 桌面通信验证版
 

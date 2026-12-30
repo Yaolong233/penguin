@@ -306,7 +306,7 @@ class TaskManager:
         run_store.start(self.db, owner, run.id, started=started, pid=os.getpid(),
                         mode='background' if background else 'foreground',
                         limits=asdict(run.limits), resumed_from=None if retry else previous,
-                        retry_of=previous if retry else None)
+                        retry_of=previous if retry else None, timeline_id=run.task)
         self.db.execute("""UPDATE inputs SET run_id=? WHERE batch_id=? AND run_id IS NULL
                            AND mode IS NOT NULL AND scope=? AND session=?""",
                         (run.id, run.task, *owner))
@@ -452,7 +452,7 @@ class TaskManager:
                     0,
                     time.monotonic()
                     - run.started
-                    - self.db.execute('SELECT elapsed FROM task_runs WHERE id=?', (run.id,)).fetchone()[0],
+                    - self.db.execute('SELECT elapsed FROM runs WHERE id=?', (run.id,)).fetchone()[0],
                 )
             desc = '队列暂停' if held and status == 'PENDING' else reason or phase or ''
             latest = recovery.latest(self.db, task)
@@ -614,14 +614,12 @@ class TaskManager:
 
     def control(self, key, command, arg=''):
         arg = arg.strip()
-        if command in ('/status', '/result', '/trace', '/audit', '/plan') and arg:
-            target, sep, options = arg.partition(' ') if command == '/trace' else (arg, '', '')
-            record = run_store.get(self.db, self.owner(key), target)
+        if command in ('/status', '/result', '/audit', '/plan') and arg:
+            record = run_store.get(self.db, self.owner(key), arg)
             if record and record.mode == 'background' and record.parent_run_id is None:
                 if command == '/result':
                     return self._job_control(key, command, arg, run_store.background(self.db, self.owner(key), arg))
-                batch, _, _ = self._run_target(key, target)
-                arg = batch + sep + options
+                arg, _, _ = self._run_target(key, arg)
         if command in ('/trace', '/usage', '/capabilities'):
             if key[0] != CLI or self.remote:
                 raise PermissionError('诊断仅限本机终端')

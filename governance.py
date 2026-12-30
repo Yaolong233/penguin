@@ -81,31 +81,39 @@ def admin(path, args):
 def sync_run(db, run):
     # The same ledger covers foreground, parallel branches and deferred extraction.
     # Older runs without linked requests retain their original counters.
-    if run:
-        db.execute("""UPDATE task_runs SET
-            tokens=(SELECT sum(tokens) FROM budget_holds WHERE run_id=?),
-            calls=(SELECT count(*) FROM budget_holds WHERE run_id=?)
-            WHERE id=? AND EXISTS (SELECT 1 FROM budget_holds WHERE run_id=?)""",
-            (run, run, run, run))
+    if not run:
+        return
+    calls, tokens = db.execute('SELECT count(*),sum(tokens) FROM budget_holds WHERE run_id=?',
+                               (run,)).fetchone()
+    if calls:
+        db.execute('UPDATE runs SET tokens=?,calls=? WHERE id=?', (tokens, calls, run))
 
 
 def reserve(db, purpose, amount, model=None):
     uid = uuid4().hex
     root, epoch = ROOT.get() or (uid, None)
+    actor = diagnostics.RUN.get()
     with transaction(db, immediate=True):
         require_active(db, epoch)
+        owner = None
+        if actor:
+            row = db.execute('SELECT coalesce(parent_run_id,id) FROM runs WHERE id=? AND archived=0',
+                             (actor,)).fetchone()
+            if not row or row[0] != root:
+                raise ValueError('模型请求与预算归属不一致')
+            owner = root
         _, _, limit, zone = policy(db)
         date = day(zone)
         if limit and sum(usage(db, date)[1:]) + amount > limit:
             raise ValueError('当日 Token 额度不足，未发送模型请求')
         db.execute(
-            """INSERT INTO budget_holds(id,root,purpose,day,reserved,state,tokens,created,model_label,run_id)
-               VALUES(?,?,?,?,?,'HELD',?,?,?,?)""",
+            """INSERT INTO budget_holds(id,root,purpose,day,reserved,state,tokens,created,model_label,run_id,actor_run_id)
+               VALUES(?,?,?,?,?,'HELD',?,?,?,?,?)""",
             (uid, root, purpose, date, amount, amount, time.time(), diagnostics.model_label(model),
-             diagnostics.RUN.get()),
+             owner, actor),
         )
-        sync_run(db, diagnostics.RUN.get())
-        diagnostics.model(db, root, uid, purpose, "HELD", amount)
+        sync_run(db, owner)
+        diagnostics.model(db, uid, "HELD", amount)
     return uid
 
 
@@ -119,12 +127,9 @@ def settle(db, uid, choice, estimated, elapsed=None):
             ('ESTIMATED' if cost.estimated else 'MEASURED', cost.total, uid),
         ).rowcount
         if changed:
-            sync_run(db, db.execute('SELECT run_id FROM budget_holds WHERE id=?', (uid,)).fetchone()[0])
-        if changed and diagnostics.RUN.get():
-            root, purpose, state = db.execute(
-                'SELECT root,purpose,state FROM budget_holds WHERE id=?', (uid,)
-            ).fetchone()
-            diagnostics.model(db, root, uid, purpose, state, cost.total, elapsed)
+            owner, state = db.execute('SELECT run_id,state FROM budget_holds WHERE id=?', (uid,)).fetchone()
+            sync_run(db, owner)
+            diagnostics.model(db, uid, state, cost.total, elapsed)
         return changed
 
 
@@ -153,7 +158,7 @@ async def generate(loop, purpose, model, messages, *, tools, max_tokens, timeout
                 'TIMEOUT' if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else 'ERROR'
             )
             with transaction(db):
-                diagnostics.model(db, ROOT.get()[0], uid, purpose, state, None,
+                diagnostics.model(db, uid, state, None,
                                   round((time.monotonic() - started) * 1000))
         raise
     if db is not None:
