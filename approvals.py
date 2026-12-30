@@ -32,12 +32,15 @@ class Review:
 def record(run, op, decision, code=None):
     now = time.time()
     with run.db:
-        run.db.execute(
+        changed = run.db.execute(
             """INSERT INTO tool_decisions(op,code,decision,created,decided)
-            VALUES(?,?,?,?,?) ON CONFLICT(op) DO UPDATE SET
+            SELECT id,?,?,?,? FROM operations WHERE id=? AND run_id=? AND state='PENDING'
+            ON CONFLICT(op) DO UPDATE SET
             decision=excluded.decision, decided=excluded.decided WHERE decision='WAITING'""",
-            (op, code, decision, now, None if decision == 'WAITING' else now),
-        )
+            (code, decision, now, None if decision == 'WAITING' else now, op, run.id),
+        ).rowcount
+        if decision == 'WAITING' and not changed:
+            raise ValueError('操作已失效，无法请求审批')
 
 
 async def request(run, op, tool, params, change=''):
@@ -61,7 +64,7 @@ async def request(run, op, tool, params, change=''):
     if duration <= 0:
         return skip('EXPIRED')
     risk = '有副作用' if tool.policy.side_effect else '受限只读'
-    preview = f'[{run.key[1]} · {run.task}] 待审批 · {risk} · {tool.name}\n参数 {data}'
+    preview = f'[{run.key[1]} · {run.id}] 待审批 · {risk} · {tool.name}\n参数 {data}'
     if change:
         preview += '\n' + change
     review = Review(
@@ -98,17 +101,18 @@ async def request(run, op, tool, params, change=''):
 def control(manager, key, command, arg):
     if command == '/audit':
         rows = manager.db.execute(
-            """SELECT t.id,o.name,o.state,d.decision,d.created,d.code
-            FROM tasks t JOIN task_ops o ON t.id=o.task
+            """SELECT r.id,o.name,o.state,d.decision,d.created,d.code
+            FROM operations o JOIN runs r ON r.id=o.run_id
             LEFT JOIN tool_decisions d ON d.op=o.id
-            WHERE t.scope=? AND t.session=? AND t.kind!='archived' AND (?='' OR t.id=?)
+            WHERE r.scope=? AND r.session=? AND r.archived=0
+            AND (?='' OR r.id=? OR r.id IN (SELECT id FROM task_runs WHERE task=?))
             ORDER BY o.rowid DESC LIMIT 30""",
-            (*manager.owner(key), arg, arg),
+            (*manager.owner(key), arg, arg, arg),
         )
         lines = []
-        for task, name, state, decision, created, code in rows:
+        for uid, name, state, decision, created, code in rows:
             stamp = time.strftime('%m-%d %H:%M:%S', time.localtime(created)) if created else '—'
-            lines.append(f'{stamp} · {task} · {name} · {decision or "—"} · {state} · {code or "—"}')
+            lines.append(f'{stamp} · {uid} · {name} · {decision or "—"} · {state} · {code or "—"}')
         return '\n'.join(lines) or '本会话没有匹配的工具记录。'
     run = manager.active.get(key)
     review = run.review if run and not run.requested else None

@@ -10,6 +10,7 @@ from typing import Protocol, runtime_checkable
 from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
 from loop_guard import LoopGuard, DEFAULT
 from provider import validate_choice
+from run_journal import HISTORY
 from runtime import REASONS, READ_OPERATION
 from sharing import ShareChanged, guarded
 from tool_registry import CallContext, ToolResult
@@ -293,7 +294,7 @@ class AgentLoop:
                 if run and run.team and run.team.pending():
                     continue
                 if run and (self.workflow or run.db.execute(
-                    'SELECT 1 FROM plans WHERE task=?', (run.task,)
+                    HISTORY + 'SELECT 1 FROM plans WHERE run_id IN history', (run.id,)
                 ).fetchone()):
                     from workflow import verify
                     issue = verify(run)

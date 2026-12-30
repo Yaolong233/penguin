@@ -128,23 +128,23 @@ def observe(db, *, retire=False, events_changed=None):
         col = 'state' if update else None
         watch('tasks', 'task', 'NEW.id', 'NEW.status', column='status' if update else None)
         watch(
-            'task_ops',
+            'task_ops' if retire else 'operations',
             'tool',
-            'NEW.task',
+            '(SELECT task FROM task_runs WHERE id=NEW.run_id)',
             'NEW.state',
             column=col,
-            run_id='NEW.run',
+            run_id='NEW.run_id',
             op_id='NEW.id',
             component=tool,
         )
         watch(
             'tool_decisions',
             'approval',
-            '(SELECT task FROM task_ops WHERE id=NEW.op)',
+            '(SELECT r.task FROM operations o JOIN task_runs r ON r.id=o.run_id WHERE o.id=NEW.op)',
             'NEW.decision',
             column='decision' if update else None,
             op_id='NEW.op',
-            run_id='(SELECT run FROM task_ops WHERE id=NEW.op)',
+            run_id='(SELECT run_id FROM operations WHERE id=NEW.op)',
         )
         watch(
             'deliveries',
@@ -164,13 +164,13 @@ def observe(db, *, retire=False, events_changed=None):
             column=col,
             branch_id='NEW.id',
             op_id='NEW.op',
-            run_id='coalesce(NEW.run,(SELECT run FROM task_ops WHERE id=NEW.op))',
+            run_id='coalesce(NEW.run,(SELECT run_id FROM operations WHERE id=NEW.op))',
         )
     watch('tasks', 'phase', 'NEW.id', 'NEW.phase', column='phase', run_id=latest)
     watch('task_runs', 'run', 'NEW.task', "'RUNNING'", run_id='NEW.id')
     watch('task_runs', 'run', 'NEW.task', 'NEW.reason', column='reason', run_id='NEW.id')
-    watch('plans', 'plan', 'NEW.task', "'CHANGED'", amount='NEW.version')
-    watch('plan_checks', 'verification', 'NEW.task', "'CHECKED'", amount='NEW.version')
+    watch('plans', 'plan', '(SELECT task FROM task_runs WHERE id=NEW.run_id)', "'CHANGED'", run_id='NEW.run_id', amount='NEW.version')
+    watch('plan_checks', 'verification', '(SELECT task FROM task_runs WHERE id=NEW.run_id)', "'CHECKED'", run_id='NEW.run_id', amount='NEW.version')
 
 
 def prune(db):

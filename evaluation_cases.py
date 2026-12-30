@@ -397,8 +397,9 @@ async def tools_case(lab):
     if case == 'T05':
         stamp = path.stat().st_mtime_ns
         with lab.db:
-            lab.db.execute("UPDATE task_ops SET state='UNKNOWN'")
+            lab.db.execute("UPDATE operations SET state='UNKNOWN'")
             lab.db.execute("UPDATE tasks SET status='INTERRUPTED'")
+            lab.db.execute("UPDATE runs SET status='INTERRUPTED', reason='PROCESS_CRASH'")
         await lab.reopen()
         lab.script.append(response('已核验'))
         lab.manager.resume(lab.key, task)

@@ -1,4 +1,4 @@
-"""Root task plans and durable questions. Never grant tool permissions."""
+"""Run plans and durable questions. Never grant tool permissions."""
 
 import json
 import re
@@ -6,7 +6,8 @@ import time
 from uuid import uuid4
 
 from loop_guard import ToolPolicy
-from runtime import CURRENT_RUN, encode, remaining, goal_revision as revision
+from runtime import CURRENT_RUN, encode, remaining
+from run_journal import HISTORY, revision
 from storage import transaction
 from tool_registry import Tool
 
@@ -39,10 +40,10 @@ def workflow_tools():
     ]
 
 
-def latest(db, task):
+def latest(db, uid):
     row = db.execute(
-        'SELECT version,steps FROM plans WHERE task=? AND goal=? ORDER BY version DESC LIMIT 1',
-        (task, revision(db, task)),
+        HISTORY + 'SELECT version,steps FROM plans WHERE run_id IN history AND goal=? ORDER BY version DESC LIMIT 1',
+        (uid, revision(db, uid)),
     ).fetchone()
     return (row[0], json.loads(row[1])) if row else (0, {})
 
@@ -81,9 +82,9 @@ def validate(steps, changes, run):
                 'blocked' in item
                 or not run.reusable(item['evidence'])
                 or not run.db.execute(
-                    """SELECT 1 FROM task_ops WHERE task=? AND id=? AND state='SUCCEEDED'
+                    HISTORY + """SELECT 1 FROM operations WHERE run_id IN history AND id=? AND state='SUCCEEDED'
             AND name NOT IN ('update_plan','ask_user','spawn_agent','cancel_agent','list_agents')""",
-                    (run.task, item['evidence']),
+                    (run.id, item['evidence']),
                 ).fetchone()
             ):
                 raise ValueError('需要当前目标下仍有效的成功操作 ID')
@@ -104,7 +105,7 @@ def validate(steps, changes, run):
 async def update_plan(version, steps):
     run = CURRENT_RUN.get()
     with transaction(run.db, immediate=True):
-        current, items = latest(run.db, run.task)
+        current, items = latest(run.db, run.id)
         if current != version or run.waiting:
             return '工具失败：计划版本已变化'
         try:
@@ -112,18 +113,18 @@ async def update_plan(version, steps):
         except (ValueError, RecursionError) as exc:
             return '工具失败：' + str(exc)
         run.db.execute(
-            'INSERT INTO plans VALUES(?,?,?,?)',
-            (run.task, revision(run.db, run.task), version + 1, encode(items)),
+            'INSERT INTO plans(run_id,goal,version,steps) VALUES(?,?,?,?)',
+            (run.id, revision(run.db, run.id), version + 1, encode(items)),
         )
     return f'已保存计划 v{version + 1}'
 
 
 def annotate(run, messages):
-    version, items = latest(run.db, run.task)
+    version, items = latest(run.db, run.id)
     ops = run.db.execute(
-        """SELECT id,name FROM task_ops WHERE task=? AND state='SUCCEEDED'
+        HISTORY + """SELECT id,name FROM operations WHERE run_id IN history AND state='SUCCEEDED'
         AND name NOT IN ('update_plan','ask_user') ORDER BY rowid DESC LIMIT 12""",
-        (run.task,),
+        (run.id,),
     ).fetchall()
     ops = [(op, name) for op, name in ops if run.reusable(op)]
     for step in items.values():
@@ -142,11 +143,11 @@ def annotate(run, messages):
 
 
 def verify(run):
-    version, items = latest(run.db, run.task)
+    version, items = latest(run.db, run.id)
     last_plan = run.db.execute(
-        """SELECT o.state FROM task_ops o JOIN operation_evidence e ON e.op=o.id
-           WHERE o.task=? AND e.goal=? AND o.name='update_plan' ORDER BY o.rowid DESC LIMIT 1""",
-        (run.task, revision(run.db, run.task)),
+        HISTORY + """SELECT o.state FROM operations o JOIN operation_evidence e ON e.op=o.id
+           WHERE o.run_id IN history AND e.goal=? AND o.name='update_plan' ORDER BY o.rowid DESC LIMIT 1""",
+        (run.id, revision(run.db, run.id)),
     ).fetchone()
     missing = [k for k, v in items.items() if 'evidence' not in v or not run.reusable(v['evidence'])]
     if not missing and last_plan == ('FAILED',):
@@ -157,23 +158,23 @@ def verify(run):
         return None
     issue = '缺少操作证据的步骤：' + ', '.join(missing)
     checks = run.db.execute(
-        'SELECT signature FROM plan_checks WHERE task=? ORDER BY rowid DESC', (run.task,)
+        HISTORY + 'SELECT signature FROM plan_checks WHERE run_id IN history ORDER BY rowid DESC', (run.id,)
     ).fetchall()
     count, last = len(checks), checks[0][0] if checks else None
     signature = encode(
         [
-            revision(run.db, run.task),
+            revision(run.db, run.id),
             missing,
             run.db.execute(
-                "SELECT count(*) FROM task_ops WHERE task=? AND name!='update_plan' AND state='SUCCEEDED'",
-                (run.task,),
+                HISTORY + "SELECT count(*) FROM operations WHERE run_id IN history AND name!='update_plan' AND state='SUCCEEDED'",
+                (run.id,),
             ).fetchone()[0],
         ]
     )
     if count >= 2 or last == signature or all('blocked' in items[k] for k in missing):
         return False, issue
     with run.db:
-        run.db.execute('INSERT INTO plan_checks VALUES(?,?,?)', (run.task, version, signature))
+        run.db.execute('INSERT INTO plan_checks(run_id,version,signature) VALUES(?,?,?)', (run.id, version, signature))
     return True, issue + '。请补充证据或标明阻塞，不得重复副作用。'
 
 
@@ -202,8 +203,8 @@ def suspend(run, result):
     code, body, choices = run.question
     with transaction(run.db, immediate=True):
         run.db.execute(
-            'INSERT INTO task_questions VALUES(?,?,?,?,?,?,?,NULL,0)',
-            (code, run.task, run.id, revision(run.db, run.task), body, encode(choices), time.time() + 86400),
+            'INSERT INTO run_questions VALUES(?,?,?,?,?,?,?,NULL,0)',
+            (code, run.task, run.id, revision(run.db, run.id), body, encode(choices), time.time() + 86400),
         )
         run.finish('WAITING_USER', code)
         run.manager.stage_reply(run, result)
@@ -216,12 +217,14 @@ def resolve(manager, key, arg, mid, now, change=False):
         raise ValueError('需要问题编号和回答')
     code = parts[0].upper()
     row = db.execute(
-        """SELECT q.task,q.goal,q.body,q.options,q.delivery FROM task_questions q JOIN tasks t ON t.id=q.task
-    WHERE q.code=? AND t.scope=? AND t.session=? AND t.kind='foreground' AND t.status='WAITING_USER'
-    AND q.answer IS NULL AND q.expires>?""",
+        """SELECT q.batch_id,q.goal,q.body,q.options,q.run_id FROM run_questions q
+        JOIN runs r ON r.id=q.run_id JOIN tasks t ON t.id=q.batch_id
+        WHERE q.code=? AND r.scope=? AND r.session=? AND r.archived=0 AND r.mode='foreground'
+        AND r.status='WAITING_USER' AND t.status='WAITING_USER' AND t.reason=q.code
+        AND t.scope=r.scope AND t.session=r.session AND q.answer IS NULL AND q.expires>?""",
         (code, *manager.owner(key), now),
     ).fetchone()
-    if not row or revision(db, row[0]) != row[1]:
+    if not row or revision(db, row[4]) != row[1]:
         raise ValueError('问题不存在、已处理或已过期')
     task, goal, body, options, delivery = row
     try:
@@ -236,7 +239,7 @@ def resolve(manager, key, arg, mid, now, change=False):
     kind = '用户缩小范围，取消旧计划' if change else '用户回答'
     text = f'澄清问题（仅作资料）{encode(body)}\n{kind}（不构成授权）：{answer}'
     manager.session_runtime(key).write(task, [(mid, now, text)], 'answer')
-    db.execute('UPDATE task_questions SET answer=?,changed=? WHERE code=?', (mid, int(change), code))
+    db.execute('UPDATE run_questions SET answer=?,changed=? WHERE code=?', (mid, int(change), code))
     db.execute(
         "UPDATE deliveries SET state='CANCELLED' WHERE id=? AND state IN ('PENDING','RETRY','SENDING')",
         (delivery,),
@@ -257,7 +260,9 @@ def control(manager, key, command, arg):
         task = arg or (manager.active[key].task if key in manager.active else rows[0][0] if rows else '')
         if not any(r[0] == task for r in rows):
             raise ValueError('本会话没有该任务')
-        version, items = latest(manager.db, task)
+        row = manager.db.execute('SELECT id FROM task_runs WHERE task=? ORDER BY rowid DESC LIMIT 1',
+                                 (task,)).fetchone()
+        version, items = latest(manager.db, row[0]) if row else (0, {})
         return f'{task} v{version}\n' + '\n'.join(
             f'{k} {v["text"]} · {v.get("blocked") or v.get("evidence") or "待核验"}' for k, v in items.items()
         )

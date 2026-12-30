@@ -171,7 +171,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         task = await self.submit(calls(ASK))
         code = self.one('SELECT code FROM task_questions')
         with self.db:
-            self.db.execute('UPDATE task_questions SET expires=0')
+            self.db.execute('UPDATE run_questions SET expires=0')
         with self.assertRaises(ValueError):
             self.m.control(self.key, '/answer', code + ' 1')
         self.m.control(self.key, '/stop', task)
@@ -210,8 +210,9 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.m.control(self.key, '/approve', run.review.code)
         await run.worker
         with self.db:
-            self.db.execute("UPDATE task_ops SET state='UNKNOWN'")
+            self.db.execute("UPDATE operations SET state='UNKNOWN'")
             self.db.execute("UPDATE tasks SET status='INTERRUPTED'")
+            self.db.execute("UPDATE runs SET status='INTERRUPTED', reason='PROCESS_CRASH'")
         path = self.root / 'new.md'
         path.write_text('changed')
         with self.assertRaises(ValueError):
@@ -253,3 +254,21 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         await self.submit(answer('hello'))
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.one('SELECT count(*) FROM plans'), 0)
+
+    async def test_run_inherits_evidence_only_from_its_continuation(self):
+        await self.submit(calls(READ, ASK))
+        source, evidence = self.db.execute(
+            "SELECT run_id,id FROM operations WHERE name='read_file'"
+        ).fetchone()
+        step = dict(id='A', text='check a', evidence=evidence)
+        await self.submit(calls(plan(0, step)), answer('unrelated'))
+        self.assertEqual(self.one('SELECT count(*) FROM plans'), 0)
+        self.script.extend([calls(plan(0, step)), answer('done')])
+        self.m.control(self.key, '/answer', self.one('SELECT code FROM run_questions') + ' 1')
+        resumed = self.m.active[self.key]
+        await resumed.worker
+        self.assertEqual(self.db.execute('SELECT run_id,inherited FROM plans').fetchall(), [(resumed.id, 0)])
+        self.assertEqual(self.db.execute('SELECT resumed_from,status FROM runs WHERE id=?',
+                                         (resumed.id,)).fetchone(), (source, 'COMPLETED'))
+        self.assertIn('read_file', self.m.control(self.key, '/audit', source))
+        self.assertNotIn('read_file', self.m.control(self.key, '/audit', resumed.id))

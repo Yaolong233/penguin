@@ -314,17 +314,21 @@ class TaskManager:
         )
         if not updated.rowcount:
             raise ValueError('任务状态已变化')
-        if self.agent.loop.workflow:
-            self.db.execute('INSERT OR IGNORE INTO history_limits SELECT ?,coalesce(max(rowid),0) FROM turns',
-                            (task,))
         if started is None:
             previous = self.db.execute(
-                """SELECT id FROM runs WHERE id=(
-                    SELECT id FROM task_runs WHERE task=? ORDER BY rowid DESC LIMIT 1)
-                    AND status IN ('PAUSED','INTERRUPTED','WAITING_USER')""", (task,)
+                """SELECT a.id,r.status FROM task_runs a LEFT JOIN runs r ON r.id=a.id
+                   WHERE a.task=? ORDER BY a.rowid DESC LIMIT 1""", (task,)
             ).fetchone()
+            if previous and previous[1] not in (*RESUMABLE, 'WAITING_USER'):
+                raise ValueError('无法确认前次执行状态，已阻止无上下文续跑')
             started = self._start_record(run, background=background,
                                          previous=previous[0] if previous else None)
+        self.db.execute("""UPDATE runs SET (guard,last_turn)=(
+            SELECT guard,last_turn FROM runs p WHERE p.id=runs.resumed_from)
+            WHERE id=? AND resumed_from IS NOT NULL""", (run.id,))
+        if self.agent.loop.workflow:
+            self.db.execute("""UPDATE runs SET last_turn=(SELECT coalesce(max(rowid),0) FROM turns)
+                               WHERE id=? AND last_turn IS NULL""", (run.id,))
         self.db.execute('INSERT INTO task_runs(id,task,started) VALUES(?,?,?)', (run.id, task, started))
 
     def _launch(self, run, background):
@@ -483,7 +487,10 @@ class TaskManager:
             raise ValueError('该任务包含子助手，请使用 --online --multi-agent 启动后再恢复。')
         if key[0] == CLI and not automatic and not job:
             from file_tools import reconcile
-            reconcile(self, task)
+            latest = self.db.execute('SELECT id FROM task_runs WHERE task=? ORDER BY rowid DESC LIMIT 1',
+                                     (task,)).fetchone()
+            if latest:
+                reconcile(self, latest[0])
         for (name,) in self.db.execute("SELECT name FROM task_ops WHERE task=? AND state='UNKNOWN'", (task,)):
             policy = policy_for(self.agent, name)
             if policy.side_effect or not policy.safe_retry:
@@ -696,6 +703,8 @@ class TaskManager:
             if any(r[1] in LIVE for kind in ('foreground', 'background') for r in self.rows(key, kind)):
                 raise ValueError('请先停止本会话中的任务')
             self.sessions.mark_reset(*key)
+            self.db.execute("UPDATE runs SET archived=1 WHERE scope=? AND session=?", self.owner(key))
+            self.db.execute("UPDATE file_backups SET archived=1 WHERE scope=? AND session=?", self.owner(key))
             self.db.execute("UPDATE input_queue SET status='ARCHIVED' WHERE scope=? AND session=?",
                             self.owner(key))
             self.db.execute(

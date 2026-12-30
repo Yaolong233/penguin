@@ -11,6 +11,7 @@ import time
 from uuid import uuid4
 
 from storage import transaction
+from run_journal import HISTORY, revision
 from budget import Limits
 from loop_guard import POLICIES, DEFAULT
 
@@ -127,10 +128,13 @@ def recover(db, scope, *, notify_interruption=False):
                         WHERE r.task=? AND r.reason IS NULL ORDER BY r.rowid DESC LIMIT 1""",
                         ('任务意外中断，未自动重跑，请联系助手所有者检查运行记录。', task))
                 db.execute("""UPDATE tool_decisions SET decision='CANCELLED',decided=?
-                    WHERE decision='WAITING' AND op IN (SELECT id FROM task_ops WHERE task=?)""",
+                    WHERE decision='WAITING' AND op IN (SELECT o.id FROM operations o
+                    JOIN task_runs r ON r.id=o.run_id WHERE r.task=? AND r.reason IS NULL)""",
                            (time.time(), task))
-                db.execute("UPDATE task_ops SET state='UNKNOWN' WHERE task=? AND state='RUNNING'", (task,))
-                db.execute("UPDATE task_ops SET state='CANCELLED' WHERE task=? AND state='PENDING'", (task,))
+                db.execute("""UPDATE operations SET state=CASE state
+                    WHEN 'RUNNING' THEN 'UNKNOWN' ELSE 'CANCELLED' END
+                    WHERE run_id IN (SELECT id FROM task_runs WHERE task=? AND reason IS NULL)
+                    AND state IN ('RUNNING','PENDING')""", (task,))
                 db.execute(
                     """UPDATE task_runs SET reason=?,incomplete=1
                     WHERE task=? AND reason IS NULL""",
@@ -261,7 +265,8 @@ class Run:
         return '\n\n'.join(
             row[0]
             for row in self.db.execute(
-                'SELECT text FROM task_inputs WHERE task=? ORDER BY rowid', (self.task,)
+                HISTORY + '''SELECT text FROM inputs WHERE run_id IN history
+                             OR inherited_by IN history ORDER BY rowid''', (self.id,)
             )
         )
 
@@ -309,18 +314,17 @@ class Run:
         self.check()
         ops = []
         with self.db:
-            goal = goal_revision(self.db, self.task)
+            goal = revision(self.db, self.id)
             for index, call in enumerate(reply['tool_calls']):
                 op = uuid4().hex
                 self.db.execute('INSERT INTO operation_evidence(op,goal) VALUES(?,?)', (op, goal))
                 ops.append(op)
                 fn = call['function']
                 self.db.execute(
-                    """INSERT INTO task_ops(id,task,run,batch,call_id,name,args,state,model_text)
-                    VALUES (?,?,?,?,?,?,?,'PENDING',?)""",
+                    """INSERT INTO operations(id,run_id,batch,call_id,name,args,state,model_text)
+                    VALUES (?,?,?,?,?,?,'PENDING',?)""",
                     (
                         op,
-                        self.task,
                         self.id,
                         self.budget.iterations,
                         call['id'],
@@ -334,12 +338,12 @@ class Run:
 
     def authorization(self):
         row = self.db.execute(
-            "SELECT version FROM tasks WHERE id=? AND scope=? AND session=? AND status='RUNNING'",
-            (self.task, *self.manager.owner(self.key)),
+            "SELECT version FROM runs WHERE id=? AND scope=? AND session=? AND archived=0 AND status='RUNNING'",
+            (self.id, *self.manager.owner(self.key)),
         ).fetchone()
         if not row:
-            raise ValueError('任务归属或状态已改变')
-        return row[0], goal_revision(self.db, self.task)
+            raise ValueError('执行归属或状态已改变')
+        return self.id, row[0], revision(self.db, self.id)
 
     def start_tool(self, op, policy, *, name, raw, call_id, authorization=None, decision=None):
         self.check()
@@ -360,9 +364,9 @@ class Run:
             ).fetchone():
                 raise ValueError('操作授权记录无效')
             if not self.db.execute(
-                """UPDATE task_ops SET state='RUNNING'
-                WHERE id=? AND task=? AND run=? AND state='PENDING' AND name=? AND args=? AND call_id=?""",
-                (op, self.task, self.id, name, raw, call_id),
+                """UPDATE operations SET state='RUNNING'
+                WHERE id=? AND run_id=? AND state='PENDING' AND name=? AND args=? AND call_id=?""",
+                (op, self.id, name, raw, call_id),
             ).rowcount:
                 raise ValueError('操作已领取或计划已变化，未执行')
             self.phase = 'EXECUTING_TOOL'
@@ -375,9 +379,14 @@ class Run:
     def record(self, op, state, text, ref=None):
         with self.db:
             version = self.file_versions.pop(op, None)
+            expected = 'PENDING' if state in ('SKIPPED', 'CANCELLED') else 'RUNNING'
+            if not self.db.execute(
+                'UPDATE operations SET state=?,result=?,ref=? WHERE id=? AND run_id=? AND state=?',
+                (state, text, ref, op, self.id, expected),
+            ).rowcount:
+                raise ValueError('操作不属于本次执行或已经结束')
             if version and state == 'SUCCEEDED':
                 self.db.execute('UPDATE operation_evidence SET path=?,digest=? WHERE op=?', (*version, op))
-            self.db.execute('UPDATE task_ops SET state=?,result=?,ref=? WHERE id=?', (state, text, ref, op))
             self.update()
         self.reads.discard(op)
         self.current_op = self.policy = None
@@ -422,13 +431,13 @@ class Run:
         # Caller may commit the final conversation row in this same transaction.
         self.update()
         self.db.execute(
-            """UPDATE task_ops SET state='UNKNOWN'
-            WHERE run=? AND state='RUNNING'""",
+            """UPDATE operations SET state='UNKNOWN'
+            WHERE run_id=? AND state='RUNNING'""",
             (self.id,),
         )
         self.db.execute(
-            """UPDATE task_ops SET state='CANCELLED'
-            WHERE run=? AND state='PENDING'""",
+            """UPDATE operations SET state='CANCELLED'
+            WHERE run_id=? AND state='PENDING'""",
             (self.id,),
         )
         self.db.execute('UPDATE task_runs SET reason=? WHERE id=?', (reason, self.id))
@@ -472,11 +481,11 @@ class Run:
         from file_tools import load, digest
 
         row = self.db.execute(
-            """SELECT o.name,coalesce(e.path,i.path),coalesce(e.digest,i.expected)
-               FROM task_ops o JOIN operation_evidence e ON e.op=o.id
+            HISTORY + """SELECT o.name,coalesce(e.path,i.path),coalesce(e.digest,i.expected)
+               FROM operations o JOIN operation_evidence e ON e.op=o.id
                LEFT JOIN operation_intents i ON i.op=o.id
-               WHERE o.id=? AND o.task=? AND e.goal=?""",
-            (op, self.task, goal_revision(self.db, self.task)),
+               WHERE o.id=? AND o.run_id IN history AND e.goal=?""",
+            (self.id, op, revision(self.db, self.id)),
         ).fetchone()
         if not row:
             return False
@@ -495,13 +504,13 @@ class Run:
 
     def snapshot(self):
         # Reconstruct from the journal, without replaying tool plans as commands.
-        count = self.db.execute('SELECT COUNT(*) FROM task_ops WHERE task=?', (self.task,)).fetchone()[0]
+        count = self.db.execute(HISTORY + 'SELECT COUNT(*) FROM operations WHERE run_id IN history', (self.id,)).fetchone()[0]
         if not count:
             return {}
         ops = self.db.execute(
-            """SELECT id,name,args,state,result,ref,model_text FROM task_ops
-            WHERE task=? ORDER BY rowid DESC""",
-            (self.task,),
+            HISTORY + """SELECT id,name,args,state,result,ref,model_text FROM operations
+            WHERE run_id IN history ORDER BY rowid DESC""",
+            (self.id,),
         )
         tail, used = [], 0
         for op, name, args, state, result, ref, caption in ops:
@@ -530,18 +539,18 @@ class Run:
 
     def restore_guard(self, guard):
         self.guard = guard
-        saved = self.db.execute('SELECT guard FROM tasks WHERE id=?', (self.task,)).fetchone()[0]
+        saved = self.db.execute('SELECT guard FROM runs WHERE id=?', (self.id,)).fetchone()[0]
         if saved:
             guard.restore(json.loads(saved))
 
     def save_guard(self):
         with self.db:
-            self.db.execute('UPDATE tasks SET guard=? WHERE id=?', (encode(self.guard.snapshot()), self.task))
+            self.db.execute('UPDATE runs SET guard=? WHERE id=?', (encode(self.guard.snapshot()), self.id))
             self.update()
 
     def lookup(self, key, index):
         row = self.db.execute(
-            'SELECT id,result FROM task_ops WHERE task=? AND ref=?', (self.task, f'{key}:{index}')
+            HISTORY + 'SELECT id,result FROM operations WHERE run_id IN history AND ref=?', (self.id, f'{key}:{index}')
         ).fetchone()
         if row:
             return row[1] if self.reusable(row[0]) else None

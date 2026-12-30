@@ -16,7 +16,7 @@ const modules = `
   agent app_protocol app_server application approvals attachments budget channel_io
   command_tool compaction consolidation context_builder date_tools delegation diagnostics
   embeddings extensions extraction file_tools governance loop loop_guard memory memory_records
-  preferences protection provider recall reminders run_store runtime services session_runtime sharing skills storage
+  preferences protection provider recall reminders run_journal run_store runtime services session_runtime sharing skills storage
   tasks tool_registry web_tools workflow workspace
 `.trim().split(/\s+/)
 for (const module of modules) cpSync(join('..', module+'.py'), join(out, module+'.py'))

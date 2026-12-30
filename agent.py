@@ -355,8 +355,8 @@ class Agent:
                     run.at('PREPARING')
                     with transaction(run.db):
                         run.db.execute('UPDATE task_runs SET result_key=? WHERE id=?',(recall.key,run.id))
-                boundary = run.db.execute('SELECT last_turn FROM history_limits WHERE task=?',
-                                          (run.task,)).fetchone() if run else None
+                boundary = run.db.execute('SELECT last_turn FROM runs WHERE id=?',
+                                          (run.id,)).fetchone() if run else None
                 context = await self.build_context(request, name, recall, run.snapshot() if run else None,
                                                    budget, through=boundary[0] if boundary else None)
                 if run:

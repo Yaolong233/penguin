@@ -314,7 +314,12 @@ def _version_fifteen(db):
     install(db)
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen)
+def _version_sixteen(db):
+    from run_journal import install
+    install(db)
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen, _version_sixteen)
 
 
 def open_database(path, *, events_changed=None):

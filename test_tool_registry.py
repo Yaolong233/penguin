@@ -230,9 +230,10 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
     async def test_approval_does_not_survive_changed_intent_or_stop(self):
         for change in (
             "UPDATE tool_decisions SET code='different'",
-            "UPDATE task_ops SET args='{}'",
-            "UPDATE task_ops SET state='UNKNOWN'",
+            "UPDATE operations SET args='{}'",
+            "UPDATE operations SET state='UNKNOWN'",
             "UPDATE tasks SET version=version+1",
+            "UPDATE runs SET version=version+1",
             "UPDATE governance SET epoch=epoch+2",
             "UPDATE tool_decisions SET decision='REJECTED'",
         ):
@@ -303,3 +304,27 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(m.jobs[job].worker, 2)
         self.assertNotIn('read_file', self.requests[-1][1])
         self.assertIn('DENIED', m.control(key, '/audit', job))
+
+    async def test_new_run_cannot_reassign_or_finish_a_previous_operation(self):
+        import sqlite3
+        import approvals
+
+        m, key, worker = self.launch('{"text":"original"}')
+        await self.pending(m, key)
+        previous = m.active[key]
+        op = m.db.execute('SELECT id FROM operations WHERE run_id=?', (previous.id,)).fetchone()[0]
+        m.control(key, '/pause')
+        await worker
+        m.control(key, '/continue')
+        code = await self.pending(m, key)
+        current = m.active[key]
+        with self.assertRaises(sqlite3.IntegrityError), m.db:
+            m.db.execute('UPDATE operations SET run_id=? WHERE id=?', (current.id, op))
+        with self.assertRaises(ValueError):
+            current.record(op, 'SUCCEEDED', 'forged')
+        approvals.record(current, op, 'APPROVED', code)
+        self.assertEqual(m.db.execute("""SELECT o.state,d.decision FROM operations o
+            JOIN tool_decisions d ON d.op=o.id WHERE o.id=?""", (op,)).fetchone(), ('CANCELLED', 'CANCELLED'))
+        m.control(key, '/deny', code)
+        await current.worker
+        self.assertFalse(self.calls)

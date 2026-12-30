@@ -108,3 +108,51 @@ class RunStoreTests(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 run_store.start(db, OWNER, 'duplicate', started=3, mode='background', pid=2,
                                 limits={}, resumed_from='r')
+
+    def seed_v15(self):
+        with closing(self.legacy()) as db, db:
+            db.execute("""INSERT INTO tasks(id,scope,session,status,reason,limits_json,updated,guard)
+                          VALUES('work','local','main','PAUSED','USER_PAUSE','{}',1,'{}')""")
+            for uid in ('old', 'last'):
+                db.execute("INSERT INTO task_runs(id,task,started,reason) VALUES(?,'work',1,'USER_PAUSE')", (uid,))
+            db.execute("""INSERT INTO task_ops(id,task,run,batch,call_id,name,args,state,result)
+                          VALUES('op','work','old',1,'call','read_file','{}','SUCCEEDED','text')""")
+            db.execute("INSERT INTO tool_decisions VALUES('op',NULL,'AUTO',1,1)")
+            db.execute("INSERT INTO plans VALUES('work',1,1,'{}')")
+            db.execute("INSERT INTO plan_checks VALUES('work',1,'check')")
+            db.execute("INSERT INTO history_limits VALUES('work',7)")
+            db.execute("INSERT INTO file_backups VALUES('b','work','a.md',X'6162','hash',1)")
+            db.execute("INSERT INTO task_inputs VALUES('input','work',0,'read')")
+        with closing(sqlite3.connect(self.path)) as db, storage.transaction(db):
+            for migration in storage.MIGRATIONS[13:15]:
+                migration(db)
+            db.execute('PRAGMA user_version=15')
+
+    def test_v15_journal_preserves_origin_without_inventing_approval_or_backup_links(self):
+        from run_journal import HISTORY, revision
+        self.seed_v15()
+        with closing(storage.open_database(self.path)) as db, db:
+            self.assertEqual(db.execute("""SELECT run_id,result,decision FROM operations o
+                JOIN tool_decisions d ON d.op=o.id""").fetchall(), [('old', 'text', 'AUTO')])
+            self.assertEqual(db.execute("SELECT last_turn,guard FROM runs WHERE id='last'").fetchone(), (7, '{}'))
+            for table in ('plans', 'plan_checks'):
+                self.assertEqual(db.execute(f'SELECT run_id,inherited FROM {table}').fetchall(), [('last', 1)])
+            self.assertEqual(db.execute('SELECT op,scope,session,original FROM file_backups').fetchone(),
+                             (None, 'local', 'main', b'ab'))
+            run_store.start(db, OWNER, 'next', mode='foreground', started=3, limits={}, pid=2,
+                            resumed_from='last')
+            self.assertEqual(revision(db, 'next'), 1)
+            self.assertEqual(db.execute(HISTORY + 'SELECT id FROM operations WHERE run_id IN history',
+                                        ('next',)).fetchall(), [('op',)])
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+
+    def test_v15_mismatched_operation_aborts_atomically(self):
+        self.seed_v15()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE task_ops SET run='missing'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            storage.open_database(self.path)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (15,))
+            self.assertEqual(db.execute('SELECT run FROM task_ops').fetchone(), ('missing',))
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='prior_attempts'").fetchone())

@@ -309,6 +309,7 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         with self.db:
             self.db.execute("UPDATE tasks SET status='RUNNING',pid=NULL")
             self.db.execute('UPDATE task_runs SET reason=NULL')
+            self.db.execute("UPDATE runs SET status='RUNNING',reason=NULL,ended=NULL")
             self.db.execute("UPDATE delegations SET state='RUNNING',report=NULL WHERE rowid=2")
         recover(self.db, self.sessions.scope(CLI))
         self.assertEqual(self.rows(), [('COMPLETED',), ('PENDING',)])

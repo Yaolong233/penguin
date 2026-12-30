@@ -339,6 +339,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.db.execute('DELETE FROM turns')
             self.db.execute("UPDATE tasks SET status='RUNNING',answer=NULL,pid=NULL")
             self.db.execute('UPDATE task_runs SET reason=NULL')
+            self.db.execute("UPDATE runs SET status='RUNNING',reason=NULL,ended=NULL")
         g.recover()
         g.recover()
         self.assertTrue((await g.receive(item)).duplicate)

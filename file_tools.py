@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from loop import invoke
 from loop_guard import ToolPolicy
+from run_journal import HISTORY
 from runtime import CURRENT_RUN
 from tool_registry import Tool, PreparedChange
 
@@ -243,8 +244,8 @@ class FileTools:
     async def restore(self, path, backup_id):
         run = CURRENT_RUN.get()
         row = self.db.execute(
-            """SELECT b.original,b.after_hash FROM file_backups b JOIN tasks t ON t.id=b.task
-             WHERE b.id=? AND b.path=? AND t.scope=? AND t.session=? AND t.kind!='archived'""",
+            """SELECT b.original,b.after_hash FROM file_backups b
+             WHERE b.id=? AND b.path=? AND b.scope=? AND b.session=? AND b.archived=0""",
             (backup_id, path, *run.manager.owner(run.key)),
         ).fetchone()
         if not row:
@@ -265,18 +266,24 @@ class FileTools:
 
         async def commit():
             run = CURRENT_RUN.get()
+            backup = ''
             with self.db:
+                if not self.db.execute(
+                    "SELECT 1 FROM operations WHERE id=? AND run_id=? AND state='RUNNING'",
+                    (run.current_op, run.id),
+                ).fetchone():
+                    raise ValueError('写入操作未被本次执行领取')
                 self.db.execute('INSERT INTO operation_intents VALUES(?,?,?,?)',
                                 (run.current_op, path, digest(data), digest(version.data) if version else None))
-            backup = ''
-            if version:
-                key = uuid4().hex[:16]
-                with self.db:
+                if version:
+                    key = uuid4().hex[:16]
                     self.db.execute(
-                        'INSERT INTO file_backups VALUES(?,?,?,?,?,?)',
-                        (key, CURRENT_RUN.get().task, path, version.data, digest(data), time.time()),
+                        '''INSERT INTO file_backups(id,op,scope,session,path,original,after_hash,created)
+                           VALUES(?,?,?,?,?,?,?,?)''',
+                        (key, run.current_op, *run.manager.owner(run.key), path,
+                         version.data, digest(data), time.time()),
                     )
-                backup = f' · 备份 {key}'
+                    backup = f' · 备份 {key}'
             try:
                 written = await invoke(publish, self.root, path, version, data, location)
             except (FileExistsError, FileNotFoundError, ValueError):
@@ -296,8 +303,8 @@ class FileTools:
 
 def backups(manager, key):
     rows = manager.db.execute(
-        """SELECT b.id,b.path,b.created FROM file_backups b JOIN tasks t ON t.id=b.task
-        WHERE t.scope=? AND t.session=? AND t.kind!='archived' ORDER BY b.rowid DESC LIMIT 30""",
+        """SELECT b.id,b.path,b.created FROM file_backups b
+        WHERE b.scope=? AND b.session=? AND b.archived=0 ORDER BY b.rowid DESC LIMIT 30""",
         manager.owner(key),
     )
     return (
@@ -308,12 +315,13 @@ def backups(manager, key):
     )
 
 
-def reconcile(manager, task):
+def reconcile(manager, uid):
     """Confirm current bytes only. Never replay a write or infer who wrote it."""
     registry = manager.agent.loop.execute
     rows = manager.db.execute(
-        """SELECT o.id,o.name,i.path,i.expected FROM task_ops o JOIN operation_intents i ON i.op=o.id
-           WHERE o.task=? AND o.state='UNKNOWN'""", (task,)
+        HISTORY + """SELECT o.id,o.name,i.path,i.expected FROM operations o
+           JOIN operation_intents i ON i.op=o.id
+           WHERE o.run_id IN history AND o.state='UNKNOWN'""", (uid,)
     ).fetchall()
     for op, name, path, expected in rows:
         if not registry.allowed(name) or not registry.allowed('read_file') or 'read_file' in registry.reviewed:
@@ -325,6 +333,6 @@ def reconcile(manager, task):
             continue
         with manager.db:
             manager.db.execute(
-                """UPDATE task_ops SET state='SUCCEEDED',result=? WHERE id=? AND state='UNKNOWN'""",
+                """UPDATE operations SET state='SUCCEEDED',result=? WHERE id=? AND state='UNKNOWN'""",
                 (f'核对时 {path} 内容符合预期，无法确认写入者，请勿重写。', op),
             )

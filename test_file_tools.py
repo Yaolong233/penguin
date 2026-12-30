@@ -145,3 +145,17 @@ class FileTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('secret', result)
         self.assertNotIn('link.md', result)
         self.assertNotIn('a.md', search(self.root, 'needle', 'other'))
+
+    async def test_backup_belongs_to_one_approved_operation_and_reset_hides_it(self):
+        self.file.write_text('old')
+        result = await self.action('edit_file', path='a.md', old='old', new='new')
+        bid = result.split()[-1]
+        row = self.m.db.execute("""SELECT b.legacy_task,r.session,o.name,o.state,d.decision
+            FROM file_backups b JOIN operations o ON o.id=b.op JOIN runs r ON r.id=o.run_id
+            JOIN tool_decisions d ON d.op=o.id JOIN operation_intents i ON i.op=o.id
+            WHERE b.id=? AND b.path=i.path AND b.after_hash=i.expected""", (bid,)).fetchone()
+        self.assertEqual(row, (None, self.key[1], 'edit_file', 'SUCCEEDED', 'APPROVED'))
+        self.m.reset(self.key)
+        self.assertNotIn(bid, backups(self.m, self.key))
+        self.assertIn('工具失败', await self.action('restore_file', None, path='a.md', backup_id=bid))
+        self.assertEqual(self.file.read_text(), 'new')
