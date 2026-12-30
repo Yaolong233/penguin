@@ -13,7 +13,7 @@ from app_protocol import MAX_FRAME, MAX_RESULT, Protocol, encode, error
 from application import ModelProfile, RuntimeConfig, build_agent
 from provider import configuration
 from services import LocalService
-from tasks import TaskManager
+from run_manager import RunManager
 from workspace import Workspace
 
 
@@ -62,7 +62,7 @@ async def serve(options, output, *, model_factory=None):
         with closing(sessions.db):
             agent = build_agent(sessions, ws, config, [], lambda _: None, model_factory=model_factory)
             # Events signal pending approvals. Replies stay pending until delivery.ack.
-            manager = TaskManager(agent, lambda *_: True, auto_deliver=False)
+            manager = RunManager(agent, lambda *_: True, auto_deliver=False)
             service = LocalService(manager, online=options.online)
             rpc = Protocol(service, send, online=options.online)
 

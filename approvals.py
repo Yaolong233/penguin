@@ -105,7 +105,7 @@ def control(manager, key, command, arg):
             FROM operations o JOIN runs r ON r.id=o.run_id
             LEFT JOIN tool_decisions d ON d.op=o.id
             WHERE r.scope=? AND r.session=? AND r.archived=0
-            AND (?='' OR r.id=? OR r.id IN (SELECT id FROM task_runs WHERE task=?))
+            AND (?='' OR r.id=? OR r.timeline_id=?)
             ORDER BY o.rowid DESC LIMIT 30""",
             (*manager.owner(key), arg, arg, arg),
         )

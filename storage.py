@@ -357,7 +357,12 @@ def _version_nineteen(db):
     db.execute('CREATE INDEX holds_actor ON budget_holds(actor_run_id)')
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen, _version_sixteen, _version_seventeen, _version_eighteen, _version_nineteen)
+def _version_twenty(db):
+    from session_runtime import install_run_views
+    install_run_views(db)
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen, _version_sixteen, _version_seventeen, _version_eighteen, _version_nineteen, _version_twenty)
 
 
 def open_database(path, *, events_changed=None):

@@ -1,6 +1,6 @@
 """Transport-independent application boundary for a trusted local client.
 
-Use on the TaskManager's event loop. A workspace is bound at construction,
+Use on the RunManager's event loop. A workspace is bound at construction,
 and every task operation targets an explicit session, never a window's selection.
 """
 import asyncio
@@ -11,7 +11,7 @@ import run_store
 from agent import LOCAL_USER
 from diagnostics import KINDS, PURPOSES, STATES, TOOLS
 from storage import transaction
-from tasks import Submission
+from session_runtime import Submission
 
 
 @dataclass(frozen=True)
@@ -159,10 +159,10 @@ class LocalService:
 
     def _runs(self, key, uid=None, *, foreground=False):
         manager = self._manager
-        sql = """SELECT r.id,r.mode,CASE WHEN c.revoked=1 THEN 'CANCELLED' ELSE r.status END,
-            r.phase,r.reason,r.parent_run_id,r.branch_id,r.resumed_from,r.retry_of,
+        sql = """SELECT r.id,r.mode,coalesce(h.status,r.status),
+            r.phase,coalesce(h.reason,r.reason),r.parent_run_id,r.branch_id,r.resumed_from,r.retry_of,
             r.calls,r.tokens,r.incomplete
-            FROM runs r LEFT JOIN run_checkpoints c ON c.run_id=r.id
+            FROM runs r LEFT JOIN run_heads_view h ON h.run_id=r.id
             WHERE r.scope=? AND r.session=? AND r.archived=0"""
         args = manager.owner(key)
         if uid is not None:
@@ -171,7 +171,7 @@ class LocalService:
         if foreground:
             sql += " AND r.mode='foreground' AND r.parent_run_id IS NULL"
         sql += """ ORDER BY r.status IN ('RUNNING','PAUSING','CANCELLING') DESC,
-                   r.rowid DESC LIMIT ?"""
+                   r.execution_seq DESC LIMIT ?"""
         for row in manager.db.execute(sql, (*args, 1 if foreground else 100)):
             worker = manager.jobs.get(row[0]) if row[1] == 'background' else manager.active.get(key)
             owned = worker is not None and worker.id == (row[5] or row[0])
@@ -225,17 +225,17 @@ class LocalService:
         manager = self._manager
         rows = manager.db.execute("""
             SELECT t.id,t.kind,t.status,t.phase,t.reason,t.held,
-                (SELECT id FROM task_runs WHERE task=t.id ORDER BY rowid DESC LIMIT 1),
+                (SELECT id FROM runs WHERE timeline_id=t.id AND parent_run_id IS NULL ORDER BY execution_seq DESC LIMIT 1),
                 coalesce(sum(r.tokens),0),coalesce(max(r.incomplete),0),
-                (SELECT count(*) FROM task_ops WHERE task=t.id AND state='UNKNOWN')
-            FROM session_items t LEFT JOIN task_runs r ON r.task=t.id
-            WHERE t.scope=? AND t.session=? AND t.kind IN ('foreground','background')
+                (SELECT count(*) FROM operations o JOIN runs a ON a.id=o.run_id WHERE a.timeline_id=t.id AND state='UNKNOWN')
+            FROM session_items t LEFT JOIN runs r ON r.timeline_id=t.id AND r.parent_run_id IS NULL
+            WHERE t.scope=? AND t.session=? AND (r.id IS NULL OR r.id!=t.id) AND t.kind IN ('foreground','background')
                 AND (? IS NULL OR t.id=?)
             GROUP BY t.id ORDER BY t.updated DESC,t.id
         """, (*manager.owner(key), task_id, task_id))
         for task, kind, status, phase, reason, held, run_id, tokens, incomplete, unknown in rows:
             run = manager.jobs.get(run_id) if kind == 'background' else manager.active.get(key)
-            owned = run is not None and run.id == run_id and run.task == task
+            owned = run is not None and run.id == run_id and run.timeline_id == task
             # WAITING_USER stores a question code in reason. Never serialize it here.
             yield TaskState(task, kind, status, phase, reason if reason in STATES else None,
                             bool(held), run_id, owned,
@@ -255,19 +255,19 @@ class LocalService:
         if review and not review.response.done():
             remaining = review.deadline - time.monotonic()
             if remaining > 0:
-                return PendingApproval(run.task, run.id, review.code, review.preview, remaining)
+                return PendingApproval(run.timeline_id, run.id, review.code, review.preview, remaining)
         return None
 
     def decide(self, session, run_id, code, allow):
         run = self._manager.active.get(self._key(session))
         if not run or run.id != run_id:
             raise ValueError('审批对应的执行已失效')
-        self.resolve_approval(session, run.task, run_id, code, allow=allow)
+        self.resolve_approval(session, run.timeline_id, run_id, code, allow=allow)
 
     def resolve_approval(self, session, task_id, run_id, code, *, allow):
         run = self._manager.active.get(self._key(session))
         if (type(allow) is not bool or not run or run.requested or not run.review
-                or run.task != task_id or run.id != run_id):
+                or run.timeline_id != task_id or run.id != run_id):
             raise ValueError('无效的审批请求')
         run.review.resolve(code, 'APPROVED' if allow else 'REJECTED')
 

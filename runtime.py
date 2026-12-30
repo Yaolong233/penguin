@@ -1,4 +1,4 @@
-"""Durable task/run journal. All SQLite transitions run on the owning event loop."""
+"""Durable Run journal. All SQLite transitions run on the owning event loop."""
 
 import governance
 import asyncio
@@ -82,7 +82,7 @@ def remaining(db, task, extra=None):
         spent = db.execute(HISTORY + """SELECT sum(iterations),sum(tools),sum(tokens),sum(elapsed)
                                       FROM runs WHERE id IN history""", (uid,)).fetchone()
     else:
-        stored = json.loads(db.execute('SELECT limits_json FROM tasks WHERE id=?', (task,)).fetchone()[0])
+        stored = json.loads(db.execute('SELECT limits_json FROM input_queue WHERE id=?', (task,)).fetchone()[0])
         spent = (0, 0, 0, 0)
     for k, v in (extra or {}).items():
         if k not in stored or stored[k] is None or not isinstance(v, int) or v <= 0:
@@ -103,7 +103,7 @@ def policy_for(agent, name):
 
 class Run:
     def __init__(self, manager, key, task, limits):
-        self.manager, self.key, self.task = manager, key, task
+        self.manager, self.key, self.timeline_id = manager, key, task
         self.context_key = key
         self.db = manager.db
         self.id = uuid4().hex
@@ -129,13 +129,18 @@ class Run:
         from attachments import evidence
         self.attachments = evidence(self)
         self.narrowed = bool(self.db.execute(
-            'SELECT 1 FROM task_questions WHERE task=? AND changed=1', (task,)
+            'SELECT 1 FROM run_questions WHERE batch_id=? AND changed=1', (task,)
         ).fetchone())
         self.question = self.prompt = None
         self.team = None
         self.children = {}
         self.children_closed = False
         self.started = time.monotonic()
+
+    @property
+    def task(self):
+        """v1 handle for clients that still address a whole execution timeline."""
+        return self.timeline_id
 
     @property
     def accepting(self):
@@ -150,7 +155,7 @@ class Run:
                 if required:
                     self.reason = 'CHILD_ERROR'
                     raise RuntimeError('必要子任务未成功完成，任务已中断。')
-                self.manager.notify(self.key, f'[{self.task}] 可选子任务未成功完成。')
+                self.manager.notify(self.key, f'[{self.timeline_id}] 可选子任务未成功完成。')
 
     async def join_children(self):
         while self.children:
@@ -161,7 +166,7 @@ class Run:
                 if any(self.children.values()):
                     self.reason = 'CHILD_TIMEOUT'
                     raise RuntimeError('等待必要子任务超时，任务已中断。')
-                self.manager.notify(self.key, f'[{self.task}] 可选子任务已超时，正在取消。')
+                self.manager.notify(self.key, f'[{self.timeline_id}] 可选子任务已超时，正在取消。')
                 await self.close_children()
         self.children_closed = True
 
@@ -207,13 +212,13 @@ class Run:
                 ),
             )
             governance.sync_run(self.db, self.id)
-        self.db.execute('UPDATE tasks SET phase=?,updated=? WHERE id=?', (self.phase, time.time(), self.task))
+        self.db.execute('UPDATE runs SET updated=? WHERE id=?', (time.time(), self.id))
 
     def observe(self, event, state):
         observer = getattr(self.manager.agent, 'observer', None)
         if observer:
             try:
-                observer(dict(event=event, state=state, task=self.task, run=self.id))
+                observer(dict(event=event, state=state, task=self.timeline_id, run=self.id))
             except Exception:
                 logging.warning('忽略观察器异常')
 
@@ -236,7 +241,7 @@ class Run:
     def add(self, text, redirect, mid, received):
         with self.db:
             self.manager.session_runtime(self.key).write(
-                self.task, [(mid, received, text)], 'interrupt' if redirect else 'steer', self.id)
+                self.timeline_id, [(mid, received, text)], 'interrupt' if redirect else 'steer', self.id)
         self.append_committed(text, redirect)
 
     def append_committed(self, text, redirect):
@@ -365,8 +370,6 @@ class Run:
                    AND status IN ('RUNNING','PAUSING') AND archived=0""",
                 (status, reason, self.id, *self.manager.owner(self.key)),
             ).rowcount
-            if changed:
-                self.db.execute('UPDATE tasks SET status=?,reason=? WHERE id=?', (status, reason, self.task))
         if not changed:
             return
         self.requested = reason
@@ -389,18 +392,13 @@ class Run:
             except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError):
                 self.manager.notify(self.key, '未确认工具退出，将继续追踪。')
         await asyncio.sleep(3)
-        self.manager.notify(self.key, f'{self.task} 仍在清理，未启动后续操作。')
+        self.manager.notify(self.key, f'{self.timeline_id} 仍在清理，未启动后续操作。')
 
     def finish(self, status, reason, answer=None):
         # Caller may commit the final conversation row in this same transaction.
         self.update()
         recovery.settle(self.db, self.id, status, reason)
-        self.db.execute('UPDATE background_runs SET answer=? WHERE run_id=?', (answer, self.id))
-        self.db.execute(
-            """UPDATE tasks SET status=?,reason=?,pid=NULL,answer=?,updated=?
-            WHERE id=?""",
-            (status, reason, answer, time.time(), self.task),
-        )
+        self.db.execute('UPDATE runs SET answer=?,updated=? WHERE id=?', (answer, time.time(), self.id))
 
     def completed(self, result):
         status = 'COMPLETED' if result.stop_reason == 'completed' else 'INTERRUPTED'

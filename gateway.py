@@ -10,7 +10,7 @@ from typing import Protocol
 
 from agent import MessageSource
 from channel_io import Acceptance, Reply
-from tasks import TaskManager
+from run_manager import RunManager
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,7 @@ class Gateway:
         grants = {source: (READ_TOOLS if source in readers else frozenset()) for source in self.peers}
         if agent.loop.workflow:
             grants = {source: allowed | {'ask_user', 'update_plan'} for source, allowed in grants.items()}
-        self.manager = TaskManager(agent, lambda *_: None, channels, remote=True, grants=grants)
+        self.manager = RunManager(agent, lambda *_: None, channels, remote=True, grants=grants)
         self.manager.allow_media = getattr(adapter,'attachments',False)
         self.keys = {source: self.manager.key(source) for source in self.peers}
         if len(self.keys) == 1:

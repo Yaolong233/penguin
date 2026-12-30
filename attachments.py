@@ -138,9 +138,9 @@ def store(db, mid, records):
 
 def evidence(run):
     rows = run.db.execute(
-        """SELECT e.expires,e.payload FROM attachment_evidence e JOIN task_inputs i
-        ON i.id=e.input WHERE i.task=? ORDER BY i.rowid""",
-        (run.task,),
+        """SELECT e.expires,e.payload FROM attachment_evidence e JOIN inputs i
+        ON i.id=e.input WHERE i.batch_id=? ORDER BY i.rowid""",
+        (run.timeline_id,),
     ).fetchall()
     if not rows:
         return []

@@ -204,7 +204,7 @@ def suspend(run, result):
     with transaction(run.db, immediate=True):
         run.db.execute(
             'INSERT INTO run_questions VALUES(?,?,?,?,?,?,?,NULL,0)',
-            (code, run.task, run.id, revision(run.db, run.id), body, encode(choices), time.time() + 86400),
+            (code, run.timeline_id, run.id, revision(run.db, run.id), body, encode(choices), time.time() + 86400),
         )
         run.finish('WAITING_USER', code)
         run.manager.stage_reply(run, result)
@@ -218,10 +218,10 @@ def resolve(manager, key, arg, mid, now, change=False):
     code = parts[0].upper()
     row = db.execute(
         """SELECT q.batch_id,q.goal,q.body,q.options,q.run_id FROM run_questions q
-        JOIN runs r ON r.id=q.run_id JOIN tasks t ON t.id=q.batch_id
+        JOIN runs r ON r.id=q.run_id JOIN run_checkpoints c ON c.run_id=r.id
         WHERE q.code=? AND r.scope=? AND r.session=? AND r.archived=0 AND r.mode='foreground'
-        AND r.status='WAITING_USER' AND t.status='WAITING_USER' AND t.reason=q.code
-        AND t.scope=r.scope AND t.session=r.session AND q.answer IS NULL AND q.expires>?""",
+        AND r.status='WAITING_USER' AND c.revoked=0 AND c.consumed_by IS NULL
+        AND c.version=r.version AND q.batch_id=r.timeline_id AND q.answer IS NULL AND q.expires>?""",
         (code, *manager.owner(key), now),
     ).fetchone()
     if not row or revision(db, row[4]) != row[1]:
@@ -244,10 +244,6 @@ def resolve(manager, key, arg, mid, now, change=False):
         "UPDATE deliveries SET state='CANCELLED' WHERE id=? AND state IN ('PENDING','RETRY','SENDING')",
         (delivery,),
     )
-    db.execute(
-        'UPDATE tasks SET status=?,reason=?,held=0,updated=? WHERE id=?',
-        (status, 'ANSWERED' if status == 'PENDING' else 'BUDGET_LIMIT', now, task),
-    )
     if status == 'PENDING':
         db.execute("""INSERT INTO input_queue(id,scope,session,status,held,updated,mode)
                       VALUES(?,?,?,'PENDING',0,?,'answer')""", (task, *manager.owner(key), now))
@@ -257,10 +253,10 @@ def resolve(manager, key, arg, mid, now, change=False):
 def control(manager, key, command, arg):
     if command == '/plan':
         rows = manager.rows(key)
-        task = arg or (manager.active[key].task if key in manager.active else rows[0][0] if rows else '')
+        task = arg or (manager.active[key].timeline_id if key in manager.active else rows[0][0] if rows else '')
         if not any(r[0] == task for r in rows):
             raise ValueError('本会话没有该任务')
-        row = manager.db.execute('SELECT id FROM task_runs WHERE task=? ORDER BY rowid DESC LIMIT 1',
+        row = manager.db.execute('SELECT id FROM runs WHERE timeline_id=? AND parent_run_id IS NULL ORDER BY execution_seq DESC LIMIT 1',
                                  (task,)).fetchone()
         version, items = latest(manager.db, row[0]) if row else (0, {})
         return f'{task} v{version}\n' + '\n'.join(
@@ -269,6 +265,6 @@ def control(manager, key, command, arg):
     with transaction(manager.db, immediate=True):
         task = resolve(manager, key, arg, uuid4().hex, time.time(), command == '/change')
     manager._advance(key)
-    if manager.db.execute('SELECT reason FROM tasks WHERE id=?', (task,)).fetchone()[0] == 'BUDGET_LIMIT':
+    if manager.db.execute('SELECT reason FROM session_items WHERE id=?', (task,)).fetchone()[0] == 'BUDGET_LIMIT':
         return '回答已保存，剩余额度不足，请用 /continue ' + task + ' 追加额度。'
     return '已接收 ' + task

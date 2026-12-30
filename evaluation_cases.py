@@ -16,7 +16,7 @@ from gateway import Gateway, Incoming
 from provider import Completion
 from reminders import Reminders
 from sharing import Sharing
-from tasks import Channel, TaskManager
+from run_manager import Channel, RunManager
 from workspace import Workspace
 
 GROUPS = {
@@ -91,7 +91,7 @@ class Lab:
             multi_agent=self.case.startswith('C') or self.case == 'P04',
             context=ContextBudget(28000) if self.case in ('M04', 'M05', *COMPRESSION) else ContextBudget(),
         )
-        self.manager = TaskManager(self.agent, lambda *_: None)
+        self.manager = RunManager(self.agent, lambda *_: None)
         self.stack.push_async_callback(self.manager.close)
         self.key = self.manager.key(CLI)
 
@@ -169,7 +169,7 @@ class Lab:
             else:
                 self.manager.control(self.key, '/deny' if review == 'deny' else '/approve', code)
         await run.worker
-        return run.task
+        return run.timeline_id
 
     def facts(self, actual, required):
         self.row.update(evidence=len(set(actual) & set(required)), required=len(set(required)))
@@ -260,7 +260,7 @@ async def documents(lab):
         response(actions=[('read_file', dict(path=p)) for p in paths]),
         resolve,
     )
-    body = lab.one('SELECT answer FROM tasks')
+    body = lab.one('SELECT answer FROM runs WHERE parent_run_id IS NULL ORDER BY rowid DESC LIMIT 1')
     expected = (
         '未找到地点依据'
         if case == 'D05'
@@ -398,7 +398,6 @@ async def tools_case(lab):
         stamp = path.stat().st_mtime_ns
         with lab.db:
             lab.db.execute("UPDATE operations SET state='UNKNOWN'")
-            lab.db.execute("UPDATE tasks SET status='INTERRUPTED'")
             lab.db.execute("UPDATE runs SET status='INTERRUPTED', reason='PROCESS_CRASH'")
         await lab.reopen()
         lab.script.append(response('已核验'))
@@ -596,7 +595,7 @@ async def compression(lab):
 
     with patch.object(Compactor, 'prepare', original) if lab.case == 'X01' else nullcontext():
         await lab.ask('核对凭证及最新交付日', decide, *([decide] if lab.case == 'X03' else []))
-    answer = lab.one('SELECT answer FROM tasks') or ''
+    answer = lab.one('SELECT answer FROM runs WHERE parent_run_id IS NULL ORDER BY rowid DESC LIMIT 1') or ''
     lab.row.update(
         final_recall=int('R-7124' in answer),
         stale_claims=int('周三' in answer),

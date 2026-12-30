@@ -211,7 +211,6 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         await run.worker
         with self.db:
             self.db.execute("UPDATE operations SET state='UNKNOWN'")
-            self.db.execute("UPDATE tasks SET status='INTERRUPTED'")
             self.db.execute("UPDATE runs SET status='INTERRUPTED', reason='PROCESS_CRASH'")
         path = self.root / 'new.md'
         path.write_text('changed')

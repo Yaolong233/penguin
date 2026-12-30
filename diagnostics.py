@@ -1,4 +1,4 @@
-"""Local, content-free task timelines. Never serialize an application row or exception."""
+"""Local, content-free execution timelines. Never serialize an application row or exception."""
 
 from contextvars import ContextVar
 import json
@@ -82,6 +82,9 @@ def observe(db, *, retire=False, events_changed=None):
     def emit(*values):
         try:
             db.execute(insert, values)
+            if values[1] == 'run' and values[0] != values[4]:
+                # Keep v1 subscribers informed without maintaining a second lifecycle.
+                db.execute(insert, (values[0], 'task', *values[2:]))
             # Wake readers only. They read committed rows after this synchronous
             # transaction returns to the event loop, even if it rolls back.
             if events_changed:
@@ -97,10 +100,6 @@ def observe(db, *, retire=False, events_changed=None):
     def watch(table, kind, root, state, *, column=None, component='NULL', **fields):
         action = 'INSERT' if not column else 'UPDATE OF ' + column
         condition = '' if not column else f'WHEN NEW.{column} IS NOT OLD.{column}'
-        if table == 'tasks' and not column:
-            # A fresh foreground run already emitted PENDING on admission.
-            condition = """WHEN NOT EXISTS (SELECT 1 FROM inputs
-                WHERE batch_id=NEW.id AND run_id IS NOT NULL)"""
         if table == 'runs':
             predicate = 'NEW.parent_run_id IS NOT NULL' if kind == 'child' else 'NEW.parent_run_id IS NULL'
             condition = (condition + ' AND ' if condition else 'WHEN ') + predicate
@@ -130,7 +129,8 @@ def observe(db, *, retire=False, events_changed=None):
     tool = f"CASE WHEN NEW.name IN ({names}) THEN NEW.name ELSE 'external' END"
     for update in (False, True):
         col = 'state' if update else None
-        watch('tasks', 'task', 'NEW.id', 'NEW.status', column='status' if update else None)
+        if retire:
+            watch('tasks', 'task', 'NEW.id', 'NEW.status', column='status' if update else None)
         watch(
             'task_ops' if retire else 'operations',
             'tool',
@@ -231,7 +231,7 @@ def snapshot(manager, key, task):
         if record:
             task = record[0]
         row = (record[1],) if record else db.execute(
-            """SELECT status FROM tasks WHERE id=? AND scope=? AND session=?
+            """SELECT status FROM session_items WHERE id=? AND scope=? AND session=?
             AND kind IN ('foreground','background')""",
             (task, *manager.owner(key)),
         ).fetchone()

@@ -69,8 +69,8 @@ def install_checkpoint_trigger(db):
 
 
 def latest(db, batch):
-    return db.execute("""SELECT r.id,r.status FROM task_runs a LEFT JOIN runs r ON r.id=a.id
-                         WHERE a.task=? ORDER BY a.rowid DESC LIMIT 1""", (batch,)).fetchone()
+    return db.execute("""SELECT id,status FROM runs WHERE timeline_id=? AND parent_run_id IS NULL
+                         AND archived=0 ORDER BY execution_seq DESC LIMIT 1""", (batch,)).fetchone()
 
 
 def checkpoint(db, owner, uid):
@@ -100,8 +100,6 @@ def settle(db, uid, status, reason, *, crash=False):
         WHERE decision='WAITING' AND op IN (SELECT id FROM operations WHERE run_id=?)""", (time.time(), uid))
     db.execute("""UPDATE operations SET state=CASE state WHEN 'RUNNING' THEN 'UNKNOWN' ELSE 'CANCELLED' END
                   WHERE run_id=? AND state IN ('RUNNING','PENDING')""", (uid,))
-    db.execute('UPDATE task_runs SET reason=?,incomplete=max(incomplete,?) WHERE id=?',
-               (reason, int(crash), uid))
 
 
 def recover(db, scope, *, notify_interruption=False):
@@ -128,12 +126,7 @@ def recover(db, scope, *, notify_interruption=False):
                 final = 'PAUSED'
             cause = reason if status != 'RUNNING' and reason else 'PROCESS_CRASH'
             settle(db, uid, final, cause, crash=True)
-            row = db.execute('SELECT task FROM task_runs WHERE id=?', (uid,)).fetchone()
-            if not row or latest(db, row[0])[0] != uid:
-                continue
-            task = row[0]
-            db.execute("UPDATE tasks SET status=?,reason=?,pid=NULL WHERE id=?", (final, cause, task))
             if notify_interruption and final == 'INTERRUPTED':
                 db.execute("""INSERT INTO deliveries(id,task,scope,session,body)
-                    SELECT ?,id,scope,session,? FROM tasks WHERE id=?""",
-                    (uid, '任务意外中断，未自动重跑，请联系助手所有者检查运行记录。', task))
+                    SELECT ?,timeline_id,scope,session,? FROM runs WHERE id=?""",
+                    (uid, '任务意外中断，未自动重跑，请联系助手所有者检查运行记录。', uid))

@@ -46,7 +46,7 @@ class Inbox:
                 store(self.db, mid, attachments)
             if (not attachments and self.manager.remote and text.strip().upper().startswith(('答 Q', '改 Q'))
                     and (self.manager.agent.loop.workflow or self.db.execute(
-                        'SELECT 1 FROM task_questions q JOIN tasks t ON q.task=t.id WHERE t.scope=?',
+                        'SELECT 1 FROM run_questions q JOIN runs t ON q.run_id=t.id WHERE t.scope=?',
                         (scope,)
                     ).fetchone())):
                 from workflow import resolve
@@ -55,10 +55,9 @@ class Inbox:
                 except ValueError:
                     # A bad code must not stall the platform cursor or reach the model.
                     task = self.manager._insert(key, [(mid, now, '无效问题编号')], False, kind='archived')
-                    self.db.execute("UPDATE tasks SET status='CANCELLED' WHERE id=?", (task,))
                     self.manager.outbox.stage_for(mid, task, self.manager.owner(key), '问题不存在、已处理或已过期。')
                 else:
-                    if self.db.execute('SELECT status FROM tasks WHERE id=?', (task,)).fetchone()[0] == 'INTERRUPTED':
+                    if self.db.execute('SELECT status FROM session_items WHERE id=?', (task,)).fetchone()[0] == 'INTERRUPTED':
                         self.manager.outbox.stage_for(mid, task, self.manager.owner(key), '回答已保存，原任务额度不足。')
                     else:
                         asyncio.get_running_loop().call_soon(self.manager._advance, key)
@@ -117,15 +116,15 @@ class Inbox:
             task = row[0]
             mode = mode or (row[2] if row[2] != 'auto' else manager.channel(key).mode)
             attach = run and run.accepting and mode != 'queue' and not hold
-            if attach and self.db.execute('''SELECT 1 FROM attachment_evidence e JOIN task_inputs i
-                                            ON i.id=e.input WHERE i.task=?''', (task,)).fetchone():
+            if attach and self.db.execute('''SELECT 1 FROM attachment_evidence e JOIN inputs i
+                                            ON i.id=e.input WHERE i.batch_id=?''', (task,)).fetchone():
                 attach = False
             if attach:
                 parts = self.db.execute(
-                    'SELECT text FROM task_inputs WHERE task=? ORDER BY rowid', (task,)
+                    'SELECT text FROM inputs WHERE batch_id=? ORDER BY rowid', (task,)
                 ).fetchall()
                 self.db.execute('UPDATE inputs SET batch_id=?,run_id=?,mode=? WHERE batch_id=?',
-                                (run.task, run.id, mode, task))
+                                (run.timeline_id, run.id, mode, task))
                 self.db.execute('DELETE FROM input_queue WHERE id=?', (task,))
             else:
                 pending = manager.pending(key)
@@ -134,8 +133,6 @@ class Inbox:
                     "UPDATE input_queue SET status='PENDING',held=?,updated=? WHERE id=?",
                     (int(held), time.time(), task),
                 )
-            # v14 may still have an unclaimed buffer with the same handle.
-            self.db.execute("DELETE FROM tasks WHERE id=? AND status='BUFFERED'", (task,))
         if attach:
             for (text,) in parts:
                 run.append_committed(text, mode == 'interrupt')
@@ -171,7 +168,7 @@ class Outbox:
         self.db = db
 
     def stage(self, run, body):
-        self.stage_for(run.id, run.task, run.manager.owner(run.key), body)
+        self.stage_for(run.id, run.timeline_id, run.manager.owner(run.key), body)
 
     def stage_for(self, delivery, task, owner, body):
         # Owned by the transaction that records the task or the reply event.
@@ -180,8 +177,8 @@ class Outbox:
             (delivery, task, *owner, body),
         )
 
-        self.db.execute('''INSERT INTO delivery_sources SELECT ?,id FROM task_inputs
-                           WHERE task=? ORDER BY rowid DESC LIMIT 1''', (delivery, task))
+        self.db.execute('''INSERT INTO delivery_sources SELECT ?,id FROM inputs
+                           WHERE batch_id=? ORDER BY rowid DESC LIMIT 1''', (delivery, task))
 
     def _discard_stale(self, now):
         self.db.execute("""UPDATE deliveries SET state='CANCELLED',body=''
@@ -189,8 +186,9 @@ class Outbox:
                 SELECT r.delivery FROM shared_replies r LEFT JOIN active_shares a
                 ON a.id=r.grant_id AND a.until>? WHERE a.id IS NULL)""", (now,))
         self.db.execute('''UPDATE deliveries SET state='CANCELLED' WHERE state IN ('PENDING','RETRY','SENDING')
-            AND id IN (SELECT q.delivery FROM task_questions q JOIN tasks t ON t.id=q.task
-            WHERE q.expires<=? OR q.answer IS NOT NULL OR t.status!='WAITING_USER')''', (now,))
+            AND id IN (SELECT q.run_id FROM run_questions q JOIN runs t ON q.run_id=t.id
+            LEFT JOIN run_checkpoints c ON c.run_id=t.id
+            WHERE q.expires<=? OR q.answer IS NOT NULL OR t.status!='WAITING_USER' OR c.revoked=1 OR t.archived=1)''', (now,))
 
     def outstanding(self, owner):
         return self.db.execute(

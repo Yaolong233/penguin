@@ -116,7 +116,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             s.background_result('other', resumed)
 
     async def test_failed_background_start_is_atomic(self):
-        self.db.execute("""CREATE TEMP TRIGGER reject_job BEFORE INSERT ON task_runs
+        self.db.execute("""CREATE TEMP TRIGGER reject_job BEFORE UPDATE OF ceiling_json ON runs
                            BEGIN SELECT RAISE(ABORT, 'reject'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             self.service.start_background('main', 'work')
@@ -368,7 +368,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.manager.hold(self.key, True)
         self.release.set()
         await asyncio.wait_for(run.worker, 2)
-        self.db.execute("""CREATE TEMP TRIGGER fail_compat BEFORE INSERT ON tasks
+        self.db.execute("""CREATE TEMP TRIGGER fail_compat BEFORE UPDATE OF run_id ON inputs
                            BEGIN SELECT RAISE(ABORT,'fault'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             self.manager.control(self.key, '/queue', 'resume')
@@ -412,7 +412,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_checkpoint_rollback_restore_and_stale_controls(self):
         uid = await self.paused_run()
         s = self.service
-        self.db.execute("""CREATE TEMP TRIGGER fail_link BEFORE INSERT ON task_runs
+        self.db.execute("""CREATE TEMP TRIGGER fail_link BEFORE UPDATE OF ceiling_json ON runs
                            BEGIN SELECT RAISE(ABORT,'fault'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             s.resume_run('main', uid)
@@ -546,3 +546,27 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(e.run_id, e.state) for e in events], [('solo', 'RUNNING'), ('solo', 'UNKNOWN')])
         s.create_session('other')
         self.assertFalse(s.events_after('other', cursor)[1])
+
+    async def test_core_execution_without_legacy_views(self):
+        from run_manager import RunManager
+        self.assertIsInstance(self.manager, RunManager)
+        with self.db:
+            for view in ('tasks', 'task_runs', 'task_inputs', 'task_ops', 'task_questions'):
+                self.db.execute(f'DROP VIEW {view}')
+        service = self.service
+        uid = service.submit_input('main', 'work', 'first')['run_id']
+        await self.started.wait()
+        first = self.manager.active[self.key]
+        service.pause_run('main', uid)
+        await first.worker
+        resumed = service.resume_run('main', uid)
+        job = service.start_background('main', 'background')
+        self.release.set()
+        await asyncio.gather(self.manager.active[self.key].worker, self.manager.jobs[job].worker)
+        self.assertEqual(service.background_result('main', job), ('COMPLETED', 'done'))
+        self.assertEqual(service.snapshot('main').foreground.run_id, resumed)
+        self.assertEqual(service.run('main', resumed).resumed_from, uid)
+        self.assertEqual(self.db.execute('SELECT answer FROM runs WHERE id=?', (resumed,)).fetchone(), ('done',))
+        self.assertIn('COMPLETED', self.manager.control(self.key, '/status', resumed))
+        self.manager.reset(self.key)
+        self.assertFalse(service.snapshot('main').runs)

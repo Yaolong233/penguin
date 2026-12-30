@@ -20,7 +20,7 @@ from budget import ContextBudget, Limits
 from commands import LocalCommands, show_history as render_history
 from provider import Timeouts
 from runtime import CURRENT_RUN
-from tasks import TaskManager
+from run_manager import RunManager
 from workspace import TOOLS, Workspace
 import mcp_client
 
@@ -423,7 +423,7 @@ async def interactive(options, config, servers):
     sessions = SessionManager(path, ws)
     with closing(sessions.db):
         agent = build_agent(sessions, ws, config, servers, trace)
-        manager = TaskManager(agent, lambda key, text: show(text), on_result=show_usage)
+        manager = RunManager(agent, lambda key, text: show(text), on_result=show_usage)
         commands = LocalCommands(manager, ws, servers, options.online, show)
         try:
             if options.session is not None:

@@ -70,7 +70,7 @@ class PrivateChat:
         row = self.db.execute(
             """SELECT e.event,c.token,coalesce(p.sent,0)
             FROM deliveries d LEFT JOIN delivery_sources s ON s.delivery=d.id
-            JOIN task_inputs i ON i.task=d.task AND (s.input_id IS NULL OR s.input_id=i.id)
+            JOIN inputs i ON i.batch_id=d.task AND (s.input_id IS NULL OR s.input_id=i.id)
             JOIN channel_events e ON e.input_id=i.id AND e.scope=d.scope
             LEFT JOIN reply_context c ON c.input_id=i.id
             LEFT JOIN chat_progress p ON p.delivery=d.id

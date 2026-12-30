@@ -232,7 +232,6 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
             "UPDATE tool_decisions SET code='different'",
             "UPDATE operations SET args='{}'",
             "UPDATE operations SET state='UNKNOWN'",
-            "UPDATE tasks SET version=version+1",
             "UPDATE runs SET version=version+1",
             "UPDATE governance SET epoch=epoch+2",
             "UPDATE tool_decisions SET decision='REJECTED'",

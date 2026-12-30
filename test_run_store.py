@@ -98,7 +98,7 @@ class RunStoreTests(unittest.TestCase):
             db.execute("INSERT INTO task_runs(id,task,started) VALUES('r','work',1)")
         with closing(storage.open_database(self.path)) as db, db:
             recover(db, 'local')
-            db.execute("UPDATE task_runs SET tokens=72 WHERE id='r'")
+            db.execute("UPDATE runs SET tokens=72 WHERE id='r'")
             r = run_store.get(db, OWNER, 'r')
             self.assertEqual((r.status, r.reason, r.tokens), ('INTERRUPTED', 'PROCESS_CRASH', 72))
             self.assertTrue(r.incomplete)
@@ -198,7 +198,7 @@ class RunStoreTests(unittest.TestCase):
                 migration(db)
             db.execute('PRAGMA user_version=17')
         with closing(storage.open_database(self.path)) as db:
-            self.assertEqual(db.execute('SELECT run_id,context_id,answer FROM background_runs ORDER BY run_id')
+            self.assertEqual(db.execute('SELECT b.run_id,b.context_id,r.answer FROM background_runs b JOIN runs r ON r.id=b.run_id ORDER BY b.run_id')
                              .fetchall(), [('first', 'job', None), ('last', 'job', 'final')])
             self.assertEqual(db.execute('SELECT parent,report FROM delegations').fetchall(), [('root', 'report')])
             self.assertFalse(db.execute('SELECT id FROM runs WHERE parent_run_id IS NOT NULL').fetchall())
@@ -216,3 +216,24 @@ class RunStoreTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT run_id FROM run_checkpoints').fetchall(), [('root',)])
             with self.assertRaises(ValueError):
                 start('bypass', resumed_from='child')
+
+    def test_v19_retirement_preserves_history_without_mutable_mirrors(self):
+        with closing(self.legacy()) as db, db:
+            db.execute("""INSERT INTO tasks(id,scope,session,status,reason,limits_json,updated,answer,retries)
+                VALUES('work','local','main','COMPLETED','NORMAL','{}',42,'final',2)""")
+            db.executemany("INSERT INTO task_runs(id,task,started,reason,tokens) VALUES(?,'work',1,?,?)",
+                           [('a','USER_PAUSE',10), ('b','NORMAL',20)])
+            for migration in storage.MIGRATIONS[13:19]:
+                migration(db)
+            db.execute('PRAGMA user_version=19')
+        with closing(storage.open_database(self.path)) as db, db:
+            self.assertEqual(db.execute("SELECT id,answer,tokens,retries FROM runs ORDER BY execution_seq").fetchall(),
+                             [('a', None, 10, 0), ('b', 'final', 20, 2)])
+            self.assertEqual(db.execute("SELECT run_id,answer FROM run_heads_view").fetchone(), ('b', 'final'))
+            self.assertEqual(db.execute("SELECT answer FROM archive_v19_tasks").fetchone(), ('final',))
+            self.assertEqual(db.execute("SELECT count(*) FROM archive_v19_task_runs").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT type FROM sqlite_master WHERE name IN ('tasks','task_runs')")
+                             .fetchall(), [('view',), ('view',)])
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("UPDATE tasks SET status='RUNNING'")
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))

@@ -350,18 +350,16 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         # Simulate a crash before the original shutdown transaction committed.
         self.db.execute('DELETE FROM run_checkpoints')
         self.db.execute("UPDATE runs SET status='RUNNING',reason=NULL,pid=NULL,ended=NULL")
-        self.db.execute("UPDATE task_runs SET reason=NULL")
-        self.db.execute("UPDATE tasks SET status='RUNNING',reason=NULL,pid=NULL")
         self.db.commit()
         self.open(self.busy)
         self.assertIn('PROCESS_CRASH', self.m.startup(self.key))
         self.assertFalse(self.m.active)
-        self.db.execute('UPDATE tasks SET retries=3')
+        self.db.execute('UPDATE runs SET retries=3')
         self.db.commit()
         self.open(self.busy)
         self.assertIn('未自动执行', self.m.startup(self.key, True))
         self.assertFalse(self.m.active)
-        self.db.execute('UPDATE tasks SET retries=0')
+        self.db.execute('UPDATE runs SET retries=0')
         self.db.commit()
         self.open(self.busy)
         self.wait.set()
@@ -718,7 +716,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
 
         self.open(self.busy)
         with self.db:
-            self.db.execute("""CREATE TRIGGER reject_run BEFORE INSERT ON task_runs
+            self.db.execute("""CREATE TRIGGER reject_run BEFORE INSERT ON runs
                             BEGIN SELECT RAISE(ABORT,'test failure'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             self.m.submit(self.key, 'not accepted')
@@ -734,7 +732,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.m.submit(self.key, 'keep me')
         await self.settle()
         with self.db:
-            self.db.execute("""CREATE TRIGGER reject_archive BEFORE UPDATE OF kind ON tasks
+            self.db.execute("""CREATE TRIGGER reject_archive BEFORE UPDATE OF archived ON runs
                             BEGIN SELECT RAISE(ABORT,'test failure'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             self.m.reset(self.key)

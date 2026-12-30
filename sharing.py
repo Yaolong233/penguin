@@ -82,7 +82,6 @@ def handle(manager, key, event):
                 )
                 reply = '已提交本机待确认，24 小时有效。尚未保存为长期记忆或共享。'
         task = manager._insert(key, [(mid, now, '身份或记忆操作')], False, kind='archived')
-        db.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (task,))
         manager.outbox.stage_for(mid, task, (target, session), reply)
         return Acceptance(mid, False)
 

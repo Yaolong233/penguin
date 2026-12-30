@@ -338,8 +338,6 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.entries = self.entries[:2]
         await self.start()
         with self.db:
-            self.db.execute("UPDATE tasks SET status='RUNNING',pid=NULL")
-            self.db.execute('UPDATE task_runs SET reason=NULL')
             self.db.execute('''UPDATE runs SET status='RUNNING',reason=NULL,ended=NULL,pid=NULL
                 WHERE parent_run_id IS NULL OR branch_id=(SELECT id FROM delegations WHERE rowid=2)''')
             self.db.execute("UPDATE delegations SET state='RUNNING',report=NULL WHERE rowid=2")

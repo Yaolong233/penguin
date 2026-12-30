@@ -16,7 +16,7 @@ from application import RuntimeConfig, build_agent
 from budget import Limits
 from gateway import Gateway, Incoming
 from extensions import Extensions
-from tasks import Channel, TaskManager
+from run_manager import Channel, RunManager
 from workspace import Workspace
 
 CASES = {
@@ -167,7 +167,7 @@ async def scenario(case, metrics):
         if case == 'gateway':
             await gateway_case(agent, stack, bundle.channel_factory())
         else:
-            manager = TaskManager(agent, lambda *_: None)
+            manager = RunManager(agent, lambda *_: None)
             stack.push_async_callback(manager.close)
             key = manager.key(CLI)
             manager.submit(key, QUESTION if case != 'plugin' else 'hello')
@@ -180,7 +180,7 @@ async def scenario(case, metrics):
             'SELECT calls,tools,tokens,incomplete FROM runs WHERE parent_run_id IS NULL'
         ).fetchone()
         branches = db.execute('SELECT state,report FROM delegations ORDER BY rowid').fetchall()
-        status, body = db.execute('''SELECT r.status,t.answer FROM runs r JOIN tasks t ON t.id=r.timeline_id
+        status, body = db.execute('''SELECT r.status,r.answer FROM runs r
                WHERE r.parent_run_id IS NULL''').fetchone()
         metrics.update(
             model_calls=model.calls,

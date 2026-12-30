@@ -1,4 +1,4 @@
-"""Session-owned execution records. The v13 bridge below is temporary."""
+"""Session-owned execution records. The v13 bridge is retired by v20."""
 
 from dataclasses import dataclass
 import json
@@ -184,7 +184,7 @@ def install_parallel(db):
 
 
 def background(db, owner, uid):
-    row = db.execute("""SELECT CASE WHEN c.revoked=1 THEN 'CANCELLED' ELSE r.status END,b.answer
+    row = db.execute("""SELECT CASE WHEN c.revoked=1 THEN 'CANCELLED' ELSE r.status END,r.answer
         FROM background_runs b JOIN runs r ON r.id=b.run_id LEFT JOIN run_checkpoints c ON c.run_id=r.id
         WHERE r.scope=? AND r.session=? AND r.id=? AND r.archived=0""", (*owner, uid)).fetchone()
     if row is None:

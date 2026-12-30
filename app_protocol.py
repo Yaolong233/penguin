@@ -11,7 +11,7 @@ import sqlite3
 from uuid import uuid4
 
 from services import SnapshotRequired
-from tasks import SubmissionConflict
+from session_runtime import SubmissionConflict
 
 VERSION = 1
 MAX_FRAME = 1024 * 1024
