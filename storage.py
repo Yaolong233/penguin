@@ -304,7 +304,12 @@ def _version_thirteen(db):
         PRIMARY KEY(scope, session, request_id))""")
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen)
+def _version_fourteen(db):
+    from run_store import install
+    install(db)
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen)
 
 
 def open_database(path, *, events_changed=None):

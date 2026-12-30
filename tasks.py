@@ -1,6 +1,7 @@
 """One foreground run per session. Control messages bypass the execution lock."""
 
 import governance
+import run_store
 import approvals
 import logging
 import sqlite3
@@ -376,10 +377,10 @@ class TaskManager:
             run = Run(self, key, task, limits)
             if background:
                 run.context_key = context_key
-            self._claim(run, stored, automatic)
+            self._claim(run, stored, automatic, background=background)
         self._launch(run, background)
 
-    def _claim(self, run, stored, automatic):
+    def _claim(self, run, stored, automatic, *, background=False):
         governance.require_active(self.db, run.epoch)
         task, key = run.task, run.key
         updated = self.db.execute(
@@ -393,7 +394,16 @@ class TaskManager:
         if self.agent.loop.workflow:
             self.db.execute('INSERT OR IGNORE INTO history_limits SELECT ?,coalesce(max(rowid),0) FROM turns',
                             (task,))
-        self.db.execute('INSERT INTO task_runs(id,task,started) VALUES(?,?,?)', (run.id, task, time.time()))
+        previous = self.db.execute(
+            """SELECT id FROM runs WHERE id=(
+                SELECT id FROM task_runs WHERE task=? ORDER BY rowid DESC LIMIT 1)
+                AND status IN ('PAUSED','INTERRUPTED','WAITING_USER')""", (task,)
+        ).fetchone()
+        started = time.time()
+        run_store.start(self.db, self.owner(key), run.id, started=started, pid=os.getpid(),
+                        mode='background' if background else 'foreground',
+                        limits=asdict(run.limits), resumed_from=previous[0] if previous else None)
+        self.db.execute('INSERT INTO task_runs(id,task,started) VALUES(?,?,?)', (run.id, task, started))
 
     def _launch(self, run, background):
         task, key = run.task, run.key

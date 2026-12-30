@@ -387,13 +387,18 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows('SELECT state FROM deliveries'), [('CANCELLED',)])
 
     async def test_existing_v1_database_keeps_inputs(self):
-        with self.db:
-            self.db.execute("INSERT INTO task_inputs VALUES('old','old_task',1,'hello')")
-            self.db.execute('DROP TABLE deliveries')
-            self.db.execute('DROP TABLE channel_events')
-            self.db.execute('DROP INDEX one_buffer')
-            self.db.execute('PRAGMA user_version=1')
+        from contextlib import closing
+        from storage import MIGRATIONS
+
         self.db.close()
+        # Build an actual v1 database, without any later tables or triggers.
+        legacy = self.ws.root / 'legacy'
+        legacy.mkdir()
+        self.ws = Workspace(legacy)
+        with closing(sqlite3.connect(self.ws.root / 'db')) as db, db:
+            MIGRATIONS[0](db)
+            db.execute("INSERT INTO task_inputs VALUES('old','old_task',1,'hello')")
+            db.execute('PRAGMA user_version=1')
         self.connect()
         g = self.gateway()
         event = await g.receive(Incoming(OWNER, 'old', 'new'))

@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import run_store
 from agent import CLI, SessionManager
 from application import make_agent
 from services import LocalService, SnapshotRequired
@@ -102,6 +103,8 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.manager.control(self.key, '/bg', 'work')
         job, = self.service.snapshot('main').tasks
         self.assertEqual(job.kind, 'background')
+        record = run_store.get(self.db, self.manager.owner(self.key), job.run_id)
+        self.assertEqual(record.mode, 'background')
         worker = self.manager.jobs[job.task_id].worker
         self.service.pause('main', job.task_id)
         await worker
@@ -210,6 +213,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             s.submit('main', 'work', request_id='first')
         self.assertFalse(s.snapshot('main').tasks)
         self.assertFalse(self.manager.active)
+        self.assertFalse(self.db.execute('SELECT 1 FROM runs').fetchone())
         self.manager.submit(self.key, 'cli')
         run = self.manager.active[self.key]
         with self.assertRaises(sqlite3.IntegrityError):
@@ -253,6 +257,8 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second.run_id)
         self.assertNotEqual(active.id, second.run_id)
         self.assertEqual(s.task('main', first.task_id).run_id, active.id)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM runs').fetchone()[0], 2)
+        self.assertIsNone(run_store.get(self.db, self.manager.owner(self.key), second.run_id).resumed_from)
         _, peer = self.open()
         self.assertEqual(peer.submit(**params), queued)
         self.assertFalse(peer.task('main', queued.task_id).owned_here)
@@ -294,3 +300,14 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.release.set()
         await asyncio.wait_for(manager.active[self.key].worker, 2)
         self.assertEqual([m['content'] for m in s.history('main')], ['original', 'done'])
+        owner = self.manager.owner(self.key)
+        paused = run_store.get(self.db, owner, initial.id)
+        finished = run_store.get(self.db, owner, resumed.run_id)
+        self.assertEqual((paused.status, paused.reason), ('PAUSED', 'USER_PAUSE'))
+        self.assertEqual((finished.status, finished.resumed_from), ('COMPLETED', initial.id))
+        for record in (paused, finished):
+            self.assertIsNotNone(record.ended)
+            self.assertIsNone(record.pid)
+            self.assertEqual((record.elapsed, record.calls, record.tokens, record.result_key),
+                             self.db.execute('SELECT elapsed,calls,tokens,result_key FROM task_runs WHERE id=?',
+                                             (record.id,)).fetchone())
