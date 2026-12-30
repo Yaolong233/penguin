@@ -267,7 +267,8 @@ class Run:
 
     def add(self, text, redirect, mid, received):
         with self.db:
-            self.db.execute('INSERT INTO task_inputs VALUES (?,?,?,?)', (mid, self.task, received, text))
+            self.manager.session_runtime(self.key).write(
+                self.task, [(mid, received, text)], 'interrupt' if redirect else 'steer', self.id)
         self.append_committed(text, redirect)
 
     def append_committed(self, text, redirect):

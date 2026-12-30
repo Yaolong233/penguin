@@ -311,3 +311,67 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((record.elapsed, record.calls, record.tokens, record.result_key),
                              self.db.execute('SELECT elapsed,calls,tokens,result_key FROM task_runs WHERE id=?',
                                              (record.id,)).fetchone())
+
+    async def test_withdraw_and_replay_queued_input_without_execution(self):
+        s = self.service
+        s.submit('main', 'first')
+        run = self.manager.active[self.key]
+        cursor = s.snapshot('main').cursor
+        params = dict(session='main', text='later', mode='queue', request_id='q')
+        queued = s.submit(**params)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM tasks').fetchone()[0], 1)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM runs').fetchone()[0], 1)
+        self.assertEqual(self.db.execute('SELECT mode,run_id FROM inputs WHERE batch_id=?',
+                                         (queued.task_id,)).fetchone(), ('queue', None))
+        self.assertEqual(s.cancel('main', queued.task_id).status, 'CANCELLED')
+        self.assertEqual(s.submit(**params), queued)
+        self.assertEqual([e.state for e in s.events_after('main', cursor)[1]
+                          if e.task_id == queued.task_id], ['PENDING', 'CANCELLED'])
+        self.release.set()
+        await asyncio.wait_for(run.worker, 2)
+        self.assertFalse(self.manager.active)
+        self.assertEqual([m['content'] for m in s.history('main')], ['first', 'done'])
+        self.manager.reset(self.key)
+        with self.assertRaises(SubmissionConflict):
+            s.submit(**params)
+
+    async def test_claim_failure_preserves_held_input_and_retries_once(self):
+        s = self.service
+        s.submit('main', 'start')
+        run = self.manager.active[self.key]
+        queued = s.submit('main', 'later', mode='queue', request_id='retry')
+        self.manager.hold(self.key, True)
+        self.release.set()
+        await asyncio.wait_for(run.worker, 2)
+        self.db.execute("""CREATE TEMP TRIGGER fail_compat BEFORE INSERT ON tasks
+                           BEGIN SELECT RAISE(ABORT,'fault'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.manager.control(self.key, '/queue', 'resume')
+        self.assertFalse(self.manager.active)
+        self.assertEqual(s.task('main', queued.task_id).status, 'PENDING')
+        self.assertEqual(self.db.execute('SELECT count(*) FROM runs').fetchone()[0], 1)
+        self.assertIsNone(self.db.execute('SELECT run_id FROM inputs WHERE batch_id=?',
+                                          (queued.task_id,)).fetchone()[0])
+        self.db.execute('DROP TRIGGER fail_compat')
+        self.manager.control(self.key, '/queue', 'resume')
+        claimed = self.manager.active[self.key]
+        await asyncio.wait_for(claimed.worker, 2)
+        self.assertEqual(self.db.execute('SELECT run_id FROM inputs WHERE batch_id=?',
+                                         (queued.task_id,)).fetchone(), (claimed.id,))
+        self.assertEqual([m['content'] for m in s.history('main')], ['start', 'done', 'later', 'done'])
+
+    async def test_steer_replay_binds_only_once_to_receiving_run(self):
+        s = self.service
+        s.submit('main', 'first')
+        run = self.manager.active[self.key]
+        params = dict(session='main', text='more', mode='steer', request_id='steer')
+        receipt = s.submit(**params)
+        self.assertEqual(s.submit(**params), receipt)
+        self.assertEqual(self.db.execute('SELECT text,run_id FROM inputs ORDER BY rowid').fetchall(),
+                         [('first', run.id), ('more', run.id)])
+        self.release.set()
+        await asyncio.wait_for(run.worker, 2)
+        self.assertEqual(s.submit(**params), receipt)
+        self.assertFalse(self.manager.active)
+        with self.assertRaises(ValueError):
+            s.submit('main', 'stale', mode='steer', request_id='stale')

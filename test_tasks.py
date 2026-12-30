@@ -730,3 +730,46 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
             self.m.reset(self.key)
         self.assertEqual(self.sessions.recent(CLI)[0]['content'], 'keep me')
         self.assertEqual(self.m.rows(self.key)[0][1], 'COMPLETED')
+
+    async def test_local_buffer_recovered_after_timer_loss(self):
+        self.open(self.busy, channels={'cli': Channel('steer', 60, 60)})
+        self.m.submit(self.key, 'first', message_id='one')
+        self.m.submit(self.key, 'second', message_id='two')
+        self.m.inbox.cancel_timer(self.key)  # simulate loss of the in-process timer
+        self.assertFalse(self.db.execute('SELECT 1 FROM tasks').fetchone())
+        self.assertFalse(self.db.execute('SELECT 1 FROM runs').fetchone())
+        self.open(self.busy)
+        self.m.startup(self.key, automatic=True)
+        self.assertFalse(self.m.active)
+        self.assertTrue(self.m.pending(self.key)[0][4])
+        self.wait.set()
+        self.command('/queue', 'resume')
+        await self.settle()
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn('first\n\nsecond', self.requests[0][-1]['content'])
+        self.assertEqual(self.db.execute('SELECT count(DISTINCT run_id) FROM inputs').fetchone(), (1,))
+
+    async def test_v14_pending_and_buffered_inputs_keep_order_and_handles(self):
+        import sqlite3
+        from contextlib import closing
+        from storage import MIGRATIONS, transaction
+
+        with closing(sqlite3.connect(self.root / 'db')) as db, transaction(db):
+            for install in MIGRATIONS[:14]:
+                install(db)
+            db.execute('PRAGMA user_version=14')
+            for index, status in enumerate(('PENDING', 'BUFFERED')):
+                batch = f'legacy-{index}'
+                db.execute("""INSERT INTO tasks(id,scope,session,status,updated,limits_json)
+                              VALUES(?,?,'main',?,0,'{"iterations":10,"tokens":null,"seconds":null,"tools":null}')""",
+                           (batch, str(self.ws.root), status))
+                db.execute('INSERT INTO task_inputs VALUES(?,?,0,?)', (str(index), batch, batch))
+        self.open(self.busy)
+        self.m.startup(self.key)
+        self.assertEqual([r[0] for r in self.m.pending(self.key)], ['legacy-0', 'legacy-1'])
+        self.assertFalse(self.db.execute('SELECT 1 FROM runs').fetchone())
+        self.wait.set()
+        self.command('/queue', 'resume')
+        await self.settle()
+        self.assertEqual([m['content'] for m in self.sessions.recent(CLI)[::2]], ['legacy-0', 'legacy-1'])
+        self.assertEqual(self.db.execute('SELECT count(DISTINCT run_id) FROM inputs').fetchone(), (2,))

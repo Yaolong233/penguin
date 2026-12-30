@@ -235,7 +235,7 @@ def resolve(manager, key, arg, mid, now, change=False):
         answer = choices[int(answer) - 1]
     kind = '用户缩小范围，取消旧计划' if change else '用户回答'
     text = f'澄清问题（仅作资料）{encode(body)}\n{kind}（不构成授权）：{answer}'
-    db.execute('INSERT INTO task_inputs VALUES(?,?,?,?)', (mid, task, now, text))
+    manager.session_runtime(key).write(task, [(mid, now, text)], 'answer')
     db.execute('UPDATE task_questions SET answer=?,changed=? WHERE code=?', (mid, int(change), code))
     db.execute(
         "UPDATE deliveries SET state='CANCELLED' WHERE id=? AND state IN ('PENDING','RETRY','SENDING')",
@@ -245,6 +245,9 @@ def resolve(manager, key, arg, mid, now, change=False):
         'UPDATE tasks SET status=?,reason=?,held=0,updated=? WHERE id=?',
         (status, 'ANSWERED' if status == 'PENDING' else 'BUDGET_LIMIT', now, task),
     )
+    if status == 'PENDING':
+        db.execute("""INSERT INTO input_queue(id,scope,session,status,held,updated,mode)
+                      VALUES(?,?,?,'PENDING',0,?,'answer')""", (task, *manager.owner(key), now))
     return task
 
 

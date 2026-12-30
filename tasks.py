@@ -16,6 +16,7 @@ from uuid import uuid4
 from agent import AgentRequest, MessageSource, CLI
 from memory import COMMANDS as MEMORY_COMMANDS
 from storage import transaction
+from session_runtime import SessionRuntime, Submission, SubmissionConflict
 from runtime import (
     Run,
     encode,
@@ -58,20 +59,6 @@ CONTROL_PHRASES = {
 MAX_BACKGROUND = 2
 
 
-class SubmissionConflict(ValueError):
-    """A local request ID is already bound to a different or reset input."""
-
-
-@dataclass(frozen=True)
-class Submission:
-    task_id: str
-    action: str
-
-    def describe(self):
-        labels = {'started': '开始任务 ', 'queued': '已排队 ', 'steered': '已补充到任务 '}
-        return labels[self.action] + self.task_id
-
-
 class TaskManager:
     def __init__(self, agent, notify, channels=None, *, on_result=None, remote=False, grants=None, auto_deliver=True):
         self.on_result = on_result
@@ -84,7 +71,6 @@ class TaskManager:
         self.channels = {**CHANNELS, **(channels or {})}
         self.active = {}
         self.jobs = {}
-        self.buffers = {}
         self.closing = False
         self.seen = set()
         self.inbox = Inbox(self)
@@ -132,51 +118,38 @@ class TaskManager:
     def owner(self, key):
         return self.sessions.scope(key[0]), key[1]
 
+    def session_runtime(self, key):
+        return SessionRuntime(self, key)
+
     def rows(self, key, kind='foreground'):
         return self.db.execute(
-            """SELECT id,status,phase,reason,held,updated,retries FROM tasks
-            WHERE scope=? AND session=? AND kind=? ORDER BY rowid DESC""",
+            """SELECT id,status,phase,reason,held,updated,retries FROM session_items
+            WHERE scope=? AND session=? AND kind=? ORDER BY updated DESC,id""",
             (*self.owner(key), kind),
         ).fetchall()
 
     def pending(self, key):
-        return self.db.execute(
-            """SELECT id,status,phase,reason,held,updated,retries FROM tasks
-            WHERE scope=? AND session=? AND kind='foreground' AND status='PENDING' ORDER BY rowid""",
-            self.owner(key),
-        ).fetchall()
+        return self.session_runtime(key).pending()
 
     def hold(self, key, value, *, startup=False):
-        with transaction(self.db, immediate=True):
-            if startup and self._peer_running(key):
-                return False
-            self._check_owner(key)
-            self.db.execute(
-                """UPDATE tasks SET held=? WHERE scope=? AND session=?
-                AND kind='foreground' AND status='PENDING'""",
-                (int(value), *self.owner(key)),
-            )
-            return True
-
-    def _peer_running(self, key):
-        owner = self.db.execute(
-            """SELECT id FROM tasks WHERE scope=? AND session=? AND kind='foreground'
-               AND status IN ('RUNNING','PAUSING','CANCELLING')""",
-            self.owner(key),
-        ).fetchone()
-        run = self.active.get(key)
-        return owner is not None and (not run or run.task != owner[0])
+        return self.session_runtime(key).hold(value, startup=startup)
 
     def _check_owner(self, key):
-        if self._peer_running(key):
-            raise ValueError('本会话正由其他终端执行，请在原终端操作或切换会话。')
+        self.session_runtime(key).check_owner()
 
     def _enqueue(self, key, parts, held=False, kind='foreground'):
         with transaction(self.db):
             return self._insert(key, parts, held, kind)
 
     def _insert(self, key, parts, held, kind='foreground'):
+        if kind == 'foreground':
+            return self.session_runtime(key).enqueue(parts, held)
         task = uuid4().hex[:12]
+        self._legacy_row(key, task, held, kind)
+        self.session_runtime(key).write(task, parts, kind)
+        return task
+
+    def _legacy_row(self, key, task, held, kind):
         self.db.execute(
             """INSERT INTO tasks(id,scope,session,status,limits_json,updated,held,kind)
             VALUES(?,?,?,'PENDING',?,?,?,?)""",
@@ -189,10 +162,6 @@ class TaskManager:
                 kind,
             ),
         )
-        self.db.executemany(
-            'INSERT INTO task_inputs VALUES (?,?,?,?)', [(mid, task, at, text) for mid, at, text in parts]
-        )
-        return task
 
     def user_text(self, key, text, *, online=True, message_id=None):
         """Interpret direct user input before channel buffering or model dispatch."""
@@ -208,8 +177,8 @@ class TaskManager:
                 return '当前任务仍在处理，输入 /status 查看进度。'
             # An older paused task must not hijack a follow-up to a newer answer.
             latest = self.db.execute(
-                """SELECT status FROM tasks WHERE scope=? AND session=? AND kind='foreground'
-                   ORDER BY updated DESC, rowid DESC LIMIT 1""",
+                """SELECT status FROM session_items WHERE scope=? AND session=? AND kind='foreground'
+                   ORDER BY updated DESC, id LIMIT 1""",
                 self.owner(key),
             ).fetchone()
             if latest and latest[0] in RESUMABLE:
@@ -226,7 +195,6 @@ class TaskManager:
         if (
             command in ('/pause', '/stop')
             and key not in self.active
-            and key not in self.buffers
             and key not in self.inbox.timers
         ):
             return '当前没有正在执行的任务。可用 /status 查看已保存的任务。'
@@ -249,25 +217,16 @@ class TaskManager:
             return '已接收 ' + receipt.input_id
         part = (message_id or uuid4().hex, time.time(), text)
         if mode is None and channel.quiet:
-            loop = asyncio.get_running_loop()
-            if key in self.buffers:
-                parts, until, timer = self.buffers[key]
-                timer.cancel()
-            else:
-                parts, until = [], loop.time() + channel.maximum
-            parts.append(part)
-            timer = loop.call_at(min(until, loop.time() + channel.quiet), self.flush, key)
-            self.buffers[key] = (parts, until, timer)
+            runtime = self.session_runtime(key)
+            with transaction(self.db, immediate=True):
+                runtime.check_owner()
+                due = runtime.buffer(part, channel, mode)
+            self.inbox.schedule(key, due)
             return '已接收'
-        return self._route(key, [part], mode or channel.mode).describe()
+        return self.session_runtime(key).route([part], mode or channel.mode).describe()
 
     def flush(self, key):
-        if key[0] != CLI:
-            return self.inbox.flush(key)
-        if key in self.buffers:
-            parts, _, timer = self.buffers.pop(key)
-            timer.cancel()
-            return self._route(key, parts, self.channels[key[0].channel].mode).describe()
+        return self.inbox.flush(key)
 
     def submit_local(self, key, text, mode, request_id=None):
         """Explicit local tasks bypass terminal phrase recognition and debounce."""
@@ -276,71 +235,24 @@ class TaskManager:
         self._check_submission(text)
         if mode not in ('queue', 'steer', 'interrupt'):
             raise ValueError('提交方式无效')
-        if request_id is None and mode == 'steer' and (key not in self.active or not self.active[key].accepting):
-            raise ValueError('没有可补充的任务')
-        return self._route(key, [(uuid4().hex, time.time(), text)], mode, request_id)
-
-    def _route(self, key, parts, mode, request_id=None):
-        run = self.active.get(key)
-        steer = run and run.accepting and mode != 'queue'
-        if steer and request_id is None:
-            for mid, at, text in parts:
-                run.add(text, mode == 'interrupt', mid, at)
-            return Submission(run.task, 'steered')
-        # Claim, input and receipt are indivisible. Launch/wake only after commit.
-        with transaction(self.db, immediate=True):
-            if request_id is not None:
-                receipt = (*self.owner(key), request_id)
-                old = self.db.execute("""
-                    SELECT t.id,s.action,s.mode,i.text,t.kind FROM local_submissions s
-                    JOIN task_inputs i ON i.id=s.input_id JOIN tasks t ON t.id=i.task
-                    WHERE s.scope=? AND s.session=? AND s.request_id=?
-                """, receipt).fetchone()
-                if old:
-                    if old[2:] != (mode, parts[0][2], 'foreground'):
-                        raise SubmissionConflict('请求 ID 已使用')
-                    return Submission(old[0], old[1])
-                if mode == 'steer' and not steer:
-                    raise ValueError('没有可补充的任务')
-            if steer:
-                mid, received, text = parts[0]
-                self.db.execute('INSERT INTO task_inputs VALUES (?,?,?,?)', (mid, run.task, received, text))
-                result = Submission(run.task, 'steered')
-            else:
-                self._check_owner(key)
-                pending = self.pending(key)
-                held = bool((pending and pending[0][4]) or (run and run.requested))
-                task = self._insert(key, parts, held)
-                start = not run and (not pending or mode != 'queue')
-                if start:
-                    claimed = Run(self, key, task, self.agent.loop.limits)
-                    self._claim(claimed, asdict(claimed.limits), False)
-                result = Submission(task, 'started' if start else 'queued')
-            if request_id is not None:
-                self.db.execute('INSERT INTO local_submissions VALUES(?,?,?,?,?,?)',
-                                (*receipt, parts[0][0], mode, result.action))
-        if steer:
-            run.append_committed(text, mode == 'interrupt')
-        elif start:
-            self._launch(claimed, False)
-        else:
-            self._advance(key)
-        return result
+        return self.session_runtime(key).route([(uuid4().hex, time.time(), text)], mode,
+                                               request_id, strict=True)
 
     def _advance(self, key):
-        if self.closing or key in self.active or governance.policy(self.db)[0]:
-            return
-        with transaction(self.db, immediate=True):
-            if governance.policy(self.db)[0] or self._peer_running(key):
-                return
-            queue = self.pending(key)
-            if not queue or queue[0][4]:
-                return
-            task = queue[0][0]
-            limits, stored = remaining(self.db, task)
-            run = Run(self, key, task, limits)
+        self.session_runtime(key).advance()
+
+    def _claim_foreground(self, key, batch):
+        if self.db.execute('SELECT 1 FROM tasks WHERE id=?', (batch,)).fetchone():
+            # Pre-upgrade queue or an answered clarification with previous attempts.
+            limits, stored = remaining(self.db, batch)
+            run = Run(self, key, batch, limits)
             self._claim(run, stored, False)
-        self._launch(run, False)
+        else:
+            run = Run(self, key, batch, self.agent.loop.limits)
+            started = self._start_record(run)
+            self._legacy_row(key, batch, False, 'foreground')
+            self._claim(run, asdict(run.limits), False, started=started)
+        return run
 
     def _check_slot(self):
         if self.closing or len(self.jobs) >= MAX_BACKGROUND:
@@ -380,7 +292,18 @@ class TaskManager:
             self._claim(run, stored, automatic, background=background)
         self._launch(run, background)
 
-    def _claim(self, run, stored, automatic, *, background=False):
+    def _start_record(self, run, *, background=False, previous=None):
+        started = time.time()
+        owner = self.owner(run.key)
+        run_store.start(self.db, owner, run.id, started=started, pid=os.getpid(),
+                        mode='background' if background else 'foreground',
+                        limits=asdict(run.limits), resumed_from=previous)
+        self.db.execute("""UPDATE inputs SET run_id=? WHERE batch_id=? AND run_id IS NULL
+                           AND mode IS NOT NULL AND scope=? AND session=?""",
+                        (run.id, run.task, *owner))
+        return started
+
+    def _claim(self, run, stored, automatic, *, background=False, started=None):
         governance.require_active(self.db, run.epoch)
         task, key = run.task, run.key
         updated = self.db.execute(
@@ -394,15 +317,14 @@ class TaskManager:
         if self.agent.loop.workflow:
             self.db.execute('INSERT OR IGNORE INTO history_limits SELECT ?,coalesce(max(rowid),0) FROM turns',
                             (task,))
-        previous = self.db.execute(
-            """SELECT id FROM runs WHERE id=(
-                SELECT id FROM task_runs WHERE task=? ORDER BY rowid DESC LIMIT 1)
-                AND status IN ('PAUSED','INTERRUPTED','WAITING_USER')""", (task,)
-        ).fetchone()
-        started = time.time()
-        run_store.start(self.db, self.owner(key), run.id, started=started, pid=os.getpid(),
-                        mode='background' if background else 'foreground',
-                        limits=asdict(run.limits), resumed_from=previous[0] if previous else None)
+        if started is None:
+            previous = self.db.execute(
+                """SELECT id FROM runs WHERE id=(
+                    SELECT id FROM task_runs WHERE task=? ORDER BY rowid DESC LIMIT 1)
+                    AND status IN ('PAUSED','INTERRUPTED','WAITING_USER')""", (task,)
+            ).fetchone()
+            started = self._start_record(run, background=background,
+                                         previous=previous[0] if previous else None)
         self.db.execute('INSERT INTO task_runs(id,task,started) VALUES(?,?,?)', (run.id, task, started))
 
     def _launch(self, run, background):
@@ -410,7 +332,7 @@ class TaskManager:
         if background:
             self.jobs[task] = run
         else:
-            self.active[key] = run
+            self.session_runtime(key).activate(run)
         run.worker = asyncio.create_task(self._drive(run))
 
     @staticmethod
@@ -478,8 +400,7 @@ class TaskManager:
             if background:
                 del self.jobs[run.task]
             else:
-                del self.active[key]
-                self._advance(key)
+                self.session_runtime(key).release(run)
 
     def status(self, key, target='', *, background=False):
         rows = self.rows(key, 'background' if background else 'foreground')
@@ -726,28 +647,14 @@ class TaskManager:
             return False
         raise ValueError('该后台任务未在本进程运行')
 
-    def _interrupt_buffer(self, key, pause, run):
-        if key[0] != CLI:
-            self.inbox.cancel_timer(key)
-            if pause:
-                self.inbox.flush(key, hold=True)
-            else:
-                with transaction(self.db):
-                    self.db.execute(
-                        """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
-                        WHERE scope=? AND session=? AND status='BUFFERED'""",
-                        self.owner(key),
-                    )
-            return
-        if key in self.buffers:
-            parts, _, timer = self.buffers.pop(key)
-            timer.cancel()
-            if pause:
-                if run and run.accepting:
-                    for mid, at, text in parts:
-                        run.add(text, False, mid, at)
-                else:
-                    self._enqueue(key, parts, True)
+    def _interrupt_buffer(self, key, pause):
+        self.inbox.cancel_timer(key)
+        if pause:
+            self.inbox.flush(key, hold=True)
+        else:
+            with transaction(self.db):
+                self.db.execute("""UPDATE input_queue SET status='CANCELLED'
+                    WHERE scope=? AND session=? AND status='BUFFERED'""", self.owner(key))
 
     def _interrupt(self, key, pause, arg, run):
         if pause and arg and (not run or arg != run.task):
@@ -756,7 +663,7 @@ class TaskManager:
             if not self._cancel_saved(key, arg):
                 raise ValueError('当前会话没有该待处理任务')
             return 'cancelled'
-        self._interrupt_buffer(key, pause, run)
+        self._interrupt_buffer(key, pause)
         self.hold(key, True)
         if not pause and arg == 'all':
             self._cancel_saved(key, None)
@@ -774,7 +681,8 @@ class TaskManager:
         with transaction(self.db, immediate=True):
             if task is None or not self._job(key, task):
                 self._check_owner(key)
-            return self.db.execute(
+            count = self.session_runtime(key).withdraw(task)
+            return count + self.db.execute(
                 """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
                 WHERE scope=? AND session=? AND kind!='archived' AND (id=? OR ? IS NULL) AND
                 ((status='PENDING' AND (?=0 OR kind='foreground')) OR (?=0 AND status IN ('PAUSED','INTERRUPTED','WAITING_USER')))""",
@@ -788,6 +696,8 @@ class TaskManager:
             if any(r[1] in LIVE for kind in ('foreground', 'background') for r in self.rows(key, kind)):
                 raise ValueError('请先停止本会话中的任务')
             self.sessions.mark_reset(*key)
+            self.db.execute("UPDATE input_queue SET status='ARCHIVED' WHERE scope=? AND session=?",
+                            self.owner(key))
             self.db.execute(
                 """UPDATE tasks SET status='CANCELLED',reason='USER_STOP'
                    WHERE scope=? AND session=? AND kind!='archived'
@@ -801,17 +711,13 @@ class TaskManager:
                 self.owner(key),
             )
         self.inbox.cancel_timer(key)
-        if key in self.buffers:
-            self.buffers.pop(key)[2].cancel()
 
     async def close(self):
         self.closing = True
         for key in list(self.inbox.timers):
             self.inbox.cancel_timer(key)
-        for key, (parts, _, timer) in list(self.buffers.items()):
-            timer.cancel()
-            self._enqueue(key, parts, True)
-        self.buffers.clear()
+            if key[0] == CLI:
+                self.inbox.flush(key, hold=True)
         workers = []
         for run in [*self.active.values(), *self.jobs.values()]:
             run.interrupt('SYSTEM_SHUTDOWN')

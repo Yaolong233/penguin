@@ -63,32 +63,20 @@ class Inbox:
                     else:
                         asyncio.get_running_loop().call_soon(self.manager._advance, key)
                 return Acceptance(mid, False)
-            row = self._buffer(key)
-            if row:
-                task = row[0]
-                self.db.execute('INSERT INTO task_inputs VALUES(?,?,?,?)', (mid, task, now, text))
-            else:
-                task = self.manager._insert(key, [(mid, now, text)], False)
-            due = now
-            if mode is None and channel.quiet:
-                first = self.db.execute(
-                    'SELECT min(received) FROM task_inputs WHERE task=?', (task,)
-                ).fetchone()[0]
-                due = min(first + channel.maximum, now + channel.quiet)
-            self.db.execute("UPDATE tasks SET status='BUFFERED',updated=? WHERE id=?", (due, task))
-        self.cancel_timer(key)
-        if due <= now:
-            self._ready(key, mode or channel.mode)
-        else:
-            self._schedule(key, due - now)
+            due = self.manager.session_runtime(key).buffer((mid, now, text), channel, mode)
+        self.schedule(key, due)
         return Acceptance(mid, False)
 
+    def schedule(self, key, due):
+        self.cancel_timer(key)
+        delay = due - time.time()
+        if delay <= 0:
+            self._ready(key)
+        else:
+            self._schedule(key, delay)
+
     def _buffer(self, key):
-        return self.db.execute(
-            """SELECT id,updated FROM tasks WHERE scope=? AND session=?
-            AND kind='foreground' AND status='BUFFERED'""",
-            self.manager.owner(key),
-        ).fetchone()
+        return self.manager.session_runtime(key).buffered()
 
     def cancel_timer(self, key):
         timer = self.timers.pop(key, None)
@@ -116,9 +104,8 @@ class Inbox:
     def flush(self, key, mode=None, *, hold=False, due_only=False):
         self.cancel_timer(key)
         manager = self.manager
-        mode = mode or manager.channel(key).mode
-        run = manager.active.get(key)
-        attach = run and run.accepting and mode != 'queue' and not hold
+        runtime = manager.session_runtime(key)
+        run = runtime.active
         with transaction(self.db, immediate=True):
             row = self._buffer(key)
             if not row:
@@ -128,6 +115,8 @@ class Inbox:
                 self._schedule(key, row[1] - time.time())
                 return
             task = row[0]
+            mode = mode or (row[2] if row[2] != 'auto' else manager.channel(key).mode)
+            attach = run and run.accepting and mode != 'queue' and not hold
             if attach and self.db.execute('''SELECT 1 FROM attachment_evidence e JOIN task_inputs i
                                             ON i.id=e.input WHERE i.task=?''', (task,)).fetchone():
                 attach = False
@@ -135,15 +124,18 @@ class Inbox:
                 parts = self.db.execute(
                     'SELECT text FROM task_inputs WHERE task=? ORDER BY rowid', (task,)
                 ).fetchall()
-                self.db.execute('UPDATE task_inputs SET task=? WHERE task=?', (run.task, task))
-                self.db.execute('DELETE FROM tasks WHERE id=?', (task,))
+                self.db.execute('UPDATE inputs SET batch_id=?,run_id=?,mode=? WHERE batch_id=?',
+                                (run.task, run.id, mode, task))
+                self.db.execute('DELETE FROM input_queue WHERE id=?', (task,))
             else:
                 pending = manager.pending(key)
                 held = hold or bool((pending and pending[0][4]) or (run and run.requested))
                 self.db.execute(
-                    "UPDATE tasks SET status='PENDING',held=?,updated=? WHERE id=?",
+                    "UPDATE input_queue SET status='PENDING',held=?,updated=? WHERE id=?",
                     (int(held), time.time(), task),
                 )
+            # v14 may still have an unclaimed buffer with the same handle.
+            self.db.execute("DELETE FROM tasks WHERE id=? AND status='BUFFERED'", (task,))
         if attach:
             for (text,) in parts:
                 run.append_committed(text, mode == 'interrupt')

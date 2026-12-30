@@ -150,7 +150,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         item = Incoming(OWNER, 'id', 'persisted')
         first = await g.receive(item)
         await g.close()
-        self.db.execute('UPDATE tasks SET updated=0')
+        self.db.execute('UPDATE input_queue SET updated=0')
         self.db.commit()
         self.db.close()
         self.connect()
@@ -292,7 +292,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_event_and_input_rollback_together(self):
         g = self.gateway()
         with self.db:
-            self.db.execute("""CREATE TRIGGER reject BEFORE INSERT ON task_inputs
+            self.db.execute("""CREATE TRIGGER reject BEFORE INSERT ON inputs
                 BEGIN SELECT RAISE(ABORT,'broken'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             await g.receive(Incoming(OWNER, 'id', 'hello'))
@@ -413,7 +413,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a, m.submit(key, 'second', message_id='A'))
         await m.close()
         with self.db:
-            self.db.execute('UPDATE tasks SET updated=0')
+            self.db.execute('UPDATE input_queue SET updated=0')
         other = TaskManager(self.agent, lambda *_: None)
         self.addAsyncCleanup(other.close)
         other.startup(key)

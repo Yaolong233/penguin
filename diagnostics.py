@@ -97,6 +97,10 @@ def observe(db, *, retire=False, events_changed=None):
     def watch(table, kind, root, state, *, column=None, component='NULL', **fields):
         action = 'INSERT' if not column else 'UPDATE OF ' + column
         condition = '' if not column else f'WHEN NEW.{column} IS NOT OLD.{column}'
+        if table == 'tasks' and not column:
+            # A fresh foreground run already emitted PENDING on admission.
+            condition = """WHEN NOT EXISTS (SELECT 1 FROM inputs
+                WHERE batch_id=NEW.id AND run_id IS NOT NULL)"""
         allowed = ','.join(repr(x) for x in sorted(STATES))
         values = dict(
             root=root,
@@ -114,6 +118,9 @@ def observe(db, *, retire=False, events_changed=None):
             AFTER {action} ON main.{table} {condition} BEGIN
             SELECT penguin_event({args}); END""")
 
+    if not retire:
+        watch('input_queue', 'task', 'NEW.id', 'NEW.status')
+        watch('input_queue', 'task', 'NEW.id', 'NEW.status', column='status')
     names = ','.join(repr(x) for x in sorted(TOOLS))
     tool = f"CASE WHEN NEW.name IN ({names}) THEN NEW.name ELSE 'external' END"
     latest = '(SELECT id FROM task_runs WHERE task=NEW.id AND reason IS NULL ORDER BY rowid DESC LIMIT 1)'

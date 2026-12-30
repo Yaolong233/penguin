@@ -131,10 +131,10 @@ class LocalService:
                 (SELECT id FROM task_runs WHERE task=t.id ORDER BY rowid DESC LIMIT 1),
                 coalesce(sum(r.tokens),0),coalesce(max(r.incomplete),0),
                 (SELECT count(*) FROM task_ops WHERE task=t.id AND state='UNKNOWN')
-            FROM tasks t LEFT JOIN task_runs r ON r.task=t.id
+            FROM session_items t LEFT JOIN task_runs r ON r.task=t.id
             WHERE t.scope=? AND t.session=? AND t.kind IN ('foreground','background')
                 AND (? IS NULL OR t.id=?)
-            GROUP BY t.id ORDER BY t.rowid DESC
+            GROUP BY t.id ORDER BY t.updated DESC,t.id
         """, (*manager.owner(key), task_id, task_id))
         for task, kind, status, phase, reason, held, run_id, tokens, incomplete, unknown in rows:
             run = manager.jobs.get(task) if kind == 'background' else manager.active.get(key)
@@ -193,7 +193,7 @@ class LocalService:
             rows = db.execute("""
                 SELECT e.seq,e.root,e.kind,e.state,e.component,e.run_id,e.op_id,
                        e.branch_id,e.delivery_id,e.amount
-                FROM run_events e JOIN tasks t ON t.id=e.root
+                FROM run_events e JOIN session_items t ON t.id=e.root
                 WHERE e.seq>? AND t.scope=? AND t.session=? AND t.kind IN ('foreground','background')
                 ORDER BY e.seq LIMIT 256
             """, (cursor, *self._manager.owner(key)))
