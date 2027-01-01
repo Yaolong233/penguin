@@ -14,6 +14,7 @@ from threading import Lock
 from uuid import uuid4
 
 from loop import invoke
+from approvals import FileDiff, visible
 from loop_guard import ToolPolicy
 from run_journal import HISTORY
 from runtime import CURRENT_RUN
@@ -147,7 +148,7 @@ def publish(root, path, before, data, location):
                 os.unlink(temp, dir_fd=folder)
 
 
-def preview(path, before, after):
+def file_diff(path, before, after):
     # Trim only identical whole lines, so newlines and trailing spaces remain visible.
     old = before.decode('utf-8-sig').splitlines(keepends=True)
     new = after.decode('utf-8-sig').splitlines(keepends=True)
@@ -157,13 +158,18 @@ def preview(path, before, after):
     end = 0
     while end < min(len(old), len(new)) - i and old[-end - 1] == new[-end - 1]:
         end += 1
-    lines = [f'文件 {path} · 从第 {i + 1} 行修改 · {len(before)} → {len(after)} 字节']
-    for sign, values in [('-', old), ('+', new)]:
-        for line in values[i : len(values) - end]:
-            lines.append(sign + ' ' + json.dumps(line, ensure_ascii=False))
-            if len(lines) > 101:
-                raise ValueError('变更超过 100 行，请拆分操作')
-    return '\n'.join(lines)
+    if len(old) + len(new) - 2 * (i + end) > 100:
+        raise ValueError('变更超过 100 行，请拆分操作')
+
+    def changed(values):
+        # Keep line endings and invisible controls explicit in both API and terminal.
+        return tuple(visible(json.dumps(line, ensure_ascii=False)) for line in values[i:len(values) - end])
+
+    return FileDiff(visible(path), i + 1, len(before), len(after), changed(old), changed(new))
+
+
+def preview(path, before, after):
+    return file_diff(path, before, after).describe()
 
 
 def digest(data):
@@ -298,7 +304,8 @@ class FileTools:
                     self.db.execute('DELETE FROM file_backups WHERE id=?', (key,))
             return '工具失败：文件已变化，未执行写入，请重新核对。'
 
-        return PreparedChange(preview(path, version.data if version else b'', data), commit)
+        diff = file_diff(path, version.data if version else b'', data)
+        return PreparedChange(diff.describe(), commit, diff)
 
 
 def backups(manager, key):

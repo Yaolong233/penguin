@@ -319,6 +319,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(s.snapshot('main').pending_inputs)
         state = s.run('main', uid)
         self.assertEqual((state.status, state.reason), ('INTERRUPTED', 'BUDGET_LIMIT'))
+        self.assertEqual(s.run_controls('main', uid)['blocked_reason'], 'BUDGET_LIMIT')
         self.assertIn((uid, 'INTERRUPTED'), [(e.run_id, e.state) for e in s.events_after('main', cursor)[1]])
         with self.assertRaisesRegex(ValueError, '额度不足'):
             s.resume_run('main', uid)

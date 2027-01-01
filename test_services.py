@@ -473,6 +473,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             s.resume_run('main', first.id)
         self.release.set()
+        self.assertEqual(s.run_controls('main', first.id)['actions'], ['retry', 'cancel'])
         info = self.manager.control(self.key, '/retry-run', first.id)
         second = self.manager.active[self.key]
         self.assertIn(second.id, info)
@@ -809,3 +810,82 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
                 reply = client.request(dict(jsonrpc='2.0', id=1, method='session.switch', params=dict(session=name)))
                 self.assertEqual(reply['result'], name)
                 self.assertEqual(self.service.current_session(), name)
+
+    async def test_chain_page_advisory_controls_and_peer(self):
+        s = self.service
+        uid = await self.paused_run()
+        self.assertEqual(s.run_controls('main', uid)['actions'], ['resume', 'cancel'])
+        offline = LocalService(self.manager, online=False)
+        self.assertEqual(offline.run_controls('main', uid)['blocked_reason'], 'OFFLINE')
+        newer = s.resume_run('main', uid)
+        self.assertEqual(s.run_controls('main', uid)['blocked_reason'], 'SUPERSEDED')
+        first = s.run_chain('main', newer, limit=1)
+        self.assertEqual(first['runs'][0].run_id, uid)
+        self.assertEqual(first['head_run_id'], newer)
+        last = s.run_chain('main', uid, offset=first['next_offset'])
+        self.assertEqual(last['runs'][0].resumed_from, uid)
+        self.assertIsNone(last['next_offset'])
+        s.submit_input('main', 'queued', 'second', 'queue')
+        _, peer = self.open()
+        self.assertEqual(peer.run_controls('main', newer)['blocked_reason'], 'OTHER_OWNER')
+        self.assertIsNone(peer.input_queue('main')['items'][0]['withdrawal'])
+        s.create_session('separate')
+        for method in (s.run_controls, s.run_chain, s.question):
+            with self.assertRaises(ValueError):
+                method('separate', newer)
+        self.assertFalse(s.input_queue('separate')['items'])
+        self.assertIsNone(s.input_receipt('separate', 'second'))
+        self.assertEqual(s.input_receipt('main', 'second')['state'], 'PENDING')
+        self.assertFalse(s.event_page('separate')['events'])
+
+    async def test_queue_page_batch_and_filtered_replay(self):
+        s = self.service
+        runtime = self.manager.session_runtime(self.key)
+        with transaction(self.db, immediate=True):
+            batch = runtime.enqueue([('one', 1, 'A' * 1200), ('two', 2, 'B')], held=True)
+        page = s.input_queue('main', limit=1)
+        item, = page['items']
+        self.assertEqual((item['batch_id'], item['batch_size'], item['withdrawal']), (batch, 2, 'batch'))
+        self.assertTrue(item['truncated'] and item['held'])
+        self.assertEqual(len(item['preview']), 1024)
+        self.assertEqual(s.input_queue('main', offset=page['next_offset'])['items'][0]['input_id'], 'two')
+        with self.db:
+            self.db.executemany("INSERT INTO run_events(root,kind,state) VALUES(?,'hidden','PRIVATE')",
+                                [(batch,)] * 256)
+            self.db.execute("INSERT INTO run_events(root,kind,state) VALUES(?,'input','PENDING')", (batch,))
+        hidden = s.event_page('main', cursor=page['cursor'])
+        self.assertTrue(hidden['has_more'])
+        self.assertFalse(hidden['events'])
+        tail = s.event_page('main', cursor=hidden['cursor'])
+        self.assertFalse(tail['has_more'])
+        self.assertEqual(tail['events'][0].timeline_id, batch)
+        with self.db:
+            self.db.execute('DELETE FROM run_events WHERE seq<=?', (hidden['cursor'],))
+        with self.assertRaises(SnapshotRequired):
+            s.event_page('main', cursor=page['cursor'])
+        self.assertEqual(s.event_page('main')['events'], tail['events'])
+
+    async def test_resume_only_selected_held_head(self):
+        from app_protocol import Protocol
+        s = self.service
+        client = Protocol(s, None, online=True)
+        client.call('initialize', {'protocol_version': 2})
+        runtime = self.manager.session_runtime(self.key)
+        with transaction(self.db, immediate=True):
+            first = runtime.enqueue([('a', 1, 'one')], held=True)
+            second = runtime.enqueue([('b', 2, 'two')], held=True)
+        self.assertEqual(s.input_queue('main')['resumable_batch_id'], first)
+        with self.assertRaises(ValueError):
+            s.resume_input('main', second)
+        with self.assertRaises(ValueError):
+            LocalService(self.manager, online=False).resume_input('main', first)
+        params = dict(session='main', batch_id=first, request_id='start')
+        started = client.dispatch('input.resume', params.copy())
+        self.assertEqual(started, client.dispatch('input.resume', params.copy()))
+        self.assertEqual(started.timeline_id, first)
+        self.release.set()
+        await runtime.active.worker
+        self.assertEqual(s.input_queue('main')['resumable_batch_id'], second)
+        with self.assertRaises(ValueError):
+            s.resume_input('main', first)
+        self.assertFalse(runtime.active)

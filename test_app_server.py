@@ -28,6 +28,7 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         self.workspace = self.home / 'notes'
         self.workspace.mkdir()
         self.db = self.home / 'test.db'
+        self.version = 1
         self.calls = 0
         self.release = asyncio.Event()
         self.started = asyncio.Event()
@@ -43,6 +44,10 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
             finish = 'tool_calls'
             message['tool_calls'] = [dict(id='call', type='function', function=dict(
                 name='read_file', arguments='{"path":"a.md"}'))]
+        if self.calls == 1 and body['messages'][-1]['content'].endswith('clarify'):
+            finish = 'tool_calls'
+            message['tool_calls'] = [dict(id='ask', type='function', function=dict(
+                name='ask_user', arguments=json.dumps(dict(question='选择路线？', options='北线|南线'))))]
         return web.json_response(dict(choices=[dict(message=message, finish_reason=finish)]))
 
     async def online(self):
@@ -61,6 +66,8 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         env = dict(PATH=os.defpath, HOME=str(self.home), TMPDIR=str(self.home))
         args = [sys.executable, str(Path(__file__).with_name('app_server.py').resolve()),
                 '--workspace', str(self.workspace), '--database', str(self.db)]
+        if self.version == 2:
+            args.append('--workflow')
         if hasattr(self, 'url'):
             args.extend(['--online', '--require-approval', 'read_file'])
             env.update(ASSISTANT_MODEL='mock', ASSISTANT_BASE_URL=self.url)
@@ -70,8 +77,9 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.cleanup_child, self.child)
         self.events = []
         if initialize:
-            info = await self.call('initialize', protocol_version=1)
-            self.assertEqual(info['protocol_version'], 1)
+            info = await self.call('initialize', protocol_version=self.version)
+            self.assertEqual(info['protocol_version'], self.version)
+            self.assertEqual('question.answer' in info['methods'], self.version == 2)
 
     async def cleanup_child(self, child):
         if child.returncode is None:
@@ -126,6 +134,7 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         await self.call('initialize', protocol_version=3, fault=-32001)
         await self.call('initialize', protocol_version=1)
         await self.call('manager.control', fault=-32601)
+        await self.call('events.list', session='main', fault=-32601)
         await self.call('task.submit', session='main', text='x', request_id='q', source='cli', fault=-32602)
         await self.call('session.history', session='main', limit=True, fault=-32602)
         await self.call('task.submit', session='main', text='x', request_id='q', fault=-32005)
@@ -250,4 +259,75 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         await self.event('task', 'CANCELLED')
         self.assertEqual((await self.call('task.get', **target))['status'], 'CANCELLED')
         self.child.terminate()
+        await self.exited()
+
+    async def test_v2_queue_review_and_public_replay(self):
+        self.version = 2
+        await self.online()
+        (self.workspace / 'a.md').write_text('FILE_SECRET')
+        await self.call('events.subscribe', session='main', cursor=0)
+        first = await self.call('input.submit', session='main', request_id='1', text='read')
+        queued = await self.call('input.submit', session='main', request_id='2', text='later', mode='queue')
+        self.assertIsNone(queued['run_id'])
+        page = await self.call('input.queue', session='main', limit=1)
+        item, = page['items']
+        self.assertEqual((item['input_id'], item['preview'], item['withdrawal']),
+                         (queued['input_id'], 'later', 'single'))
+        await self.call('input.withdraw', session='main', input_id=item['input_id'])
+        receipt = await self.call('input.receipt', session='main', request_id='2')
+        self.assertEqual(receipt['state'], 'CANCELLED')
+        self.release.set()
+        await self.event('approval', 'WAITING')
+        approval = await self.call('approval.pending', session='main')
+        self.assertEqual(approval['tool'], 'read_file')
+        self.assertFalse(approval['side_effect'])
+        self.assertTrue(approval['operation_id'])
+        self.assertEqual(approval['run_id'], first['run_id'])
+        await self.call('input.submit', session='main', request_id='3', text='stop reading',
+                        mode='steer', expected_run_id=first['run_id'])
+        await self.call('run.decide', session='main', run_id=first['run_id'],
+                        code=approval['code'], allow=True, fault=-32005)
+        await self.event('approval', 'SUPERSEDED')
+        await self.event('run', 'COMPLETED')
+        history = await self.call('events.list', session='main')
+        self.assertNotIn('later', json.dumps(history))
+        self.assertNotIn(approval['code'], json.dumps(history))
+        self.assertTrue(all('stamp' in e and 'task_id' not in e for e in history['events']))
+        self.assertTrue(any(e['operation_id'] == approval['operation_id'] for e in history['events']))
+        await self.call('events.list', session='main', cursor=10**9, fault=-32004)
+        await self.call('shutdown')
+        await self.exited()
+
+    async def test_v2_question_after_restart_and_successor(self):
+        self.version = 2
+        await self.online()
+        self.release.set()
+        await self.call('events.subscribe', session='main', cursor=0)
+        first = await self.call('input.submit', session='main', request_id='1', text='clarify')
+        await self.event('run', 'WAITING_USER')
+        await self.call('shutdown')
+        await self.exited()
+        await self.spawn()
+        target = dict(session='main', run_id=first['run_id'])
+        receipt = await self.call('input.receipt', session='main', request_id='1')
+        self.assertEqual((receipt['run_id'], receipt['state']), (first['run_id'], 'CLAIMED'))
+        q = await self.call('question.pending', **target)
+        self.assertEqual((q['question'], q['options']), ('选择路线？', ['北线', '南线']))
+        self.assertIn('answer', (await self.call('run.controls', **target))['actions'])
+        await self.call('events.subscribe', session='main',
+                        cursor=(await self.call('runtime.snapshot', session='main'))['cursor'])
+        params = dict(**target, code=q['code'], text='2')
+        await self.call('question.answer', **dict(params, run_id='other'), fault=-32005)
+        await self.call('question.answer', **params, change=1, fault=-32602)
+        receipt = await self.call('question.answer', **params, request_id='once')
+        self.assertEqual(receipt, await self.call('question.answer', **params, request_id='once'))
+        await self.call('question.answer', **params, fault=-32005)
+        await self.event('run', 'COMPLETED')
+        chain = await self.call('run.chain', **target)
+        self.assertEqual(len(chain['runs']), 2)
+        self.assertEqual(chain['runs'][1]['resumed_from'], target['run_id'])
+        self.assertEqual(receipt['timeline_id'], chain['timeline_id'])
+        self.assertIsNone(await self.call('question.pending', **target))
+        self.assertEqual((await self.call('run.controls', **target))['blocked_reason'], 'SUPERSEDED')
+        await self.call('shutdown')
         await self.exited()

@@ -744,6 +744,17 @@ printf '%s\n' \
 - `input.submit` 和 `task.submit` 必传 `session`、`text` 和唯一 `request_id`。可选 `mode` 为 `interrupt`（默认）、`steer` 或 `queue`。同工作区同会话重试须沿用原请求 ID 和内容，冲突返回 `-32003`。其他会话、任务控制、审批和投递写操作可传 `request_id`，成功结果仅在本连接内去重。
 - 用 `session.history` 读取已提交问答，确认收到对应回复后通过 `delivery.ack` 提交 `session` 和 `delivery_id`。退出时发送 `shutdown` 并等待进程结束。断开输入会中断活动任务，重连后先检查快照，再决定是否调用 `run.resume`。
 
+### 桌面客户端查询（协议 v2）
+
+以下方法均需传入 `session`。先通过 `initialize.methods` 确认支持，再获取快照并订阅。分页查询支持 `offset` 和 `limit`（默认 50，最多 100），用 `next_offset` 翻页，跨页游标变化时重新读取。
+
+- `input.queue` 按领取顺序返回输入、批次大小、暂缓标记和最多 1024 字符的预览。澄清回答不返回内部封装文本。`withdrawal` 为 `single`、`batch` 或空。整批撤回前需确认。用 `input.receipt(request_id)` 只读查询原始提交，未找到返回空。区分首次动作 `action` 和当前绑定状态 `PENDING`、`CLAIMED`、`CANCELLED`。
+- 暂缓的前台队首可通过 `input.queue` 首页的 `resumable_batch_id` 确认。调用 `input.resume(session, batch_id)` 仅领取该批，后续暂缓批次不会一并放行。队首已变或当前终端无权操作时刷新队列。
+- `run.chain(run_id)` 依次返回同一执行链的主执行和子执行，`head_run_id` 指向最新主执行。用 `run.controls(run_id)` 查询当前可用动作与限制原因。仅供显示，提交时重新校验。遇到 `UNKNOWN_OPERATION` 先核实操作结果，不自动重试。
+- `events.list` 不传游标时从保留记录的起点读取，可传 `cursor` 继续。每次最多扫描 256 条匹配记录。即使事件为空也按返回的游标和 `has_more` 翻页。回放与订阅共用公开字段，时间戳 `stamp` 为 Unix 秒。游标失效后重取快照。
+- `approval.pending` 增加操作 ID、工具名、副作用标记和可选的 `file_diff`。行号从 1 开始，增删行保留引号、换行转义和不可见字符转义，按纯文本展示。追加要求或重连后重新查询审批，不能沿用旧授权。
+- 启动时加 `--workflow` 启用计划和提问工具。通过 `question.pending(run_id)` 查询问题、选项和到期时间，向 `question.answer` 提交 `run_id`、`code` 和 `text`（可填从 1 开始的选项编号）。`change=true` 表示调整要求。回答不授权工具，提交后重新读取执行链和队列。回答回执只在当前连接按可选的 `request_id` 去重，断线后先核对原问题。
+
 ## macOS 桌面通信验证版
 
 `desktop/` 提供 Apple Silicon 上的 Tauri 2 验证窗口。它用离线脚本模型和真实 App Server 读取内置样例，数据保存在 `~/Library/Application Support/local.penguin.probe/`，不使用 CLI 会话或模型密钥。点击「运行验证」后可在审批时刷新页面或关闭窗口，从 Dock 重开。按 ⌘Q 退出宿主和 Python。

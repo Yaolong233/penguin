@@ -5,7 +5,15 @@ and every task operation targets an explicit session, never a window's selection
 """
 import asyncio
 from dataclasses import dataclass
+import json
 import time
+from uuid import uuid4
+
+from approvals import FileDiff
+import governance
+import recovery
+import workflow
+from runtime import BudgetExhausted, remaining, policy_for, RESUMABLE
 
 import run_store
 from agent import LOCAL_USER
@@ -38,6 +46,14 @@ class PendingApproval:
 
 
 @dataclass(frozen=True)
+class ApprovalDetail(PendingApproval):
+    operation_id: str
+    tool: str
+    side_effect: bool
+    file_diff: FileDiff | None
+
+
+@dataclass(frozen=True)
 class LegacyApproval(PendingApproval):
     task_id: str
 
@@ -57,6 +73,13 @@ class RunState:
     tokens: int
     incomplete: bool
     owned_here: bool
+
+
+@dataclass(frozen=True)
+class Execution(RunState):
+    timeline_id: str
+    started: float
+    ended: float | None
 
 
 @dataclass(frozen=True)
@@ -88,6 +111,12 @@ class PublicEvent:
     branch_id: str | None
     delivery_id: str | None
     amount: int | None
+
+
+@dataclass(frozen=True)
+class TimedEvent(PublicEvent):
+    stamp: float
+    elapsed_ms: int | None
 
 
 class SnapshotRequired(ValueError):
@@ -178,32 +207,38 @@ class LocalService:
                 raise ValueError('输入已被领取或撤回')
         return True
 
-    def _runs(self, key, uid=None, *, foreground=False, limit=100, offset=0):
+    def _runs(self, key, uid=None, *, foreground=False, limit=100, offset=0, timeline=None, legacy=False):
         manager = self._manager
         # Page first. Otherwise SQLite materializes every historical head for both lookups.
         sql = """WITH page AS (
             SELECT id,mode,status,phase,reason,parent_run_id,branch_id,resumed_from,retry_of,
-                   calls,tokens,incomplete,execution_seq,status IN ('RUNNING','PAUSING','CANCELLING') AS live
+                   calls,tokens,incomplete,timeline_id,started,ended,execution_seq,status IN ('RUNNING','PAUSING','CANCELLING') AS live
             FROM runs r WHERE r.scope=? AND r.session=? AND r.archived=0"""
         args = manager.owner(key)
         if uid is not None:
             sql += ' AND r.id=?'
             args += (uid,)
+        if timeline is not None:
+            sql += ' AND r.timeline_id=?'
+            args += (timeline,)
         if foreground:
             sql += " AND r.mode='foreground' AND r.parent_run_id IS NULL"
-        sql += """ ORDER BY live DESC,execution_seq DESC LIMIT ? OFFSET ?),
+        order = 'execution_seq' if timeline is not None else 'live DESC,execution_seq DESC'
+        sql += f""" ORDER BY {order} LIMIT ? OFFSET ?),
             heads AS MATERIALIZED (
                 SELECT run_id,status,reason FROM run_heads_view WHERE run_id IN (SELECT id FROM page)
             )
             SELECT r.id,r.mode,coalesce(h.status,r.status),r.phase,
                    CASE WHEN h.run_id IS NULL THEN r.reason ELSE h.reason END,
-                   r.parent_run_id,r.branch_id,r.resumed_from,r.retry_of,r.calls,r.tokens,r.incomplete
-            FROM page r LEFT JOIN heads h ON h.run_id=r.id ORDER BY r.live DESC,r.execution_seq DESC"""
+                   r.parent_run_id,r.branch_id,r.resumed_from,r.retry_of,r.calls,r.tokens,r.incomplete,r.timeline_id,r.started,r.ended
+            FROM page r LEFT JOIN heads h ON h.run_id=r.id ORDER BY {order}"""
         for row in manager.db.execute(sql, (*args, 1 if foreground else limit, offset)):
             worker = manager.jobs.get(row[0]) if row[1] == 'background' else manager.active.get(key)
             owned = worker is not None and worker.id == (row[5] or row[0])
             safe = [v if v in STATES else None for v in row[3:5]]
-            yield RunState(*row[:3], *safe, *row[5:-1], bool(row[-1]), owned)
+            *links, incomplete, timeline_id, started, ended = row[5:]
+            fields = (*row[:3], *safe, *links, bool(incomplete), owned)
+            yield RunState(*fields) if legacy else Execution(*fields, timeline_id, started, ended)
 
     def run(self, session, run_id):
         record = next(self._runs(self._key(session), run_id), None)
@@ -283,7 +318,9 @@ class LocalService:
             remaining = review.deadline - time.monotonic()
             if remaining > 0:
                 args = (run.id, review.code, review.preview, remaining)
-                return LegacyApproval(*args, run.timeline_id) if legacy else PendingApproval(*args)
+                if legacy:
+                    return LegacyApproval(*args, run.timeline_id)
+                return ApprovalDetail(*args, review.operation_id, review.tool, review.side_effect, review.file_diff)
         return None
 
     def decide(self, session, run_id, code, allow):
@@ -317,8 +354,8 @@ class LocalService:
                 JOIN input_queue q ON q.id=i.batch_id WHERE q.scope=? AND q.session=?
                 AND q.status='PENDING' AND i.run_id IS NULL AND i.mode IS NOT NULL
                 ORDER BY i.rowid LIMIT ? OFFSET ?""", (*owner, limit, offset)).fetchall()
-            runs = tuple(self._runs(key, limit=size if legacy else limit, offset=offset))
-            foreground = next(self._runs(key, foreground=True), None)
+            runs = tuple(self._runs(key, limit=size if legacy else limit, offset=offset, legacy=legacy))
+            foreground = next(self._runs(key, foreground=True, legacy=legacy), None)
             common = (session, self.event_cursor(), self.pending_approval(session, legacy=legacy))
             if legacy:
                 return LegacySnapshot(*common, tuple(row[0] for row in pending), foreground, runs,
@@ -339,7 +376,7 @@ class LocalService:
                 raise SnapshotRequired('事件游标失效，请重新获取快照')
             rows = db.execute("""
                 SELECT e.seq,e.root,e.kind,e.state,e.component,e.run_id,e.op_id,
-                       e.branch_id,e.delivery_id,e.amount
+                       e.branch_id,e.delivery_id,e.amount,e.stamp,e.elapsed_ms
                 FROM run_events e LEFT JOIN runs r ON r.id=e.run_id
                 WHERE e.seq>? AND (
                     (r.scope=? AND r.session=? AND r.archived=0 AND r.timeline_id=e.root)
@@ -350,7 +387,7 @@ class LocalService:
             """, (cursor, *self._manager.owner(key), *self._manager.owner(key)))
             page = rows.fetchall()
             events = []
-            for seq, task, kind, state, component, run, op, branch, delivery, amount in page:
+            for seq, task, kind, state, component, run, op, branch, delivery, amount, stamp, elapsed in page:
                 if kind == 'task' and not legacy:
                     if run is not None:
                         continue  # pre-upgrade mirror
@@ -359,9 +396,10 @@ class LocalService:
                     continue
                 if component and component not in TOOLS | PURPOSES:
                     component = 'external'
-                events.append(PublicEvent(seq, task, kind, state if state in STATES else 'UNKNOWN',
-                                          component, run, op, branch, delivery,
-                                          amount if type(amount) is int else None))
+                fields = (seq, task, kind, state if state in STATES else 'UNKNOWN',
+                          component, run, op, branch, delivery, amount if type(amount) is int else None)
+                events.append(PublicEvent(*fields) if legacy else TimedEvent(
+                    *fields, stamp, elapsed if type(elapsed) is int else None))
             return (page[-1][0] if len(page) == 256 else high), tuple(events)
 
     async def watch(self, session, cursor, *, legacy=False):
@@ -377,3 +415,167 @@ class LocalService:
                 await asyncio.wait_for(changed.wait(), 2)
             except asyncio.TimeoutError:
                 pass
+
+    def resume_input(self, session, batch_id):
+        self._require_online()
+        runtime = self._manager.session_runtime(self._key(session))
+        return self.run(session, runtime.resume_head(batch_id))
+
+    def input_receipt(self, session, request_id):
+        """Recover the original binding without replaying text or admitting a new input."""
+        owner = self._manager.owner(self._key(session))
+        row = self._manager.db.execute("""
+            SELECT i.id,s.action,i.run_id,i.batch_id,q.status
+            FROM local_submissions s JOIN inputs i ON i.id=s.input_id
+            LEFT JOIN input_queue q ON q.id=i.batch_id
+            WHERE s.scope=? AND s.session=? AND s.request_id=?
+              AND i.scope=s.scope AND i.session=s.session
+              AND (q.status IN ('PENDING','CANCELLED') OR EXISTS (
+                  SELECT 1 FROM runs r WHERE r.id=i.run_id AND r.archived=0
+                    AND r.scope=s.scope AND r.session=s.session))""", (*owner, request_id)).fetchone()
+        if row:
+            return dict(input_id=row[0], action=row[1], run_id=row[2], timeline_id=row[3],
+                        state='CLAIMED' if row[2] else row[4])
+
+    def input_queue(self, session, *, offset=0, limit=50):
+        """A bounded FIFO projection. Never return the internal workflow answer envelope."""
+        runtime = self._manager.session_runtime(self._key(session))
+        with transaction(runtime.db):
+            peer = runtime.peer_running()
+            rows = runtime.db.execute("""
+                SELECT i.id,q.id,i.mode,i.received,q.held,
+                    CASE WHEN i.mode!='answer' THEN substr(i.text,1,1025) END,
+                    count(*) OVER (PARTITION BY q.id)
+                FROM input_queue q JOIN inputs i ON i.batch_id=q.id
+                WHERE q.scope=? AND q.session=? AND q.status='PENDING'
+                    AND i.scope=q.scope AND i.session=q.session
+                    AND i.run_id IS NULL AND i.mode IS NOT NULL
+                ORDER BY q.rowid,i.rowid LIMIT ? OFFSET ?""", (*runtime.owner, limit + 1, offset)).fetchall()
+            items = [dict(input_id=uid, batch_id=batch, mode=mode, received=stamp,
+                          held=bool(held), preview=text[:1024] if text else None,
+                          truncated=bool(text and len(text) > 1024), batch_size=count,
+                          withdrawal=None if peer else 'batch' if count > 1 else 'single')
+                     for uid, batch, mode, stamp, held, text, count in rows[:limit]]
+            resume = None
+            if (not offset and items and items[0]['held'] and items[0]['mode'] != 'background'
+                    and self._online and not runtime.manager.closing and not peer and not runtime.active
+                    and not governance.policy(runtime.db)[0]):
+                resume = items[0]['batch_id']
+            return dict(items=items, cursor=self.event_cursor(), peer_running=peer, resumable_batch_id=resume,
+                        next_offset=offset + limit if len(rows) > limit else None)
+
+    def run_chain(self, session, run_id, *, offset=0, limit=50):
+        db = self._manager.db
+        with transaction(db):
+            current = self.run(session, run_id)
+            rows = list(self._runs(self._key(session), timeline=current.timeline_id,
+                                   offset=offset, limit=limit + 1))
+            head = recovery.latest(db, current.timeline_id)
+            return dict(timeline_id=current.timeline_id, head_run_id=head[0] if head else None,
+                        runs=rows[:limit], cursor=self.event_cursor(),
+                        next_offset=offset + limit if len(rows) > limit else None)
+
+    def run_controls(self, session, run_id):
+        """Advisory only. Mutations still check ownership, epoch and checkpoint at claim time."""
+        key = self._key(session)
+        manager = self._manager
+        with transaction(manager.db):
+            run = self.run(session, run_id)
+            actions, blocked = self._controls(key, run)
+            return dict(run_id=run_id, actions=actions, blocked_reason=blocked, cursor=self.event_cursor())
+
+    def _controls(self, key, run):
+        manager, uid = self._manager, run.run_id
+        db = manager.db
+        if run.parent_run_id:
+            return [], 'CHILD_RUN'
+        if (recovery.latest(db, run.timeline_id) or (None,))[0] != uid:
+            return [], 'SUPERSEDED'
+        foreground = run.mode == 'foreground'
+        runtime = manager.session_runtime(key)
+        if foreground and runtime.peer_running():
+            return [], 'OTHER_OWNER'
+        if run.status == 'RUNNING':
+            if not run.owned_here:
+                return [], 'OTHER_OWNER'
+            actions = ['pause', 'cancel']
+            if (foreground and self._online and not manager.closing and runtime.active.accepting
+                    and not governance.policy(db)[0]):
+                actions.extend(['steer', 'interrupt'])
+            return actions, None
+        if run.status not in (*RESUMABLE, 'FAILED', 'WAITING_USER'):
+            return [], run.status
+        if not recovery.checkpoint(db, manager.owner(key), uid):
+            return [], 'NO_CHECKPOINT'
+        if not self._online or manager.closing:
+            return ['cancel'], 'OFFLINE'
+        if governance.policy(db)[0]:
+            return ['cancel'], 'EMERGENCY_STOP'
+        if run.status == 'WAITING_USER':
+            if self.question(key[1], uid):
+                return ['answer', 'cancel'], None
+            return ['cancel'], 'QUESTION_UNAVAILABLE'
+        if foreground and runtime.active:
+            return ['cancel'], 'FOREGROUND_BUSY'
+        if not foreground:
+            try:
+                manager._check_slot()
+            except ValueError:
+                return ['cancel'], 'BACKGROUND_BUSY'
+        if not getattr(manager.agent, 'team_factory', None) and db.execute(
+                'SELECT 1 FROM delegations WHERE parent=? LIMIT 1', (uid,)).fetchone():
+            return ['cancel'], 'TEAM_REQUIRED'
+        try:
+            recovery.check_operations(db, uid, lambda name: policy_for(manager.agent, name))
+        except ValueError:
+            return ['cancel'], 'UNKNOWN_OPERATION'
+        try:
+            remaining(db, run.timeline_id)
+        except BudgetExhausted:
+            return ['cancel'], 'BUDGET_LIMIT'
+        except ValueError:
+            return ['cancel'], 'NO_CHECKPOINT'
+        return ['retry' if run.status == 'FAILED' else 'resume', 'cancel'], None
+
+    def question(self, session, run_id):
+        manager = self._manager
+        key = self._key(session)
+        with transaction(manager.db):
+            run = self.run(session, run_id)
+            if run.status != 'WAITING_USER' or run.parent_run_id:
+                return None
+            row = manager.db.execute("""SELECT code,body,options,expires,goal FROM run_questions
+                WHERE run_id=? AND answer IS NULL AND expires>?""", (run_id, time.time())).fetchone()
+            if (not row or not recovery.checkpoint(manager.db, manager.owner(key), run_id)
+                    or recovery.latest(manager.db, run.timeline_id) != (run_id, 'WAITING_USER')
+                    or workflow.revision(manager.db, run_id) != row[4]):
+                return None
+            code, body, options, expires, _ = row
+            choices = json.loads(options)
+            suffix = ''.join(f'\n{i}. {s}' for i, s in enumerate(choices, 1))
+            return dict(run_id=run_id, code=code, question=body.removesuffix(suffix),
+                        options=choices, expires=expires)
+
+    def answer_question(self, session, run_id, code, text, *, change=False):
+        self._require_online()
+        manager = self._manager
+        key = self._key(session)
+        mid = uuid4().hex
+        with transaction(manager.db, immediate=True):
+            manager._check_submission(text)
+            manager.session_runtime(key).check_owner()
+            pending = self.question(session, run_id)
+            if not pending or pending['code'] != code:
+                raise ValueError('问题已失效')
+            timeline = workflow.resolve(manager, key, code + ' ' + text, mid, time.time(), change)
+        manager._advance(key)
+        return dict(input_id=mid, timeline_id=timeline, answered_run_id=run_id)
+
+    def event_page(self, session, *, cursor=None):
+        """Omit the cursor to start at the oldest retained event. Share the subscription filter."""
+        with transaction(self._manager.db):
+            high = self.event_cursor()
+            first = self._manager.db.execute('SELECT min(seq) FROM run_events').fetchone()[0]
+            floor = high if first is None else first - 1
+            end, events = self.events_after(session, floor if cursor is None else cursor)
+            return dict(events=events, cursor=end, has_more=end < high, retained_after=floor)

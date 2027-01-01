@@ -281,6 +281,10 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.command('/pause')
         await self.settle()
         self.assertIn('UNKNOWN', self.command('/status'))
+        from services import LocalService
+        service = LocalService(self.m, online=True)
+        uid = service.snapshot('main').foreground.run_id
+        self.assertEqual(service.run_controls('main', uid)['blocked_reason'], 'UNKNOWN_OPERATION')
         with self.assertRaisesRegex(ValueError, '未知'):
             self.command('/continue')
 

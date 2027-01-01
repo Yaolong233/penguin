@@ -60,7 +60,8 @@ async def serve(options, output, *, model_factory=None):
         loop.add_signal_handler(sig, disconnected.set)
     try:
         ws = Workspace(options.workspace)
-        config = RuntimeConfig(profile=ModelProfile.configured(), reviewed=tuple(options.require_approval))
+        config = RuntimeConfig(profile=ModelProfile.configured(), reviewed=tuple(options.require_approval),
+                               workflow=options.workflow)
         sessions = SessionManager(options.database, ws)
         with closing(sessions.db):
             agent = build_agent(sessions, ws, config, [], lambda _: None, model_factory=model_factory)
@@ -113,6 +114,7 @@ def main(*, model_factory=None):
     parser = argparse.ArgumentParser(description='Penguin local JSON-RPC server (stdio pipes)')
     parser.add_argument('--workspace', required=True)
     parser.add_argument('--database', type=Path, default=Path(__file__).resolve().with_name('.sessions.sqlite3'))
+    parser.add_argument('--workflow', action='store_true')
     parser.add_argument('--online', action='store_true')
     parser.add_argument('--require-approval', action='append', default=[])
     options = parser.parse_args()

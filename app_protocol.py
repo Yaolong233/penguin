@@ -18,11 +18,22 @@ MAX_FRAME = 1024 * 1024
 MAX_RESULT = 4 * MAX_FRAME
 MAX_SUBSCRIPTIONS = 16
 MAX_RECEIPTS = 4096
-MUTATIONS = {'session.create', 'session.switch', 'task.pause', 'task.resume', 'task.cancel',
+V2_METHODS = {
+    'input.resume': ('session batch_id', ''),
+    'input.receipt': ('session request_id', ''),
+    'input.queue': ('session', 'offset limit'),
+    'run.chain': ('session run_id', 'offset limit'),
+    'run.controls': ('session run_id', ''),
+    'question.pending': ('session run_id', ''),
+    'question.answer': ('session run_id code text', 'change'),
+    'events.list': ('session', 'cursor'),
+}
+MUTATIONS = {'input.resume', 'question.answer', 'session.create', 'session.switch', 'task.pause', 'task.resume', 'task.cancel',
              'approval.resolve', 'delivery.ack', 'input.withdraw', 'run.pause', 'run.resume',
              'run.cancel', 'run.retry', 'run.decide', 'run.background'}
 # Required and optional fields. No attribute lookup from untrusted method names.
 METHODS = {
+    **V2_METHODS,
     'initialize': ('protocol_version', ''),
     'shutdown': ('', ''),
     'runtime.status': ('', ''),
@@ -87,7 +98,7 @@ def validate(method, params):
     if not isinstance(params, dict) or not set(required.split()) <= params.keys() <= allowed:
         raise Fault(-32602, 'Invalid params')
     for field, value in params.items():
-        if field in ('allow', 'whole_batch'):
+        if field in ('allow', 'whole_batch', 'change'):
             valid = type(value) is bool
         elif field in ('limit', 'offset', 'cursor', 'protocol_version'):
             valid = type(value) is int and 0 <= value <= 2**53 - 1
@@ -221,7 +232,7 @@ class Protocol:
             s.current_session()
             self.legacy = LegacyProtocol(s) if version == 1 else None
             self.ready = True
-        methods = METHODS.keys() if self.legacy else METHODS.keys() - LEGACY_ONLY
+        methods = METHODS.keys() - V2_METHODS.keys() if self.legacy else METHODS.keys() - LEGACY_ONLY
         return dict(protocol_version=version, online=self.online, methods=sorted(methods),
                     max_frame=MAX_FRAME, max_result=MAX_RESULT)
 
@@ -262,6 +273,8 @@ class Protocol:
             return self._initialize(p['protocol_version'])
         if not self.ready or self.stopping:
             raise Fault(-32002, 'Runtime not ready')
+        if self.legacy and method in V2_METHODS:
+            raise Fault(-32601, 'Method not found')
         if method == 'shutdown':
             self.stopping = True
             return None
@@ -286,6 +299,10 @@ class Protocol:
         if method == 'approval.pending':
             return s.pending_approval(**p, legacy=bool(self.legacy))
         operations = {
+            'input.resume': s.resume_input, 'input.receipt': s.input_receipt,
+            'input.queue': s.input_queue, 'run.chain': s.run_chain, 'run.controls': s.run_controls,
+            'question.pending': s.question, 'question.answer': s.answer_question,
+            'events.list': s.event_page,
             'runtime.snapshot': s.snapshot,
             'session.create': s.create_session, 'session.history': s.history,
             'input.submit': s.submit_input, 'input.withdraw': s.withdraw_input,

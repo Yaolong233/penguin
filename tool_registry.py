@@ -64,6 +64,7 @@ class ToolResult:
 class PreparedChange:
     preview: str
     commit: object
+    file_diff: approvals.FileDiff | None = None
 
 
 @dataclass(frozen=True)
@@ -269,7 +270,10 @@ class ToolRegistry:
                     approvals.record(run, op, 'INVALID')
                     reason = str(exc) if type(exc) is ValueError else '请核对路径、权限及文本格式'
                     return ToolResult(f'工具失败：{reason}，未执行。', failed=True)
-            decision = await approvals.request(run, op, tool, params, change.preview if change else '')
+            decision = await approvals.request(
+                run, op, tool, params, change.preview if change else '',
+                file_diff=change.file_diff if change else None,
+            )
             if decision != 'APPROVED':
                 return ToolResult(f'工具失败：审批未通过（{decision}），操作未执行，请勿重试。', failed=True)
         elif run:

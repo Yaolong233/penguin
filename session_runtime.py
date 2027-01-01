@@ -191,6 +191,18 @@ class SessionRuntime:
             raise ValueError('输入已被领取或撤回')
         return self.manager._claim_foreground(self.key, batch, row[0])
 
+    def resume_head(self, batch):
+        """Only release the displayed foreground batch. Never start an unseen successor."""
+        with transaction(self.db, immediate=True):
+            self.check_owner()
+            pending = self.pending()
+            if (self.manager.closing or self.active or not pending or pending[0][0] != batch
+                    or not pending[0][4]):
+                raise ValueError('队首已改变、未暂停或前台忙碌')
+            run = self.claim(batch)
+        self.manager._launch(run, False)
+        return run.id
+
     def activate(self, run):
         if run.key != self.key or self.active:
             raise RuntimeError('前台运行位置冲突')

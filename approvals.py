@@ -12,12 +12,36 @@ TIMEOUT = 120
 MAX_PREVIEW = 2000
 
 
+def visible(text):
+    return ''.join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+
+
+@dataclass(frozen=True)
+class FileDiff:
+    path: str
+    start_line: int
+    before_bytes: int
+    after_bytes: int
+    removed: tuple[str, ...]
+    added: tuple[str, ...]
+
+    def describe(self):
+        lines = [f'文件 {self.path} · 从第 {self.start_line} 行修改 · {self.before_bytes} → {self.after_bytes} 字节']
+        lines.extend('- ' + line for line in self.removed)
+        lines.extend('+ ' + line for line in self.added)
+        return '\n'.join(lines)
+
+
 @dataclass
 class Review:
     code: str
     preview: str
     deadline: float
     response: asyncio.Future
+    operation_id: str = ''
+    tool: str = ''
+    side_effect: bool = False
+    file_diff: FileDiff | None = None
 
     def describe(self):
         seconds = max(0, math.ceil(self.deadline - time.monotonic()))
@@ -43,7 +67,7 @@ def record(run, op, decision, code=None):
             raise ValueError('操作已失效，无法请求审批')
 
 
-async def request(run, op, tool, params, change=''):
+async def request(run, op, tool, params, change='', *, file_diff=None):
     run.check()
 
     def skip(reason):
@@ -56,7 +80,7 @@ async def request(run, op, tool, params, change=''):
         return skip('BLOCKED')
     # JSON escapes newlines. Escape invisible Unicode controls while retaining readable Chinese.
     data = json.dumps(params, ensure_ascii=False, sort_keys=True, allow_nan=False)
-    data = ''.join(c if c.isprintable() else ascii(c)[1:-1] for c in data)
+    data = visible(data)
     change = ''.join(c if c.isprintable() or c == '\n' else ascii(c)[1:-1] for c in change)
     if len(data) > MAX_PREVIEW or len(change) > 6000:
         return skip('OVERSIZE')
@@ -68,7 +92,8 @@ async def request(run, op, tool, params, change=''):
     if change:
         preview += '\n' + change
     review = Review(
-        uuid4().hex[:12], preview, time.monotonic() + duration, asyncio.get_running_loop().create_future()
+        uuid4().hex[:12], preview, time.monotonic() + duration, asyncio.get_running_loop().create_future(),
+        op, tool.name, tool.policy.side_effect, file_diff,
     )
     run.at('WAITING_APPROVAL')
     record(run, op, 'WAITING', review.code)

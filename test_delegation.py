@@ -123,6 +123,13 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows(), [('COMPLETED',)] * 3)
         self.assertEqual(self.peak, 2)
         self.assertEqual(len(self.parents), 2)
+        from services import LocalService
+        service = LocalService(self.m, online=True)
+        child = self.db.execute('SELECT id FROM runs WHERE parent_run_id IS NOT NULL LIMIT 1').fetchone()[0]
+        chain = service.run_chain('main', child)
+        self.assertEqual(len(chain['runs']), 4)
+        self.assertEqual(chain['head_run_id'], chain['runs'][0].run_id)
+        self.assertEqual(service.run_controls('main', child)['blocked_reason'], 'CHILD_RUN')
         self.assertEqual(self.db.execute("""SELECT count(*),count(DISTINCT c.branch_id),sum(c.calls)
             FROM runs c JOIN delegations d ON d.id=c.branch_id AND d.parent=c.parent_run_id
             JOIN runs p ON p.id=c.parent_run_id WHERE c.status='COMPLETED'

@@ -67,6 +67,13 @@ class FileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.file.read_text(), 'old\n')
 
         def check(preview):
+            from services import LocalService
+            review = LocalService(self.m, online=True).pending_approval('main')
+            self.assertTrue(review.side_effect)
+            diff = review.file_diff
+            self.assertEqual((diff.path, diff.start_line, diff.before_bytes, diff.after_bytes), ('a.md', 1, 4, 4))
+            self.assertEqual((diff.removed, diff.added), (('"old\\n"',), ('"new\\n"',)))
+            self.assertIn(diff.describe(), preview)
             self.assertIn('- "old', preview)
             self.assertIn('+ "new', preview)
             self.assertEqual(self.file.read_text(), 'old\n')
