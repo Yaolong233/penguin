@@ -149,6 +149,7 @@ impl Server {
                     "run.controls",
                     "run.decide",
                     "run.activity",
+                    "activity.list",
                     "question.pending",
                     "question.answer",
                 ]
@@ -323,6 +324,7 @@ fn main() {
             probe,
             desktop::session,
             desktop::configure,
+            desktop::model_profile,
             desktop::open_workspace,
             desktop::chat
         ])

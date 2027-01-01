@@ -503,6 +503,36 @@ class LocalService:
             return dict(items=items, cursor=self.event_cursor(), peer_running=peer, resumable_batch_id=resume,
                         next_offset=offset + limit if len(rows) > limit else None)
 
+    def activity_list(self):
+        """One selectable foreground head per local session, plus unclaimed input counts."""
+        scope = self._sessions.scope(LOCAL_USER)
+        db = self._manager.db
+        with transaction(db):
+            rows = db.execute("""
+                WITH ranked AS (
+                    SELECT session,run_id,status,phase,updated,row_number() OVER (
+                        PARTITION BY session ORDER BY
+                        status IN ('RUNNING','PAUSING','CANCELLING') DESC,rowid DESC) AS n
+                    FROM run_heads_view WHERE scope=? AND kind='foreground'
+                ), queued AS (
+                    SELECT q.session,count(*) AS size FROM input_queue q JOIN inputs i ON i.batch_id=q.id
+                    WHERE q.scope=? AND q.status='PENDING' AND i.run_id IS NULL AND i.mode IS NOT NULL
+                    GROUP BY q.session
+                )
+                SELECT s.name,r.run_id,r.status,r.phase,r.updated,coalesce(q.size,0)
+                FROM sessions s LEFT JOIN ranked r ON r.session=s.name AND r.n=1
+                LEFT JOIN queued q ON q.session=s.name WHERE s.scope=?
+                AND (r.run_id IS NOT NULL OR q.size>0)
+                ORDER BY r.status IN ('RUNNING','PAUSING','CANCELLING','WAITING_USER') DESC,
+                         r.updated DESC LIMIT 501""", (scope, scope, scope)).fetchall()
+            items = []
+            for name, uid, state, phase, updated, queued in rows[:500]:
+                review = self.pending_approval(name) if state == 'RUNNING' else None
+                items.append(dict(session=name, run_id=uid, status=state if state in STATES else 'PENDING',
+                                  phase=phase if phase in STATES else None, updated=updated, queued=queued,
+                                  approval=bool(review and review.run_id == uid)))
+            return dict(items=items, truncated=len(rows)>500, cursor=self.event_cursor())
+
     def activity(self, session, run_id):
         """Latest operations on the selected timeline. No raw tool bodies, results or model messages."""
         db = self._manager.db

@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
+import type { Entry } from './Feed'
 import type { Review, Question, Activity } from './Activity'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
 type Operation = { action: 'chat'; method: string; params: Record<string, unknown> }
-  | { action: 'configure'; url: string; model: string; key: string; workspace:boolean }
+  | { action: 'configure'; url: string; model: string; key: string; workspace:boolean; saved?:string }
 type Command = Operation | { action: 'connect' | 'refresh' } | { action: 'create' | 'switch'; name: string }
 type Execution = { run_id: string; status: string; timeline_id: string; tokens: number; reason: string | null }
 type View = {
+  feed:{items:Entry[]; truncated:boolean}
   pid: number
   sessions: string[]
   current: string
@@ -28,7 +30,7 @@ type View = {
 type Connection = 'starting' | 'connected' | 'offline'
 
 // Serialize selection and refresh. A reset rebinds the subscription, never the Python process.
-export function useRuntime() {
+export function useRuntime(inFeed:boolean) {
   const [view, setView] = useState<View>()
   const [connection, setConnection] = useState<Connection>('starting')
   const [error, setError] = useState('')
@@ -48,7 +50,7 @@ export function useRuntime() {
         if (mutation) {
           try {
             if (command.action === 'configure') {
-              await invoke('configure', {url:command.url, model:command.model, key:command.key, workspace:command.workspace})
+              await invoke('configure', {url:command.url, model:command.model, key:command.key, workspace:command.workspace,saved:command.saved??null})
             } else {
               await invoke('chat', {action:command.method, params:command.params})
             }
@@ -122,9 +124,12 @@ export function useRuntime() {
     if (!view || connection !== 'connected') return
     const {foreground, pending_deliveries} = view.snapshot
     // Acknowledge only committed turns mounted in this session.
-    const delivery = pending_deliveries.find(id => view.history.turns.some(t => t.run_id === id))
+    const delivery = !inFeed && pending_deliveries.find(id => view.history.turns.some(t => t.run_id === id))
     if (delivery) {
       void request({action:'chat', method:'delivery.ack', params:{session:view.current, delivery_id:delivery}})
+    } else if (inFeed || (view.feed.items.some(item=>item.session!==view.current && ['RUNNING','PAUSING','CANCELLING'].includes(item.status)) && foreground?.status!=='RUNNING')) {
+      const timer=window.setTimeout(()=>void request({action:'refresh'}),1600)
+      return ()=>clearTimeout(timer)
     } else if (view.question) {
       const until = Math.max(500,view.question.expires*1000-Date.now()+100)
       const timer = window.setTimeout(()=>void request({action:'refresh'}),until)
@@ -133,6 +138,6 @@ export function useRuntime() {
       const timer = window.setTimeout(() => void request({action:'refresh'}), view.snapshot.approval ? 900 : 200)
       return () => clearTimeout(timer)
     }
-  }, [view, connection])
+  }, [view, connection, inFeed])
   return { view, connection, error, busy, request, clear: () => setError('') }
 }

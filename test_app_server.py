@@ -290,6 +290,11 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(approval['run_id'], first['run_id'])
         activity = await self.call('run.activity', session='main', run_id=first['run_id'])
         self.assertNotIn('FILE_SECRET', str(activity))
+        feed = await self.call('activity.list')
+        item, = feed['items']
+        self.assertEqual((item['session'], item['run_id'], item['approval']), ('main', first['run_id'], True))
+        self.assertNotIn(approval['code'], str(feed))
+        self.assertNotIn('a.md', str(feed))
         operation, = activity['operations']
         self.assertEqual(operation['decision'], 'WAITING')
         self.assertIsNone(operation['path'])

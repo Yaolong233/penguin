@@ -54,9 +54,9 @@ export function Approval({review,disabled,respond}:{review:Review;disabled:boole
       <small>剩余 {Math.ceil(remaining_seconds)} 秒</small></strong>
     <div className="inspection">
       {diff ? <>
-        <b>{diff.path}</b> · 第 {diff.start_line} 行 · {diff.before_bytes} → {diff.after_bytes} 字节
-        <pre>{diff.removed.map((line,i)=><span className="removed" key={i}>− {line}</span>)}
-          {diff.added.map((line,i)=><span className="added" key={i}>+ {line}</span>)}</pre>
+        <b>{diff.path}</b><small>+{diff.added.length}　−{diff.removed.length}　·　{diff.before_bytes} → {diff.after_bytes} 字节</small>
+        <pre>{diff.removed.map((line,i)=><span className="removed" key={i}><em>{diff.start_line+i}</em>− {line}</span>)}
+          {diff.added.map((line,i)=><span className="added" key={i}><em>{diff.start_line+i}</em>+ {line}</span>)}</pre>
         <details><summary>完整请求</summary><pre>{review.preview}</pre></details>
       </> : <pre>{review.preview}</pre>}
     </div>

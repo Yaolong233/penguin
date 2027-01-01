@@ -55,10 +55,11 @@ pub async fn session(app: AppHandle, action: String, name: Option<String>) -> Re
                 question = server.call("question.pending", target)?;
             }
         }
+        let feed = server.call("activity.list", json!({}))?;
         let status = server.call("runtime.status", json!({}))?;
         Ok(
             json!({"pid":server.child.id(), "current":current, "sessions": list["sessions"],
-                  "workspace":server.workspace_tools, "activity":activity, "question":question,
+                  "feed":feed, "workspace":server.workspace_tools, "activity":activity, "question":question,
                   "history":history, "queue":queue, "model":server.model, "controls":controls, "snapshot":snapshot, "status":status}),
         )
     })
@@ -111,18 +112,19 @@ pub async fn configure(
     model: String,
     key: String,
     workspace: bool,
+    saved: Option<String>,
 ) -> Reply {
     if app.config().identifier != "local.penguin.desktop" {
         return Err("入口不可用".into());
     }
-    let settings = if url.is_empty() && model.is_empty() && key.is_empty() {
-        None
-    } else {
-        let mut config = profile(url.trim(), model.trim(), key.trim())?;
-        config["workspace"] = json!(workspace);
-        Some(config)
-    };
     tauri::async_runtime::spawn_blocking(move || {
+        let settings = if url.is_empty() && model.is_empty() && key.is_empty() && saved.is_none() {
+            None
+        } else {
+            let mut config = resolve(&url, &model, &key, saved.as_deref())?;
+            config["workspace"] = json!(workspace);
+            Some(config)
+        };
         let state = app.state::<Host>();
         let mut slot = state.runtime.lock().map_err(|_| "运行服务不可用")?;
         let server = connected(&mut slot, &app, false)?;
@@ -206,4 +208,107 @@ pub fn open_workspace(app: AppHandle) -> Result<(), String> {
         return Ok(());
     }
     Err("无法打开工作目录".into())
+}
+
+// The webview can select an entry, never read the stored secret or redirect it to a different endpoint.
+#[path = "vault.rs"]
+mod vault;
+fn account(id: &str) -> Result<&str, String> {
+    if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err("配置编号无效".into());
+    }
+    Ok(id)
+}
+
+fn resolve(url: &str, model: &str, key: &str, saved: Option<&str>) -> Reply {
+    let Some(id) = saved else {
+        return profile(url.trim(), model.trim(), key.trim());
+    };
+    let stored = vault::read(account(id)?)?;
+    bound_profile(url, model, &stored)
+}
+
+fn bound_profile(url: &str, model: &str, stored: &[u8]) -> Reply {
+    let config: Value = serde_json::from_slice(stored).map_err(|_| "钥匙串配置损坏")?;
+    let secret = config["key"].as_str().ok_or("缺少密钥")?;
+    let checked = profile(url, model, secret)?;
+    if config != checked {
+        return Err("接口或模型已改变，请重新输入密钥".into());
+    }
+    Ok(checked)
+}
+
+#[test]
+fn stored_credentials_cannot_be_retargeted() {
+    let config = profile("https://example.com/v1", "demo", "test-only").unwrap();
+    let stored = serde_json::to_vec(&config).unwrap();
+    assert_eq!(
+        bound_profile("https://example.com/v1", "demo", &stored).unwrap(),
+        config
+    );
+    assert!(bound_profile("https://other.example/v1", "demo", &stored).is_err());
+    assert!(bound_profile("https://example.com/v1", "other", &stored).is_err());
+    assert!(account("invalid").is_err());
+}
+
+#[tauri::command]
+pub async fn model_profile(
+    app: AppHandle,
+    action: String,
+    url: String,
+    model: String,
+    key: String,
+    id: Option<String>,
+) -> Reply {
+    if app.config().identifier != "local.penguin.desktop" {
+        return Err("入口不可用".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        match action.as_str() {
+            "save" => {
+                let config = profile(url.trim(), model.trim(), key.trim())?;
+                let name = account(id.as_deref().ok_or("缺少编号")?)?;
+                vault::save(name, config.to_string().as_bytes())?;
+            }
+            "delete" => vault::remove(account(id.as_deref().ok_or("缺少编号")?)?)?,
+            "test" => {
+                use std::io::Write;
+                use std::process::{Command, Stdio};
+                let config = resolve(&url, &model, &key, id.as_deref())?;
+                let root = app
+                    .path()
+                    .resource_dir()
+                    .map_err(|_| "运行目录不可用")?
+                    .join("runtime");
+                let mut child = Command::new(root.join("bin/python3.11"))
+                    .env_clear()
+                    .args(["-I", "-S", "-B"])
+                    .arg(root.join("launch.py"))
+                    .args(["--online", "--check"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|_| "测试服务启动失败")?;
+                let sent = writeln!(child.stdin.take().unwrap(), "{}", config);
+                let status = child.wait().map_err(|_| "模型测试中断")?;
+                sent.map_err(|_| "测试服务不可用")?;
+                if !status.success() {
+                    return Err(match status.code() {
+                        Some(11) => "连接超时，请检查网络或模型加载状态",
+                        Some(12) => "连接失败，请检查服务地址、网络和证书",
+                        Some(13) => "身份验证失败，请检查 API Key 与权限",
+                        Some(14) => "找不到接口，请核对基础地址和模型名",
+                        Some(15) => "请求受限，请检查额度或稍后重试",
+                        _ => "模型没有返回兼容的回答，请核对接口和模型名",
+                    }
+                    .into());
+                }
+            }
+            _ => return Err("未知配置操作".into()),
+        }
+        Ok(Value::Null)
+    })
+    .await
+    .map_err(|_| "配置操作失败")?
 }

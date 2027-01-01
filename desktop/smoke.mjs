@@ -24,6 +24,13 @@ const mock = createServer(async (req, res) => {
   for await (const chunk of req) data += chunk
   assert.equal(req.url, '/v1/chat/completions')
   assert.equal(req.headers.authorization, 'Bearer fake-key')
+  if (JSON.parse(data).model==='connection-check') {
+    assert.deepEqual(JSON.parse(data).messages,[{role:'user',content:'Reply OK'}])
+    assert.equal(JSON.parse(data).tools,undefined)
+    res.writeHead(401)
+    res.end()
+    return
+  }
   if (workspace) {
     const names = (JSON.parse(data).tools || []).map(t=>t.function.name)
     assert(names.every(name=>['find_files','search_text','read_file','create_file','edit_file','ask_user','update_plan'].includes(name)))
@@ -90,6 +97,13 @@ async function waitFor(kind, state) {
   while (!events.some((e) => e.kind === kind && e.state === state)) await read()
 }
 try {
+  if (chat && !workspace) {
+    const check = spawn(join(runtime,'bin/python3.11'),['-I','-S','-B',join(runtime,'launch.py'),'--online','--check'],
+      {cwd:home,env:{HOME:home},stdio:['pipe','ignore','inherit'],timeout:18000})
+    const done = once(check,'exit')
+    check.stdin.end(JSON.stringify({url:'http://127.0.0.1:'+mock.address().port+'/v1',model:'connection-check',key:'fake-key'})+'\n')
+    assert.equal((await done)[0],13)
+  }
   const session = 'main'
   const hello = await call('initialize', { protocol_version: 2 })
   assert.equal(hello.protocol_version, 2)
@@ -114,6 +128,9 @@ try {
       await waitFor('approval','WAITING')
       const {approval} = await call('runtime.snapshot',{session})
       assert.equal(approval.tool,name)
+      const feed=await call('activity.list')
+      assert.equal(feed.items[0].approval,true)
+      assert(!JSON.stringify(feed).includes(approval.code))
       assert.equal(approval.run_id,target.run_id)
       if (name !== 'read_file') assert(approval.file_diff?.added.length)
       await call('run.decide',{...target,code:approval.code,allow})
