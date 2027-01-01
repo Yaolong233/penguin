@@ -10,12 +10,31 @@
 </p>
 
 <p align="center">
-  <a href="#mac">下载桌面版</a> · <a href="#demo">离线演示</a> · <a href="#features">核心能力</a> · <a href="#cli">接入模型</a> · <a href="#build">源码构建</a>
+  <a href="#start">快速开始</a> · <a href="#mac">下载桌面版</a> · <a href="#demo">离线演示</a> · <a href="#features">核心能力</a> · <a href="#cli">接入模型</a> · <a href="#build">源码构建</a>
 </p>
 
 Penguin 是一款运行在个人电脑上的 AI 助手。你可以让它从几份通知中找出最新安排，把零散的旅行笔记整理成清单，或分几个会话跟进不同的事。它可以连接本机 Ollama，也可以使用兼容 OpenAI Chat Completions 的远程服务。
 
-**第一次使用？** M 系列 Mac 用户可以直接[下载 Penguin Desktop（约 18 MB）](https://github.com/Yaolong233/penguin/releases/download/desktop-v0.1.0/Penguin-macos-arm64.zip)。如果只想看看助手如何查资料、核对来源，跳到[三行命令演示](#demo)，无需模型或 API Key。
+<a name="start"></a>
+## 快速开始
+
+**只想用桌面版？** M 系列 Mac 可以直接[下载 Penguin Desktop（约 18 MB）](https://github.com/Yaolong233/penguin/releases/download/desktop-v0.1.0/Penguin-macos-arm64.zip)，解压后按[桌面版说明](#mac)连接模型。
+
+**已经下载源码？** 在解压后的项目目录打开终端，运行 `./start.sh`。如果提示权限不足，先执行 `chmod +x start.sh`。也可以用 Git 获取源码并启动。
+
+```sh
+git clone https://github.com/Yaolong233/penguin.git
+cd penguin
+./start.sh
+```
+
+| 选择 | 首次启动 | 下次直接运行 |
+| --- | --- | --- |
+| 1 · macOS 桌面版 | 下载并校验 Apple Silicon 预览版，打开后点击「配置模型」 | `./start.sh desktop` |
+| 2 · 命令行 | 创建独立 Python 环境，安装依赖，按提示选择模型 | `./start.sh cli` |
+| 3 · 离线演示 | 用样例文件演示一次完整问答，无需 API Key | `./start.sh demo` |
+
+桌面选项安装已发布的 0.1.0 到 `~/Applications/Penguin Desktop 0.1.0/`，再次启动直接打开。要运行本地修改的桌面源码，请看[源码构建](#build)。CLI 与桌面版分别配置模型，脚本不会替你注册服务或下载模型权重。
 
 <a name="mac"></a>
 ## 使用 macOS 桌面版
@@ -51,12 +70,10 @@ Penguin 是一款运行在个人电脑上的 AI 助手。你可以让它从几�
 <a name="demo"></a>
 ## 离线演示
 
-在 macOS 或 Linux 上准备好 Git 和 Python 3.10+，运行以下命令。已有源码时，在仓库根目录执行最后一行即可。
+有 Python 3.10+ 时，在源码目录运行以下命令。演示无需安装第三方依赖。
 
 ```sh
-git clone https://github.com/Yaolong233/penguin.git
-cd penguin
-./penguin --demo
+./start.sh demo
 ```
 
 演示用模拟模型读取临时目录中的真实样例文件。它会搜索通知，依次阅读两份文件，再根据更新内容给出带行号的答案。
@@ -85,36 +102,35 @@ find_files → read_file → read_file
 <a name="cli"></a>
 ## 命令行接入模型
 
-以下命令都在仓库根目录运行。以本机 Ollama 为例，先启动服务，再把模型名替换为本机已安装、支持工具调用的模型。
+macOS 和 Linux 需要 Python 3.10+（含 venv、pip）或 [uv](https://docs.astral.sh/uv/)。首次安装依赖需要联网。启动器优先使用 uv，也可以使用 Python 自带的 venv 和 pip，依赖装在项目的 `.venv-penguin/` 里。
+
+```sh
+./start.sh cli
+```
+
+1. 选择本机 Ollama、DeepSeek、OpenAI 或自定义兼容服务。用 Ollama 时先启动服务，用 `ollama list` 查看已有模型。
+2. 输入支持工具调用的模型名。远程服务还需核对 HTTPS 地址，在隐藏输入提示处填写 API Key。启动器只保存服务地址和模型名到 `~/.config/penguin/cli.json`，远程密钥每次启动时重新输入。请勿把密钥放在地址里。
+3. 将一份笔记放到 `~/Penguin Workspace/`，输入 `/files` 查看文件，试着问“帮我总结这份笔记”。用 `/quit` 退出。想切换模型或改正地址时运行 `./start.sh setup`。
+
+<details>
+<summary>已有自己的 Python 环境、密钥或工作目录？</summary>
+
+可以直接使用原有的 CLI 入口。下面的示例使用本机 Ollama，请替换模型名。
 
 ```sh
 mkdir -p notes
 export ASSISTANT_BASE_URL='http://localhost:11434/v1'
 export ASSISTANT_MODEL='你的模型名'
-```
-
-已安装 [uv](https://docs.astral.sh/uv/) 时，运行这一行即可准备 Python 环境、安装在线问答依赖并启动助手。首次运行可能需要联网下载依赖。
-
-```sh
-uv run --python 3.11 --with 'aiohttp>=3.11,<4' python penguin --online --workspace ./notes
-```
-
-<details>
-<summary>没有 uv？使用 Python 自带的虚拟环境</summary>
-
-```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install 'aiohttp>=3.11,<4'
 .venv/bin/python penguin --online --workspace ./notes
 ```
 
-后续启动只需在设置好模型环境变量后运行最后一行。
+使用远程模型时，设置服务商的 HTTPS 基础地址和模型名，并在环境中提供 `ASSISTANT_API_KEY`。切回本机前执行 `unset ASSISTANT_API_KEY`。交互式启动器不会沿用环境里的密钥。
+
+只浏览文件时运行 `./penguin --workspace ./notes`，无需模型。
 
 </details>
-
-**切换到远程模型**时，先将 `ASSISTANT_BASE_URL` 改成服务商的 HTTPS 基础地址，设置 `ASSISTANT_MODEL` 和 `ASSISTANT_API_KEY`，再运行启动命令。请勿将密钥写进仓库。切回本地服务前运行 `unset ASSISTANT_API_KEY`。
-
-**只浏览文件**时无需接入模型。运行 `./penguin --workspace ./notes`，用 `/files` 列出文件，`/read 文件名` 阅读文本，`/history` 查看对话，`/quit` 退出。
 
 <a name="build"></a>
 ## 从源码构建桌面版
