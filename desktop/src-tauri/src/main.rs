@@ -17,6 +17,7 @@ type Reply = Result<Value, String>;
 const MAX_LINE: u64 = 4 * 1024 * 1024 + 1;
 
 struct Server {
+    model: Option<String>,
     child: Child,
     input: ChildStdin,
     replies: mpsc::Receiver<Value>,
@@ -27,7 +28,7 @@ struct Server {
 }
 
 impl Server {
-    fn spawn(app: &AppHandle) -> Result<Self, String> {
+    fn spawn(app: &AppHandle, profile: Option<Value>) -> Result<Self, String> {
         let runtime = app
             .path()
             .resource_dir()
@@ -55,6 +56,9 @@ impl Server {
             }));
         if probe {
             python.args(["--online", "--require-approval", "read_file"]);
+        }
+        if profile.is_some() {
+            python.arg("--online");
         }
         let mut child = python
             .env_clear()
@@ -108,10 +112,14 @@ impl Server {
                     break;
                 }
             }
-            lost.store(true, Ordering::Release);
-            let _ = handle.emit_to("main", "offline", pid);
+            if !lost.swap(true, Ordering::AcqRel) {
+                let _ = handle.emit_to("main", "offline", pid);
+            }
         });
         let mut server = Self {
+            model: profile
+                .as_ref()
+                .and_then(|p| p["model"].as_str().map(str::to_owned)),
             child,
             input,
             replies,
@@ -120,6 +128,9 @@ impl Server {
             next: 0,
             disconnected,
         };
+        if let Some(config) = profile {
+            writeln!(server.input, "{}", config).map_err(|_| "无法配置模型")?;
+        }
         let version = server.call("initialize", json!({"protocol_version":2}))?;
         if version["protocol_version"] != 2
             || !version["methods"].as_array().is_some_and(|methods| {
@@ -128,6 +139,7 @@ impl Server {
                     "session.create",
                     "session.switch",
                     "session.history",
+                    "session.thread",
                     "runtime.snapshot",
                     "events.subscribe",
                     "events.unsubscribe",
@@ -199,6 +211,8 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // Intentional replacement (model change) is not a connection failure.
+        self.disconnected.store(true, Ordering::Release);
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = writeln!(
                 self.input,
@@ -278,7 +292,7 @@ fn connected<'a>(
             slot.take();
         }
         if slot.is_none() {
-            *slot = Some(Server::spawn(app)?);
+            *slot = Some(Server::spawn(app, None)?);
         }
     }
     slot.as_mut().ok_or("未连接".into())
@@ -300,7 +314,12 @@ fn main() {
             show_main(app)
         }))
         .manage(Host::default())
-        .invoke_handler(tauri::generate_handler![probe, desktop::session])
+        .invoke_handler(tauri::generate_handler![
+            probe,
+            desktop::session,
+            desktop::configure,
+            desktop::chat
+        ])
         .on_window_event(|win, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();

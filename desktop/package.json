@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "package:mac": "sh package-mac.sh",
     "build": "tauri icon client/icon.svg -o src-tauri/icons && tsc --noEmit && vite build client --outDir ../dist --emptyOutDir && node stage.mjs",
     "desktop": "tauri build --bundles app && node sign-local.mjs",
     "build:probe": "tauri icon icon.svg -o src-tauri/icons && tsc --noEmit && vite build && node stage.mjs --probe",
@@ -13,7 +14,10 @@
     "@tauri-apps/api": "^2",
     "lucide-react": "^1.98.0",
     "react": "^19",
-    "react-dom": "^19"
+    "react-dom": "^19",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",

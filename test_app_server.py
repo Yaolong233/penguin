@@ -269,6 +269,11 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         first = await self.call('input.submit', session='main', request_id='1', text='read')
         queued = await self.call('input.submit', session='main', request_id='2', text='later', mode='queue')
         self.assertIsNone(queued['run_id'])
+        thread = await self.call('session.thread', session='main')
+        self.assertEqual(thread['prompt'], 'read')
+        self.assertIsNone(thread['preview'])
+        self.assertEqual(thread['turns'], [])
+        await self.call('session.thread', session='main', limit=0, fault=-32602)
         page = await self.call('input.queue', session='main', limit=1)
         item, = page['items']
         self.assertEqual((item['input_id'], item['preview'], item['withdrawal']),
@@ -327,6 +332,9 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(chain['runs']), 2)
         self.assertEqual(chain['runs'][1]['resumed_from'], target['run_id'])
         self.assertEqual(receipt['timeline_id'], chain['timeline_id'])
+        thread = await self.call('session.thread', session='main')
+        self.assertEqual(thread['turns'][-1]['run_id'], chain['runs'][1]['run_id'])
+        self.assertIsNone(thread['prompt'])
         self.assertIsNone(await self.call('question.pending', **target))
         self.assertEqual((await self.call('run.controls', **target))['blocked_reason'], 'SUPERSEDED')
         await self.call('shutdown')

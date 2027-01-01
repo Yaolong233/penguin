@@ -279,6 +279,7 @@ class Run:
         self.redirected = False
 
     async def generate(self, coro):
+        self.public_parts = None
         self.model = asyncio.create_task(coro)
         try:
             return await self.model

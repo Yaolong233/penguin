@@ -29,7 +29,7 @@ class Output(asyncio.streams.FlowControlMixin):
         self.disconnected.set()
 
 
-async def serve(options, output, *, model_factory=None):
+async def serve(options, output, *, model_factory=None, desktop=False):
     loop = asyncio.get_running_loop()
     disconnected = asyncio.Event()
     reader = asyncio.StreamReader(limit=MAX_FRAME)
@@ -61,10 +61,23 @@ async def serve(options, output, *, model_factory=None):
     try:
         ws = Workspace(options.workspace)
         config = RuntimeConfig(profile=ModelProfile.configured(), reviewed=tuple(options.require_approval),
-                               workflow=options.workflow)
+                               workflow=options.workflow, memory=not desktop, skills=not desktop)
         sessions = SessionManager(options.database, ws)
         with closing(sessions.db):
             agent = build_agent(sessions, ws, config, [], lambda _: None, model_factory=model_factory)
+            if desktop:
+                # Explicitly scoped to the chat client. No implicit tool or workspace grants.
+                from functools import partial
+                from runtime import CURRENT_RUN
+
+                def preview(parts):
+                    run = CURRENT_RUN.get()
+                    if run and run.key == run.context_key and run.phase in ('THINKING', 'FINALIZING'):
+                        run.public_parts = parts
+
+                registry = agent.loop.execute
+                registry.revoked.update(registry.entries)
+                agent.loop.model = partial(agent.loop.model, preview=preview)
             # Events signal pending approvals. Replies stay pending until delivery.ack.
             manager = RunManager(agent, lambda *_: True, auto_deliver=False)
             service = LocalService(manager, online=options.online)
@@ -110,7 +123,7 @@ async def serve(options, output, *, model_factory=None):
             outgoing.abort()
 
 
-def main(*, model_factory=None):
+def main(*, model_factory=None, desktop=False):
     parser = argparse.ArgumentParser(description='Penguin local JSON-RPC server (stdio pipes)')
     parser.add_argument('--workspace', required=True)
     parser.add_argument('--database', type=Path, default=Path(__file__).resolve().with_name('.sessions.sqlite3'))
@@ -125,7 +138,7 @@ def main(*, model_factory=None):
         try:
             if options.online and model_factory is None:
                 configuration()
-            asyncio.run(serve(options, output, model_factory=model_factory))
+            asyncio.run(serve(options, output, model_factory=model_factory, desktop=desktop))
         except Exception as exc:
             print(f'Penguin server stopped ({type(exc).__name__})', file=sys.stderr)
             return 1

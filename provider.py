@@ -178,7 +178,7 @@ def configuration(model=None):
     return model, key, base, url, aiohttp
 
 
-async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), model=None):  # noqa: ASYNC109 - Provider API accepts a per-call deadline.
+async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), model=None, preview=None):  # noqa: ASYNC109 - Provider API accepts a per-call deadline.
     model, key, base, url, aiohttp = configuration(model)
     headers = {'Authorization': 'Bearer ' + key} if key else {}
     body = dict(model=model, messages=messages, max_tokens=max_tokens,
@@ -217,6 +217,8 @@ async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), mod
                 completion = Completion()
                 while True:
                     result = await asyncio.wait_for(read_progress(stream, completion), remaining())
+                    if preview is not None and completion.text and not completion.calls:
+                        preview(completion.text)
                     if result is not None:
                         return result
                     phase = '生成停滞'

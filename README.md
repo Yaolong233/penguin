@@ -1,6 +1,8 @@
 # 🐧 Penguin
 
-Penguin 是一个在本机运行的命令行个人助手。它能在指定目录中查找、读取文本文件，接入模型后可以根据文件内容回答问题并标注出处。会话保存在本地，重启后可以继续使用。
+Penguin 是一个在本机运行的个人 AI 助手。命令行版支持 macOS 和 Linux。它能在指定目录中查找、读取文本文件，接入模型后可以根据文件内容回答问题并标注出处。会话保存在本地，重启后可以继续使用。
+
+[使用 macOS 桌面预览版](#penguin-desktop) · Apple Silicon · 本地会话与流式对话
 
 ## 快速开始
 
@@ -748,6 +750,7 @@ printf '%s\n' \
 
 以下方法均需传入 `session`。先通过 `initialize.methods` 确认支持，再获取快照并订阅。分页查询支持 `offset` 和 `limit`（默认 50，最多 100），用 `next_offset` 翻页，跨页游标变化时重新读取。
 
+- `session.thread` 按时间顺序返回最近已提交的问答和关联 Run（默认最近 50 轮，受响应大小限制）。`prompt` 是最近未完成的前台输入，`preview` 是桌面聊天模式下的临时正文，结束后以 `turns` 为准。只对已显示的交付执行 `delivery.ack`。
 - `input.queue` 按领取顺序返回输入、批次大小、暂缓标记和最多 1024 字符的预览。澄清回答不返回内部封装文本。`withdrawal` 为 `single`、`batch` 或空。整批撤回前需确认。用 `input.receipt(request_id)` 只读查询原始提交，未找到返回空。区分首次动作 `action` 和当前绑定状态 `PENDING`、`CLAIMED`、`CANCELLED`。
 - 暂缓的前台队首可通过 `input.queue` 首页的 `resumable_batch_id` 确认。调用 `input.resume(session, batch_id)` 仅领取该批，后续暂缓批次不会一并放行。队首已变或当前终端无权操作时刷新队列。
 - `run.chain(run_id)` 依次返回同一执行链的主执行和子执行，`head_run_id` 指向最新主执行。用 `run.controls(run_id)` 查询当前可用动作与限制原因。仅供显示，提交时重新校验。遇到 `UNKNOWN_OPERATION` 先核实操作结果，不自动重试。
@@ -755,21 +758,28 @@ printf '%s\n' \
 - `approval.pending` 增加操作 ID、工具名、副作用标记和可选的 `file_diff`。行号从 1 开始，增删行保留引号、换行转义和不可见字符转义，按纯文本展示。追加要求或重连后重新查询审批，不能沿用旧授权。
 - 启动时加 `--workflow` 启用计划和提问工具。通过 `question.pending(run_id)` 查询问题、选项和到期时间，向 `question.answer` 提交 `run_id`、`code` 和 `text`（可填从 1 开始的选项编号）。`change=true` 表示调整要求。回答不授权工具，提交后重新读取执行链和队列。回答回执只在当前连接按可选的 `request_id` 去重，断线后先核对原问题。
 
-## Penguin Desktop（macOS · Apple Silicon）
+## Penguin Desktop
 
-`Penguin.app` 使用独立的本地 App Server v2，支持新建对话（⌘N）、按名称搜索（⌘K）、切换对话、查看运行状态和外观设置（⌘,）。当前仅提供本地草稿，尚未启用模型发送和文件操作。刷新保留各对话草稿，退出应用时清除草稿。关闭窗口后可从 Dock 重开，⌘Q 同时退出宿主和 Python。断线时点击「重新连接」。
+macOS Apple Silicon 预览版。应用内含 Python 和联网依赖，使用已构建的应用无需另装开发环境。当前为本机临时签名，未经 Developer ID 签名和公证，其他 Mac 可能阻止打开。建议从源码构建。
 
-桌面会话和工作目录位于 `~/Library/Application Support/local.penguin.desktop/`，与 CLI 和验证版隔离。
+1. 打开 `Penguin.app`，点击输入框下方的「配置模型」。填写支持 OpenAI Chat Completions 的接口地址、模型 ID 和 API Key。填写基础地址，省略末尾的 `/chat/completions`。
+2. 本机 Ollama 示例为 `http://localhost:11434/v1` 和已安装的模型名，密钥可留空。远程服务必须使用 HTTPS 和密钥。点击「应用配置」，首次发送时验证。
+3. 回车发送，Shift + Enter 换行。回答期间可以排队、补充、暂停或停止。回形针可把 12 KB 以内的 UTF-8 文本插入草稿。发送前请检查内容，消息和当前对话上下文会交给所选模型服务。当前桌面版不开放文件工具、插件和长期记忆。
 
-构建需要 Xcode 命令行工具、Rust stable、Node.js 22.12+ 和可迁移的 macOS arm64 CPython 3.11（含 `bin/python3.11` 和相对路径加载的 `lib/libpython3.11.dylib`）。将下方示例路径替换为解释器安装根目录。
+⌘N 新建对话，⌘K 搜索名称，⌘, 打开设置。关闭窗口后可从 Dock 重开。⌘Q 退出宿主和 Python。模型配置只保留到本次服务退出，断线重连后需重新配置。对话历史保存在 `~/Library/Application Support/local.penguin.desktop/`，与 CLI 和验证版隔离。
+
+### 从源码构建
+
+准备 Xcode 命令行工具、Rust stable、Node.js 22.12+ 和 [uv](https://docs.astral.sh/uv/)。从仓库根目录执行以下命令。
 
 ```sh
 cd desktop
+uv python install 3.11
 npm ci
-PENGUIN_CPYTHON=/path/to/relocatable-python npm run desktop
-open "src-tauri/target/release/bundle/macos/Penguin.app"
+npm run desktop
+open src-tauri/target/release/bundle/macos/Penguin.app
 ```
 
-构建脚本会执行本机临时签名、校验和包内子进程测试。仅供本机使用，尚未完成 Developer ID 签名和公证。
+需要压缩包时可将 `npm run desktop` 换成 `npm run package:mac`。它会构建应用、校验临时签名、通过本机模拟服务验证包内对话，并在同目录生成 ZIP 和 SHA-256 文件。在压缩包所在目录执行 `shasum -a 256 -c Penguin-macos-arm64.zip.sha256` 验证完整性。
 
-如需通信验证版，用相同的解释器路径执行 `PENGUIN_CPYTHON=/path/to/relocatable-python npm run probe`，再打开同目录的 `Penguin Probe.app`。点击「运行验证」即可用脚本模型测试读文件审批和结果交付。验证数据独立保存在 `~/Library/Application Support/local.penguin.probe/`。
+GitHub Actions 的 **Penguin macOS preview** 支持手动运行，构建产物位于该次运行的 Artifacts，不会创建 Release。独立通信验证版使用 `npm run probe`，数据保存在 `~/Library/Application Support/local.penguin.probe/`。

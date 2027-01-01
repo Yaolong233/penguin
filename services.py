@@ -160,6 +160,45 @@ class LocalService:
         # Only committed questions and answers. No model exchanges or tool bodies.
         return list(self._sessions.history(*self._key(session), limit=limit))
 
+    def thread(self, session, *, limit=50):
+        """Committed turns plus a transient foreground preview. Never expose exchanges or reasoning."""
+        key = self._key(session)
+        manager = self._manager
+        owner = manager.owner(key)
+        with transaction(manager.db):
+            rows = manager.db.execute("""
+                SELECT t.rowid,t.q,t.a,r.id FROM turns t JOIN sessions s
+                ON t.root=s.scope AND t.name=s.name
+                LEFT JOIN runs r ON r.result_key=t.result_key AND r.scope=t.root AND r.session=t.name
+                  AND r.archived=0 AND r.parent_run_id IS NULL
+                WHERE t.root=? AND t.name=? AND t.rowid>s.after_turn ORDER BY t.rowid DESC LIMIT ?
+            """, (*owner, limit)).fetchall()
+            # Leave space for the live prompt and preview in bounded transports.
+            turns = []
+            remaining_bytes = 2 * 1024 * 1024
+            for uid, q, a, rid in rows:
+                turn = dict(id=uid, question=q, answer=a, run_id=rid)
+                remaining_bytes -= len(json.dumps(turn, ensure_ascii=False).encode())
+                if remaining_bytes < 0:
+                    break
+                turns.append(turn)
+            turns.reverse()
+            active = manager.active.get(key)
+            preview = None
+            if active and not active.requested and active.phase in ('THINKING', 'FINALIZING'):
+                parts = getattr(active, 'public_parts', None)
+                if parts:
+                    preview = dict(run_id=active.id, text=''.join(parts)[:131072])
+            head = next(self._runs(key, foreground=True), None)
+            prompt = None
+            if head and head.status != 'COMPLETED' and not any(t['run_id'] == head.run_id for t in turns):
+                rows = manager.db.execute("""SELECT text FROM inputs WHERE scope=? AND session=?
+                    AND batch_id=? AND run_id IS NOT NULL AND mode!='answer' ORDER BY rowid""",
+                    (*owner, head.timeline_id))
+                prompt = '\n'.join(row[0] for row in rows)[:131072]
+            return dict(turns=turns, prompt=prompt, preview=preview, cursor=self.event_cursor(),
+                        busy=bool(manager.active or manager.jobs))
+
     def _require_online(self):
         if not self._online:
             raise ValueError('执行任务需要 --online。')

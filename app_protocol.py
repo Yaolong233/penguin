@@ -19,6 +19,7 @@ MAX_RESULT = 4 * MAX_FRAME
 MAX_SUBSCRIPTIONS = 16
 MAX_RECEIPTS = 4096
 V2_METHODS = {
+    'session.thread': ('session', 'limit'),
     'input.resume': ('session batch_id', ''),
     'input.receipt': ('session request_id', ''),
     'input.queue': ('session', 'offset limit'),
@@ -299,6 +300,7 @@ class Protocol:
         if method == 'approval.pending':
             return s.pending_approval(**p, legacy=bool(self.legacy))
         operations = {
+            'session.thread': s.thread,
             'input.resume': s.resume_input, 'input.receipt': s.input_receipt,
             'input.queue': s.input_queue, 'run.chain': s.run_chain, 'run.controls': s.run_controls,
             'question.pending': s.question, 'question.answer': s.answer_question,

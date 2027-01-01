@@ -89,3 +89,21 @@ dialog nav svg, .themes button svg:nth-child(2) { margin-left: auto; color: var(
 .themes button { width: 100%; padding: 12px }
 dl { display: grid; grid-template-columns: 1fr auto; font-size: 14px; gap: 10px }
 dd { text-align: right; align-self: center }
+.model, .queue b { max-width: 150px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block }
+.queue { max-height: 86px; overflow: auto }
+.queue b { max-width: none; flex: 1; font-weight: 400 }
+.controls { justify-content: flex-end }
+.runInfo { font-size: 12px; color: var(--sub) }
+.messages { padding: 0 10px 22px; overflow-wrap: anywhere }
+.answer { line-height: 1.7 }
+.answer p { white-space: normal }
+.answer pre, .answer table { display: block; overflow: auto }
+.answer code { width: auto; display: inline; border: 0; padding: 2px 5px }
+.answer pre code { display: block; padding: 15px; min-width: max-content }
+.answer th, .answer td { border-bottom: 1px solid var(--edge); padding: 5px 12px }
+.hljs-string, .hljs-title { color: var(--green) }
+.hljs-keyword, .hljs-number { color: var(--warn) }
+.hljs-comment { color: var(--sub) }
+dialog label { display: block; margin: 12px 0; font-size: 13px }
+dialog label input { margin-top: 5px }
+.composer footer span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
