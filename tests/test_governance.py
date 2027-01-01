@@ -13,7 +13,7 @@ from agent import CLI, AgentRequest, SessionManager
 from application import make_agent
 import governance
 from run_manager import RunManager
-from test_delegation import answer
+from tests.test_delegation import answer
 from workspace import Workspace
 
 
@@ -54,7 +54,7 @@ finally:
             return subprocess.check_output(
                 [sys.executable, '-B', '-S', '-c', script, str(self.path)],
                 text=True,
-                cwd=Path(__file__).resolve().parent,
+                cwd=Path(__file__).resolve().parents[1] / 'src',
                 timeout=10,
             ).strip()
 

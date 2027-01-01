@@ -13,10 +13,10 @@ from gateway import Gateway, Incoming
 from reminders import Reminders
 from sharing import Sharing
 from run_manager import Channel, RunManager
-from test_delegation import answer
-from test_gateway import FakeAdapter
-from test_reminders import utc
-from test_sharing import QQ, WX
+from tests.test_delegation import answer
+from tests.test_gateway import FakeAdapter
+from tests.test_reminders import utc
+from tests.test_sharing import QQ, WX
 from workspace import Workspace
 
 

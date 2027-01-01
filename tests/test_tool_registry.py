@@ -69,7 +69,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.results(), [text for _, text in rows])
 
     async def test_real_plugin_and_strict_parameters(self):
-        path = Path(__file__).with_name('date_tools.py')
+        path = Path(__file__).resolve().parents[1] / 'examples' / 'plugins' / 'date_tools.py'
         agent = self.agent(
             *[
                 ('shift_date', v)

@@ -56,7 +56,7 @@ class Baseline(unittest.IsolatedAsyncioTestCase):
             path = Path(folder)
             (path / '.penguin').mkdir()
             (path / '.penguin' / 'USER.md').write_bytes(b'x' * 70000)
-            entry = Path(__file__).resolve().with_name('penguin')
+            entry = Path(__file__).resolve().parents[1] / 'penguin'
             result = subprocess.run(
                 [sys.executable, '-B', '-S', str(entry), '--eval', 'single', '--json', '--repeat', '1'],
                 cwd=path,

@@ -9,8 +9,8 @@ from application import make_agent
 from commands import LocalCommands
 import diagnostics
 from run_manager import RunManager
-from test_delegation import answer, calls
-from test_gateway import OWNER
+from tests.test_delegation import answer, calls
+from tests.test_gateway import OWNER
 from workspace import Workspace
 
 

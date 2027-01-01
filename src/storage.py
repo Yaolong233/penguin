@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 
-DEFAULT_DATABASE = Path(__file__).resolve().with_name('.sessions.sqlite3')
+DEFAULT_DATABASE = Path(__file__).resolve().parents[1] / '.sessions.sqlite3'
 
 
 @contextmanager

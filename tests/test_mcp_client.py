@@ -8,6 +8,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+if __name__ == '__main__':  # Standalone fixture launched from a temporary workspace.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+
 from agent import CLI, SessionManager
 from assistant import Workspace, make_agent
 from mcp_client import connect, configuration, MODERN, LEGACY

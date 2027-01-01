@@ -10,8 +10,8 @@ from agent import CLI, SessionManager
 from application import make_agent
 from gateway import Gateway, Incoming
 from run_manager import Channel, RunManager
-from test_gateway import FakeAdapter, OWNER, OTHER
-from test_delegation import answer, calls
+from tests.test_gateway import FakeAdapter, OWNER, OTHER
+from tests.test_delegation import answer, calls
 from workspace import Workspace, load
 from runtime import operation_id
 

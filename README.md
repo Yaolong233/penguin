@@ -14,7 +14,14 @@ cd penguin
 
 ## 使用 macOS 桌面版
 
-桌面预览版支持 Apple Silicon。已有 `Penguin.app` 可以直接打开。从源码构建需要 Xcode 命令行工具、Rust stable、Node.js 22.12+ 和 [uv](https://docs.astral.sh/uv/)。在仓库根目录运行以下命令。
+[下载 Penguin Desktop 0.1.0（Apple Silicon）](https://github.com/Yaolong233/penguin/releases/download/desktop-v0.1.0/Penguin-macos-arm64.zip) · [版本说明与校验文件](https://github.com/Yaolong233/penguin/releases/tag/desktop-v0.1.0)
+
+解压后将 `Penguin.app` 拖到「应用程序」并打开。应用已内置 Python。预览版仅做本机临时签名，未经 Apple 公证，macOS 可能阻止打开。遇到这种情况可从源码构建。
+
+<details>
+<summary>从源码构建桌面版</summary>
+
+需要 Xcode 命令行工具、Rust stable、Node.js 22.12+ 和 [uv](https://docs.astral.sh/uv/)。在仓库根目录运行以下命令。
 
 ```sh
 cd desktop
@@ -23,6 +30,8 @@ npm ci
 npm run desktop
 open src-tauri/target/release/bundle/macos/Penguin.app
 ```
+
+</details>
 
 1. 点击「配置模型」，选择 DeepSeek、OpenAI、Ollama 或自定义接口，填写模型名。远程服务需要 HTTPS 地址和 API Key。本机 Ollama 可使用 `http://localhost:11434/v1` 和已安装的模型名，密钥可留空。
 2. 点击「测试连接」，成功后点击「应用配置」。测试会发送一条短消息，可能产生费用。默认退出后不保留密钥，也可以选择保存到 macOS 钥匙串。

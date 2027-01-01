@@ -206,7 +206,7 @@ class Transport(unittest.IsolatedAsyncioTestCase):
 
     async def test_flash_archive_to_file(self):
         from compaction import FIELDS
-        from test_deepseek import scenario
+        from tests.test_deepseek import scenario
 
         def stream(delta, finish='stop'):
             return [frame(dict(reasoning_content='temporary')),

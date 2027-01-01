@@ -141,7 +141,7 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         tool = Remote('remote_check', 'mock', lambda: 'ok', {})
         server = SimpleNamespace(tools=[tool], allow={'check'})
         config = RuntimeConfig(
-            plugins=(str(Path(__file__).resolve().with_name('date_tools.py')),), skills=False
+            plugins=(str(Path(__file__).resolve().parents[1] / 'examples' / 'plugins' / 'date_tools.py'),), skills=False
         )
         agent = build_agent(self.sessions, self.ws, config, [server], self.output.append)
         self.assertTrue(agent.loop.execute.allowed('shift_date'))

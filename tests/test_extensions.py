@@ -14,12 +14,12 @@ from attachments import collect
 from extensions import Catalog
 from gateway import Incoming, Gateway
 from run_manager import Channel
-from test_delegation import answer
-from test_gateway import FakeAdapter, OWNER
+from tests.test_delegation import answer
+from tests.test_gateway import FakeAdapter, OWNER
 from tool_registry import load_plugins
 from workspace import Workspace
 
-NOTES = Path(__file__).resolve().with_name('notes_plugin.json')
+NOTES = Path(__file__).resolve().parents[1] / 'examples' / 'plugins' / 'notes_plugin.json'
 
 
 class PluginTests(unittest.IsolatedAsyncioTestCase):
@@ -72,7 +72,7 @@ def start():
                     sys.executable,
                     '-B',
                     '-S',
-                    str(NOTES.with_name('penguin')),
+                    str(NOTES.parents[2] / 'penguin'),
                     '--list-plugins',
                     '--plugin-manifest',
                     str(path),

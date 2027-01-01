@@ -3,6 +3,7 @@
 import { cpSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, realpathSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join, dirname, basename } from 'node:path'
+import { notices } from './notices.mjs'
 import { fileURLToPath } from 'node:url'
 
 process.chdir(fileURLToPath(new URL('.', import.meta.url)))
@@ -16,15 +17,16 @@ rmSync(out, { recursive: true, force: true })
 mkdirSync(out, { recursive: true })
 const modules = `
   agent app_protocol app_server application approvals attachments budget channel_io
-  command_tool compaction consolidation context_builder date_tools delegation diagnostics
+  command_tool compaction consolidation context_builder delegation diagnostics
   embeddings extensions extraction file_tools governance loop loop_guard memory memory_records
   preferences protection provider recall recovery reminders run_journal run_store runtime services session_runtime sharing skills storage
   run_commands run_manager tool_registry web_tools workflow workspace
 `.trim().split(/\s+/)
-for (const module of modules) cpSync(join('..', module+'.py'), join(out, module+'.py'))
+for (const module of modules) cpSync(join('..', 'src', module+'.py'), join(out, module+'.py'))
 const entry = process.argv.includes('--probe') ? 'probe.py' : 'launch.py'
 cpSync(entry, join(out, entry))
 if (entry === 'launch.py') {
+  notices(out)
   execFileSync('uv', ['pip', 'install', '--python', join(root, 'bin/python3.11'),
     '--target', join(out, 'vendor'), '--only-binary', ':all:', '--require-hashes',
     '-r', 'requirements.txt'], { stdio: 'inherit' })

@@ -13,7 +13,7 @@ from run_manager import RunManager
 from workspace import Workspace
 
 
-MANIFEST = Path(__file__).resolve().with_name('task_plugin.json')
+MANIFEST = Path(__file__).resolve().parents[1] / 'examples' / 'plugins' / 'task_plugin.json'
 
 
 class TaskPluginTests(unittest.IsolatedAsyncioTestCase):

@@ -10,8 +10,8 @@ from application import make_agent
 from gateway import Gateway, Incoming
 from sharing import Sharing
 from run_manager import RunManager, Channel
-from test_gateway import FakeAdapter, OWNER
-from test_delegation import answer
+from tests.test_gateway import FakeAdapter, OWNER
+from tests.test_delegation import answer
 from workspace import Workspace
 
 QQ = replace(OWNER, channel='qq', user_id='user123456', account='bot123456')

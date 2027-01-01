@@ -64,7 +64,7 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
 
     async def spawn(self, initialize=True):
         env = dict(PATH=os.defpath, HOME=str(self.home), TMPDIR=str(self.home))
-        args = [sys.executable, str(Path(__file__).with_name('app_server.py').resolve()),
+        args = [sys.executable, str(Path(__file__).resolve().parents[1] / 'app_server.py'),
                 '--workspace', str(self.workspace), '--database', str(self.db)]
         if self.version == 2:
             args.append('--workflow')

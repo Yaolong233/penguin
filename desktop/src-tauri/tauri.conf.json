@@ -42,6 +42,7 @@
   },
   "bundle": {
     "active": true,
+    "macOS": { "minimumSystemVersion": "11.0" },
     "targets": [
       "app"
     ],

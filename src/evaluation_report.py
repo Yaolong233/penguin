@@ -13,7 +13,7 @@ from evaluation_cases import ALIASES, GROUPS
 VERSION = 'penguin-offline-1'
 MODEL = 'script-1'
 ADAPTER = 'simulated-1'
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 DOMAINS = {
     '感知': 'D01 D03 D05 P02',
     '记忆': 'M01 M02 M03 M04 M05',

@@ -134,7 +134,7 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.execute('SELECT cursor FROM chat_cursor').fetchone(), ('cursor',))
 
     async def test_question_reply_binds_wechat_and_qq(self):
-        from test_delegation import calls, answer
+        from tests.test_delegation import calls, answer
         for adapter in (self.wx, self.qq):
             ws = Workspace(Path(self.sessions.root))
             model = AsyncMock(side_effect=[calls(('ask_user', dict(question='哪个版本？'))), answer('ok')])

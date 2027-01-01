@@ -11,7 +11,7 @@ from agent import CLI, SessionManager
 from application import RuntimeConfig, build_agent
 from reminders import ReminderCommands, Reminders
 from run_manager import RunManager
-from test_delegation import calls, answer
+from tests.test_delegation import calls, answer
 from workspace import Workspace
 
 
@@ -209,10 +209,9 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         from time import time
 
         # Run the CLI against a disposable copy so it cannot migrate a personal database.
-        for source in Path(__file__).parent.glob('*.py'):
-            if not source.name.startswith('test_'):
-                shutil.copy(source, self.ws.root)
-        shutil.copy(Path(__file__).with_name('penguin'), self.ws.root)
+        project = Path(__file__).resolve().parents[1]
+        shutil.copytree(project / 'src', self.ws.root / 'src', ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copy(project / 'penguin', self.ws.root)
         sessions = SessionManager(self.ws.root / '.sessions.sqlite3', self.ws)
         self.addCleanup(sessions.db.close)
         now = int(time())

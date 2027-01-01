@@ -9,8 +9,8 @@ from application import make_agent
 from attachments import attach, extract, local, collect, cleanup
 from gateway import Incoming, Gateway
 from run_manager import RunManager, Channel
-from test_gateway import FakeAdapter, OWNER, OTHER
-from test_delegation import answer
+from tests.test_gateway import FakeAdapter, OWNER, OTHER
+from tests.test_delegation import answer
 from workspace import Workspace
 
 
