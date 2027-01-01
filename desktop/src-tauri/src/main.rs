@@ -18,6 +18,7 @@ const MAX_LINE: u64 = 4 * 1024 * 1024 + 1;
 
 struct Server {
     model: Option<String>,
+    workspace_tools: bool,
     child: Child,
     input: ChildStdin,
     replies: mpsc::Receiver<Value>,
@@ -117,6 +118,7 @@ impl Server {
             }
         });
         let mut server = Self {
+            workspace_tools: profile.as_ref().is_some_and(|p| p["workspace"] == true),
             model: profile
                 .as_ref()
                 .and_then(|p| p["model"].as_str().map(str::to_owned)),
@@ -146,6 +148,9 @@ impl Server {
                     "input.queue",
                     "run.controls",
                     "run.decide",
+                    "run.activity",
+                    "question.pending",
+                    "question.answer",
                 ]
                 .iter()
                 .all(|name| methods.iter().any(|method| method.as_str() == Some(*name)))
@@ -318,6 +323,7 @@ fn main() {
             probe,
             desktop::session,
             desktop::configure,
+            desktop::open_workspace,
             desktop::chat
         ])
         .on_window_event(|win, event| {

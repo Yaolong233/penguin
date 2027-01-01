@@ -23,6 +23,7 @@ V2_METHODS = {
     'input.resume': ('session batch_id', ''),
     'input.receipt': ('session request_id', ''),
     'input.queue': ('session', 'offset limit'),
+    'run.activity': ('session run_id', ''),
     'run.chain': ('session run_id', 'offset limit'),
     'run.controls': ('session run_id', ''),
     'question.pending': ('session run_id', ''),
@@ -302,6 +303,7 @@ class Protocol:
         operations = {
             'session.thread': s.thread,
             'input.resume': s.resume_input, 'input.receipt': s.input_receipt,
+            'run.activity': s.activity,
             'input.queue': s.input_queue, 'run.chain': s.run_chain, 'run.controls': s.run_controls,
             'question.pending': s.question, 'question.answer': s.answer_question,
             'events.list': s.event_page,

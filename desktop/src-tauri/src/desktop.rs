@@ -46,9 +46,19 @@ pub async fn session(app: AppHandle, action: String, name: Option<String>) -> Re
             Some(id) => server.call("run.controls", json!({"session":current,"run_id":id}))?,
             None => json!({"actions":[]}),
         };
+        let mut activity = Value::Null;
+        let mut question = Value::Null;
+        if let Some(id) = snapshot["foreground"]["run_id"].as_str() {
+            let target = json!({"session":current, "run_id":id});
+            activity = server.call("run.activity", target.clone())?;
+            if snapshot["foreground"]["status"] == "WAITING_USER" {
+                question = server.call("question.pending", target)?;
+            }
+        }
         let status = server.call("runtime.status", json!({}))?;
         Ok(
             json!({"pid":server.child.id(), "current":current, "sessions": list["sessions"],
+                  "workspace":server.workspace_tools, "activity":activity, "question":question,
                   "history":history, "queue":queue, "model":server.model, "controls":controls, "snapshot":snapshot, "status":status}),
         )
     })
@@ -95,14 +105,22 @@ fn profile(url: &str, model: &str, key: &str) -> Reply {
 }
 
 #[tauri::command]
-pub async fn configure(app: AppHandle, url: String, model: String, key: String) -> Reply {
+pub async fn configure(
+    app: AppHandle,
+    url: String,
+    model: String,
+    key: String,
+    workspace: bool,
+) -> Reply {
     if app.config().identifier != "local.penguin.desktop" {
         return Err("入口不可用".into());
     }
     let settings = if url.is_empty() && model.is_empty() && key.is_empty() {
         None
     } else {
-        Some(profile(url.trim(), model.trim(), key.trim())?)
+        let mut config = profile(url.trim(), model.trim(), key.trim())?;
+        config["workspace"] = json!(workspace);
+        Some(config)
     };
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Host>();
@@ -138,6 +156,8 @@ pub async fn chat(app: AppHandle, action: String, params: Value) -> Reply {
                 | "run.resume"
                 | "run.retry"
                 | "delivery.ack"
+                | "run.decide"
+                | "question.answer"
         )
     {
         return Err("操作不可用".into());
@@ -162,4 +182,28 @@ fn restrict_endpoints() {
     assert!(profile("http://localhost@example.com", "test", "x").is_err());
     assert!(profile("https://example.com?secret=x", "test", "x").is_err());
     assert!(profile("https://example.com/v1", "test", "x").is_ok());
+}
+
+#[tauri::command]
+pub fn open_workspace(app: AppHandle) -> Result<(), String> {
+    if app.config().identifier != "local.penguin.desktop" {
+        return Err("入口不可用".into());
+    }
+    let workspace = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "目录不可用")?
+        .join("Workspace");
+    if workspace.is_symlink() || !workspace.is_dir() {
+        return Err("工作目录无效".into());
+    }
+    #[cfg(target_os = "macos")]
+    if std::process::Command::new("/usr/bin/open")
+        .arg(workspace)
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Ok(());
+    }
+    Err("无法打开工作目录".into())
 }

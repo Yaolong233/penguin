@@ -4,6 +4,8 @@ import { ArrowUp, Paperclip, Activity, BookOpen, Check, ChevronDown, Compass, Co
   HardDrive, ListChecks, Monitor, Moon, PanelLeft, RefreshCw, Search, Settings2,
   SquarePen, Sun, Trash2, X } from 'lucide-react'
 import { useRuntime } from './runtime'
+import { invoke } from '@tauri-apps/api/core'
+import { Approval, Clarify } from './Activity'
 import { Thread, ModelForm } from './Chat'
 import logo from './penguin.svg'
 import './theme.css'
@@ -56,6 +58,8 @@ function App() {
 
   const run = view?.snapshot.foreground
   const thread = !!(view?.history.turns.length || run)
+  const review = view?.snapshot.approval
+  const question = view?.question
   const actions = view?.controls.actions ?? []
   const disabled = !live || busy
   const pending = useRef(false)
@@ -64,6 +68,7 @@ function App() {
     return request({action:'chat', method, params:{session:name, ...params}})
   }
   async function send(message = text, mode = 'queue', repeat = false) {
+    if (review || question) return
     if (!view?.model) { open('model'); return }
     if (disabled || !message.trim() || pending.current) return
     pending.current = true
@@ -149,7 +154,7 @@ function App() {
         {connection === 'offline' && <button onClick={() => request({action:'connect'})}><RefreshCw />重新连接</button>}
       </div>}
       <article className={thread ? 'thread' : 'home'}>
-        {thread && view ? <Thread key={name} view={view} disabled={disabled}
+        {thread && view ? <Thread key={name} view={view} disabled={disabled || !!review || !!question}
           repeat={message=>void send(message,'queue',true)}
           copy={async message=>{
             try { await navigator.clipboard.writeText(message); setNotice('回答已复制') }
@@ -169,9 +174,12 @@ function App() {
           {Object.entries({pause:'暂停',resume:'继续',cancel:'停止',retry:'重试'}).map(([action,label])=>
             actions.includes(action) && <button key={action} disabled={disabled}
               onClick={()=>chat('run.'+action,{run_id:run.run_id})}>{label}</button>)}
-          {actions.includes('steer') && text.trim() && <button disabled={disabled} onClick={()=>send(text,'steer')}>补充到当前回答</button>}
+          {!review && actions.includes('steer') && text.trim() && <button disabled={disabled} onClick={()=>send(text,'steer')}>补充到当前回答</button>}
         </footer>}
-        <section className="composer">
+        {review ? <Approval key={review.code} review={review} disabled={disabled} respond={chat}/> :
+          question && view?.workspace && actions.includes('answer') ?
+            <Clarify key={question.code} question={question} disabled={disabled} respond={chat}/> :
+          <section className="composer">
           <textarea ref={editor} aria-label="对话草稿" disabled={!view} maxLength={131072} value={text}
             onKeyDown={e=>{
               if (e.key==='Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode!==229) {
@@ -197,8 +205,11 @@ function App() {
               }}><Copy /></button>
             <button className="copy" title="发送" aria-label="发送" disabled={disabled || !text.trim()} onClick={()=>send()}><ArrowUp/></button>
           </footer>
-        </section>
-        <div className="hint"><HardDrive />{view?.model ? '聊天模式 · 未授权文件操作' : '请先配置模型 · 草稿仅在本窗口保留'}</div>
+        </section>}
+        <div className="hint"><HardDrive />{run?.status==='WAITING_USER' && !view?.workspace ? '请在模型配置中启用工作区助手，再回答问题' :
+          view?.controls.blocked_reason==='QUESTION_UNAVAILABLE' ? '问题已失效，请停止后重新发送。' :
+          view?.controls.blocked_reason==='UNKNOWN_OPERATION' ? '操作结果未知，请先检查工作区文件。' :
+          view?.workspace ? '工作区助手 · 文件操作逐次审批' : view?.model ? '聊天模式 · 未授权文件操作' : '请先配置模型 · 草稿仅在本窗口保留'}</div>
         {!thread && !text && <div className="prompts">{prompts.map(([Icon, title, template]) =>
           <button key={title} disabled={!view || busy} onClick={() => { edit(template); editor.current?.focus() }}><Icon />{title}</button>)}</div>}
       </article>
@@ -221,8 +232,8 @@ function App() {
           <button className="primary" disabled={disabled} onClick={async()=>{
             if (await chat('input.withdraw',{input_id:withdrawId,whole_batch:true})) open(null)
           }}>确认整批撤回</button></footer></>}
-      {panel === 'model' && <ModelForm model={view?.model} busy={disabled} save={async(url,model,key)=>{
-        if (await request({action:'configure',url,model,key})) open(null)
+      {panel === 'model' && <ModelForm workspace={!!view?.workspace} model={view?.model} busy={disabled} save={async(url,model,key,workspace)=>{
+        if (await request({action:'configure',url,model,key,workspace})) open(null)
       }}/>}
       {panel === 'settings' && <button onClick={()=>open('model')}><Settings2/>模型配置</button>}
       {panel === 'settings' && <div className="themes">{themes.map(([id, title, Icon]) =>
@@ -238,7 +249,11 @@ function App() {
       </>}
       {panel === 'folder' && <><p>桌面版使用独立的本机目录。切换对话不会改变文件访问范围。</p>
         <code>~/Library/Application Support/local.penguin.desktop/Workspace</code>
-        <p>未启用文件工具。手动插入的文本会随消息发送给模型。</p></>}
+        <p>{view?.workspace?'请只放入愿意交给助手处理的文本文件。':'可在模型配置中启用工作区助手。'}</p>
+        <footer><button onClick={async()=>{
+          try { await invoke('open_workspace'); open(null) }
+          catch { open(null); setNotice('无法打开工作目录') }
+        }}>在访达中打开</button></footer></>}
       {error && <p role="alert">{error}</p>}
     </Dialog>}
   </div>

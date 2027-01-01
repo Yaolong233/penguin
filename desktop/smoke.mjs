@@ -13,7 +13,10 @@ const runtime = resolve(process.argv[2] || 'src-tauri/runtime')
 const probe = process.argv.includes('--probe')
 const home = mkdtempSync(join(tmpdir(), 'penguin-probe-'))
 if (probe) writeFileSync(join(home, 'sample.md'), 'PENGUIN-42')
-const chat = process.argv.includes('--chat')
+const workspace = process.argv.includes('--workspace-test')
+const chat = workspace || process.argv.includes('--chat')
+let tool
+let sequence = 0
 let release
 const seen = new Promise(resolve => { release = resolve })
 const mock = createServer(async (req, res) => {
@@ -21,7 +24,20 @@ const mock = createServer(async (req, res) => {
   for await (const chunk of req) data += chunk
   assert.equal(req.url, '/v1/chat/completions')
   assert.equal(req.headers.authorization, 'Bearer fake-key')
-  assert.equal(JSON.parse(data).tools, undefined)
+  if (workspace) {
+    const names = (JSON.parse(data).tools || []).map(t=>t.function.name)
+    assert(names.every(name=>['find_files','search_text','read_file','create_file','edit_file','ask_user','update_plan'].includes(name)))
+    if (tool) {
+      const [name, args] = tool
+      tool = null
+      assert(names.includes(name), names.join(','))
+      const fn = {name, arguments:JSON.stringify(args)}
+      const message = {role:'assistant',content:null,tool_calls:[{id:'tool'+(++sequence),type:'function',function:fn}]}
+      res.writeHead(200, {'Content-Type':'application/json'})
+      res.end(JSON.stringify({choices:[{message,finish_reason:'tool_calls'}]}))
+      return
+    }
+  } else assert.equal(JSON.parse(data).tools, undefined)
   res.writeHead(200, {'Content-Type':'text/event-stream'})
   for (const delta of [{reasoning_content:'PRIVATE'}, {content:'Hello'}, {content:' Penguin'}]) {
     res.write('data: ' + JSON.stringify({choices:[{index:0,delta}]}) + '\n\n')
@@ -47,7 +63,7 @@ const child = spawn(
   { cwd: home, env: { HOME: home }, stdio: ['pipe', 'pipe', 'inherit'] },
 )
 if (chat) child.stdin.write(JSON.stringify({url:'http://127.0.0.1:'+mock.address().port+'/v1',
-  key:'fake-key',model:'mock'})+'\n')
+  key:'fake-key',model:'mock',workspace})+'\n')
 const timeout = setTimeout(() => child.kill(), 15000)
 const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
 const events = []
@@ -82,7 +98,50 @@ try {
   assert(!('tasks' in initial))
   const { cursor } = initial
   await call('events.subscribe', { session, cursor })
-  if (chat) {
+  if (workspace) {
+    release()
+    const path = 'note.md'
+    const content = 'PRIVATE_FILE'
+    async function start(name,args) {
+      events.length = 0
+      tool = [name,args]
+      const {run_id} = await call('input.submit',{session,text:name,request_id:name})
+      return {session,run_id}
+    }
+    for (const [name,args,allow] of [['create_file',{path,content},true],['edit_file',{path,old:content,new:'changed'},false],
+        ['read_file',{path},true]]) {
+      const target = await start(name,args)
+      await waitFor('approval','WAITING')
+      const {approval} = await call('runtime.snapshot',{session})
+      assert.equal(approval.tool,name)
+      assert.equal(approval.run_id,target.run_id)
+      if (name !== 'read_file') assert(approval.file_diff?.added.length)
+      await call('run.decide',{...target,code:approval.code,allow})
+      await waitFor('delivery','PENDING')
+      assert.equal(readFileSync(join(home,path),'utf8'),content)
+      const log = await call('run.activity',target)
+      assert(!JSON.stringify(log).includes(content))
+      assert.equal(log.operations.at(-1).decision,allow?'APPROVED':'REJECTED')
+      if (allow) assert.equal(log.operations.at(-1).path,path)
+      await call('delivery.ack',{session,delivery_id:target.run_id})
+    }
+    const target = await start('ask_user',{question:'去哪儿？',options:'上海|南京'})
+    await waitFor('run','WAITING_USER')
+    const question = await call('question.pending',target)
+    assert.equal(question.options.length,2)
+    await call('question.answer',{...target,code:question.code,text:'上海',request_id:'answer'})
+    await waitFor('run','COMPLETED')
+    assert.equal(await call('question.pending',target),null)
+    const plan = await start('update_plan',{version:0,steps:JSON.stringify([{id:'check',text:'核对文件'}])})
+    await waitFor('run','INTERRUPTED')
+    const pending = await call('run.activity',plan)
+    assert.equal(pending.version,1)
+    assert.equal(pending.plan[0].evidence,false)
+    assert.equal(pending.plan[0].text,'核对文件')
+    assert((await call('run.controls',plan)).actions.includes('resume'))
+    await call('run.cancel',plan)
+    console.log('Workspace · diff · accept · deny · read · clarification · missing evidence')
+  } else if (chat) {
     const request = {session,text:'hello',request_id:'first',mode:'queue'}
     const {run_id} = await call('input.submit',request)
     assert(run_id)

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
+import type { Review, Question, Activity } from './Activity'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
 type Operation = { action: 'chat'; method: string; params: Record<string, unknown> }
-  | { action: 'configure'; url: string; model: string; key: string }
+  | { action: 'configure'; url: string; model: string; key: string; workspace:boolean }
 type Command = Operation | { action: 'connect' | 'refresh' } | { action: 'create' | 'switch'; name: string }
 type Execution = { run_id: string; status: string; timeline_id: string; tokens: number; reason: string | null }
 type View = {
@@ -11,15 +12,18 @@ type View = {
   sessions: string[]
   current: string
   model: string | null
+  workspace: boolean
+  activity: Activity | null
+  question: Question | null
   history: {
     turns: { id: number; question: string; answer: string; run_id: string | null }[]
     preview: { text: string; run_id: string } | null
     prompt: string | null
   }
-  controls: { actions: string[] }
+  controls: { actions: string[]; blocked_reason:string|null }
   queue: { items: { input_id: string; preview: string; withdrawal: string | null }[]; resumable_batch_id: string | null }
   status: { online: boolean; subscriptions: number }
-  snapshot: { session: string; cursor: number; foreground: Execution | null; pending_inputs: string[]; pending_deliveries: string[] }
+  snapshot: { approval:Review|null; session: string; cursor: number; foreground: Execution | null; pending_inputs: string[]; pending_deliveries: string[] }
 }
 type Connection = 'starting' | 'connected' | 'offline'
 
@@ -44,13 +48,16 @@ export function useRuntime() {
         if (mutation) {
           try {
             if (command.action === 'configure') {
-              await invoke('configure', {url:command.url, model:command.model, key:command.key})
+              await invoke('configure', {url:command.url, model:command.model, key:command.key, workspace:command.workspace})
             } else {
               await invoke('chat', {action:command.method, params:command.params})
             }
           } catch (e) {
             if (command.action === 'configure' && lost.current === current.current?.pid) setConnection('offline')
-            setError(command.action === 'configure' ? String(e) : '操作未确认，请先核对对话与队列，再重试。')
+            setError(command.action === 'configure' ? String(e) :
+              command.method==='run.decide' || command.method==='question.answer'
+                ? '请求可能已过期或处理，请核对最新状态。' : '操作未确认，请先核对对话与队列，再重试。')
+            if (command.action==='chat' && command.method!=='delivery.ack') void request({action:'refresh'})
             return false
           }
         }
@@ -118,8 +125,12 @@ export function useRuntime() {
     const delivery = pending_deliveries.find(id => view.history.turns.some(t => t.run_id === id))
     if (delivery) {
       void request({action:'chat', method:'delivery.ack', params:{session:view.current, delivery_id:delivery}})
+    } else if (view.question) {
+      const until = Math.max(500,view.question.expires*1000-Date.now()+100)
+      const timer = window.setTimeout(()=>void request({action:'refresh'}),until)
+      return ()=>clearTimeout(timer)
     } else if (foreground && ['RUNNING','PAUSING','CANCELLING'].includes(foreground.status)) {
-      const timer = window.setTimeout(() => void request({action:'refresh'}), 200)
+      const timer = window.setTimeout(() => void request({action:'refresh'}), view.snapshot.approval ? 900 : 200)
       return () => clearTimeout(timer)
     }
   }, [view, connection])

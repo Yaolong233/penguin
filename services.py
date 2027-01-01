@@ -9,7 +9,7 @@ import json
 import time
 from uuid import uuid4
 
-from approvals import FileDiff
+from approvals import FileDiff, visible
 import governance
 import recovery
 import workflow
@@ -502,6 +502,37 @@ class LocalService:
                 resume = items[0]['batch_id']
             return dict(items=items, cursor=self.event_cursor(), peer_running=peer, resumable_batch_id=resume,
                         next_offset=offset + limit if len(rows) > limit else None)
+
+    def activity(self, session, run_id):
+        """Latest operations on the selected timeline. No raw tool bodies, results or model messages."""
+        db = self._manager.db
+        with transaction(db):
+            run = self.run(session, run_id)
+            rows = db.execute("""
+                SELECT o.id,o.run_id,o.name,o.state,d.decision,o.args
+                FROM operations o JOIN runs r ON r.id=o.run_id
+                LEFT JOIN tool_decisions d ON d.op=o.id
+                WHERE r.scope=? AND r.session=? AND r.timeline_id=? AND r.archived=0
+                  AND r.parent_run_id IS NULL ORDER BY o.rowid DESC LIMIT 81
+                """, (*self._manager.owner(self._key(session)), run.timeline_id)).fetchall()
+            operations = []
+            for uid, rid, name, state, decision, raw in reversed(rows[:80]):
+                path = None
+                if name in ('read_file', 'create_file', 'edit_file', 'search_text') and decision == 'APPROVED':
+                    try:
+                        args = json.loads(raw)
+                    except (ValueError, TypeError, RecursionError):
+                        args = None
+                    if isinstance(args, dict) and isinstance(args.get('path'), str):
+                        path = visible(args['path'])[:512]
+                operations.append(dict(operation_id=uid, run_id=rid, tool=name if name in TOOLS else 'external',
+                                       state=state if state in STATES else 'UNKNOWN', path=path,
+                                       decision=decision if decision in STATES else None))
+            version, steps = workflow.latest(db, run_id)
+            plan = [dict(text=visible(step['text']), evidence=bool(step.get('evidence')),
+                         blocked=visible(step.get('blocked', ''))) for step in steps.values()]
+            return dict(run_id=run_id, version=version, plan=plan, operations=operations,
+                        truncated=len(rows) > 80, cursor=self.event_cursor())
 
     def run_chain(self, session, run_id, *, offset=0, limit=50):
         db = self._manager.db

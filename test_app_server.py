@@ -288,6 +288,15 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(approval['side_effect'])
         self.assertTrue(approval['operation_id'])
         self.assertEqual(approval['run_id'], first['run_id'])
+        activity = await self.call('run.activity', session='main', run_id=first['run_id'])
+        self.assertNotIn('FILE_SECRET', str(activity))
+        operation, = activity['operations']
+        self.assertEqual(operation['decision'], 'WAITING')
+        self.assertIsNone(operation['path'])
+        self.assertEqual(operation['operation_id'], approval['operation_id'])
+        await self.call('session.create', name='other')
+        await self.call('run.activity', session='other', run_id=first['run_id'], fault=-32005)
+        await self.call('session.switch', session='main')
         await self.call('input.submit', session='main', request_id='3', text='stop reading',
                         mode='steer', expected_run_id=first['run_id'])
         await self.call('run.decide', session='main', run_id=first['run_id'],
