@@ -21,6 +21,7 @@ struct Server {
     input: ChildStdin,
     replies: mpsc::Receiver<Value>,
     events: Arc<Mutex<VecDeque<Value>>>,
+    subscription: Option<String>,
     next: u64,
     disconnected: Arc<AtomicBool>,
 }
@@ -33,20 +34,29 @@ impl Server {
             .map_err(|e| e.to_string())?
             .join("runtime");
         let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-        let workspace = data.join("sample");
+        let probe = app.config().identifier == "local.penguin.probe";
+        let workspace = data.join(if probe { "sample" } else { "Workspace" });
         fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
         let sample = workspace.join("sample.md");
-        if !sample.exists() {
+        if probe && !sample.exists() {
             fs::write(sample, "# Penguin\nPENGUIN-42\n").map_err(|e| e.to_string())?;
         }
-        let mut child = Command::new(runtime.join("bin/python3.11"))
+        let mut python = Command::new(runtime.join("bin/python3.11"));
+        python
             .args(["-I", "-S", "-B"])
-            .arg(runtime.join("probe.py"))
+            .arg(runtime.join(if probe { "probe.py" } else { "launch.py" }))
             .arg("--workspace")
             .arg(&workspace)
             .arg("--database")
-            .arg(data.join("probe.sqlite3"))
-            .args(["--online", "--require-approval", "read_file"])
+            .arg(data.join(if probe {
+                "probe.sqlite3"
+            } else {
+                "desktop.sqlite3"
+            }));
+        if probe {
+            python.args(["--online", "--require-approval", "read_file"]);
+        }
+        let mut child = python
             .env_clear()
             .env("HOME", &data)
             .current_dir(&data)
@@ -81,7 +91,7 @@ impl Server {
                 };
                 if frame["method"] == "events.item" {
                     let event = &frame["params"]["event"];
-                    {
+                    if probe {
                         let mut log = history.lock().unwrap();
                         if log.len() >= 64 {
                             log.pop_front();
@@ -90,7 +100,10 @@ impl Server {
                     }
                     let _ = handle.emit_to("main", "progress", json!({"pid":pid,"event":event}));
                 } else if frame["method"] == "events.reset" {
-                    break;
+                    if probe {
+                        break;
+                    }
+                    let _ = handle.emit_to("main", "resync", pid);
                 } else if tx.send(frame).is_err() {
                     break;
                 }
@@ -103,24 +116,34 @@ impl Server {
             input,
             replies,
             events,
+            subscription: None,
             next: 0,
             disconnected,
         };
         let version = server.call("initialize", json!({"protocol_version":2}))?;
         if version["protocol_version"] != 2
             || !version["methods"].as_array().is_some_and(|methods| {
-                ["input.submit", "run.pause", "run.resume", "run.cancel", "run.decide"]
-                    .iter()
-                    .all(|name| methods.iter().any(|method| method.as_str() == Some(*name)))
+                [
+                    "session.list",
+                    "session.create",
+                    "session.switch",
+                    "session.history",
+                    "runtime.snapshot",
+                    "events.subscribe",
+                    "events.unsubscribe",
+                    "input.queue",
+                    "run.controls",
+                    "run.decide",
+                ]
+                .iter()
+                .all(|name| methods.iter().any(|method| method.as_str() == Some(*name)))
             })
         {
             return Err("协议版本不匹配".into());
         }
-        let cursor = server.call("runtime.snapshot", json!({"session":"main"}))?["cursor"].clone();
-        server.call(
-            "events.subscribe",
-            json!({"session":"main","cursor":cursor}),
-        )?;
+        if probe {
+            server.observe("main")?;
+        }
         Ok(server)
     }
 
@@ -144,6 +167,24 @@ impl Server {
             return Err(format!("{} · {}", error["code"], error["message"]));
         }
         Ok(response["result"].clone())
+    }
+
+    fn observe(&mut self, session: &str) -> Reply {
+        if let Some(id) = self.subscription.take() {
+            self.call("events.unsubscribe", json!({"subscription_id":id}))?;
+        }
+        let snapshot = self.call("runtime.snapshot", json!({"session":session}))?;
+        let reply = self.call(
+            "events.subscribe",
+            json!({"session":session,"cursor":snapshot["cursor"]}),
+        )?;
+        self.subscription = Some(
+            reply["subscription_id"]
+                .as_str()
+                .ok_or("订阅失败")?
+                .to_owned(),
+        );
+        Ok(snapshot)
     }
 
     fn inspect(&mut self) -> Reply {
@@ -207,19 +248,12 @@ fn request(action: &str, mut params: Value) -> Result<(&'static str, Value), Str
 #[tauri::command]
 async fn probe(app: AppHandle, action: String, params: Value) -> Reply {
     tauri::async_runtime::spawn_blocking(move || {
+        if app.config().identifier != "local.penguin.probe" {
+            return Err("验证入口不可用".into());
+        }
         let state = app.state::<Host>();
         let mut guard = state.runtime.lock().unwrap();
-        if action == "connect" {
-            if guard.as_mut().is_some_and(|s| {
-                s.disconnected.load(Ordering::Acquire) || !matches!(s.child.try_wait(), Ok(None))
-            }) {
-                guard.take();
-            }
-            if guard.is_none() {
-                *guard = Some(Server::spawn(&app)?);
-            }
-        }
-        let server = guard.as_mut().ok_or("未连接")?;
+        let server = connected(&mut guard, &app, action == "connect")?;
         match action.as_str() {
             "connect" | "inspect" => server.inspect(),
             _ => {
@@ -231,6 +265,26 @@ async fn probe(app: AppHandle, action: String, params: Value) -> Reply {
     .await
     .map_err(|_| "宿主调用失败")?
 }
+
+fn connected<'a>(
+    slot: &'a mut Option<Server>,
+    app: &AppHandle,
+    reconnect: bool,
+) -> Result<&'a mut Server, String> {
+    if reconnect {
+        if slot.as_mut().is_some_and(|s| {
+            s.disconnected.load(Ordering::Acquire) || !matches!(s.child.try_wait(), Ok(None))
+        }) {
+            slot.take();
+        }
+        if slot.is_none() {
+            *slot = Some(Server::spawn(app)?);
+        }
+    }
+    slot.as_mut().ok_or("未连接".into())
+}
+
+mod desktop;
 
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -246,7 +300,7 @@ fn main() {
             show_main(app)
         }))
         .manage(Host::default())
-        .invoke_handler(tauri::generate_handler![probe])
+        .invoke_handler(tauri::generate_handler![probe, desktop::session])
         .on_window_event(|win, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -254,7 +308,7 @@ fn main() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("Penguin probe")
+        .expect("Penguin")
         .run(|app, event| match event {
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => {

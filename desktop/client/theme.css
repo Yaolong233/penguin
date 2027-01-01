@@ -1,0 +1,91 @@
+:root {
+  font: 15px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  color-scheme: light;
+  --canvas: #fff; --side: #f5f6f6; --text: #24272a; --sub: #62696f;
+  --line: #e4e7e7; --edge: #d9dddf; --hover: #17232f0a; --active: #e6e9e9;
+  --green: #09786d; --warn: #a0651e; --shadow: #17232f0c;
+}
+:root[data-theme=dark] { color-scheme: dark }
+@media (prefers-color-scheme: dark) {
+  :root[data-theme=system] { color-scheme: dark }
+}
+:root[data-theme=dark], :root[data-theme=system] {
+  --canvas: light-dark(#fff,#1c1e21); --side: light-dark(#f5f6f6,#16181b);
+  --text: light-dark(#24272a,#eeeef0); --sub: light-dark(#62696f,#acb3b9);
+  --line: light-dark(#e4e7e7,#34373b); --edge: light-dark(#d9dddf,#42474c);
+  --hover: light-dark(#17232f0a,#ffffff0a); --active: light-dark(#e6e9e9,#2b2e32);
+  --green: light-dark(#09786d,#76d5c3); --warn: light-dark(#a0651e,#f4bf76);
+}
+* { box-sizing: border-box }
+body { color: var(--text); background: var(--canvas); -webkit-font-smoothing: antialiased; user-select: none }
+.layout { height: 100vh; display: flex }
+button, input, textarea { font: inherit; color: inherit; border: 0; background: transparent }
+button, header, footer, .hint, .prompts, .banner { display: flex; align-items: center; gap: 9px }
+button { font-size: 14px; border-radius: 8px; padding: 8px 10px; cursor: pointer; white-space: nowrap }
+button:hover:not(:disabled) { background: var(--hover) }
+button:disabled { opacity: .55; cursor: default }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--green) }
+svg { width: 17px; height: 17px; stroke-width: 1.65; flex-shrink: 0 }
+aside { width: clamp(222px,20vw,268px); padding: 0 13px 14px; background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column }
+header { height: 60px; flex-shrink: 0 }
+aside header { justify-content: flex-end }
+aside button { height: 37px; flex-shrink: 0; gap: 11px }
+aside svg, header svg { color: var(--sub) }
+kbd, small, .brand svg { margin-left: auto }
+kbd, small, h3 { font-family: inherit; font-size: 12px; color: var(--sub) }
+h3 { font-weight: 500; margin: 28px 10px 10px }
+nav { overflow: auto; min-height: 0 }
+nav button { width: 100% }
+nav button span, header b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+nav [aria-current=true], .themes [aria-pressed=true] { background: var(--active); font-weight: 550 }
+.brand { margin-top: auto; font-weight: 600; gap: 7px }
+.brand img { width: 30px }
+main { flex: 1; min-width: 0; display: flex; flex-direction: column }
+main header { padding: 0 22px 0 28px; font-size: 14px }
+main header b { font-weight: 550; pointer-events: none }
+.compact main header { padding-left: 95px }
+.connection { font-size: 12px; color: var(--sub); margin-left: auto }
+.connection i { width: 7px; height: 7px; border-radius: 50%; background: var(--warn) }
+.connection .connected { background: var(--green) }
+article { width: min(730px,90%); margin: 0 auto; min-height: 0 }
+.home { margin-top: clamp(25px,calc(31vh - 143px),210px) }
+.hero { text-align: center; margin-bottom: 32px }
+.hero img { width: 86px; display: block; margin: auto }
+h1 { margin: 14px 0 0; letter-spacing: -1px; font-weight: 600; font-size: 29px }
+.composer { border: 1px solid var(--edge); box-shadow: 0 5px 22px var(--shadow); padding: 16px 16px 12px; border-radius: 20px }
+.composer:focus-within { border-color: color-mix(in srgb,var(--green) 48%,var(--edge)) }
+textarea { display: block; width: 100%; resize: none; outline: none; height: 62px; line-height: 1.6; user-select: text }
+textarea::placeholder, input::placeholder { color: var(--sub) }
+footer { color: var(--sub); font-size: 13px; gap: 6px }
+footer button { font-size: 13px; gap: 6px; padding: 8px }
+footer button:first-child { margin-left: -5px }
+footer span { margin-left: auto; margin-right: 6px }
+footer .copy, .primary { background: var(--text); color: var(--canvas) }
+footer .copy { border-radius: 50% }
+footer button.copy:hover:not(:disabled), button.primary:hover:not(:disabled) { background: var(--green) }
+.hint { color: var(--sub); font-size: 12px; gap: 6px; margin: 11px 6px }
+.hint svg { width: 14px }
+.prompts { flex-wrap: wrap; justify-content: center; margin: 24px auto }
+.prompts button { border: 1px solid var(--line); border-radius: 20px; padding: 8px 13px; font-size: 13px; color: var(--sub); gap: 6px }
+.prompts svg { color: var(--green); width: 15px }
+.thread { flex: 1; display: flex; flex-direction: column; padding-bottom: 15px }
+.messages { flex: 1; overflow: auto; user-select: text }
+.messages p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75 }
+.user { width: fit-content; max-width: 80%; margin-left: auto; background: var(--side); padding: 12px 16px; border-radius: 15px }
+.banner { margin: 0 auto; font-size: 13px; color: var(--warn); min-height: 34px }
+dialog { color: var(--text); background: var(--canvas); border-radius: 18px; border: 1px solid var(--line); width: 465px; padding: 0; box-shadow: 0 15px 60px #10151e35 }
+dialog::backdrop { background: #18273133 }
+dialog section { padding: 20px 24px 24px }
+dialog header { justify-content: space-between; height: 36px; margin-bottom: 18px }
+dialog h2 { font-size: 18px; margin: 0 }
+dialog p, dt { color: var(--sub); font-size: 14px; line-height: 1.7 }
+[role=alert] { color: var(--warn) }
+dialog input, code { display: block; width: 100%; border-radius: 9px; border: 1px solid var(--edge); padding: 11px }
+code { user-select: text; overflow-wrap: anywhere; font-size: 13px; background: var(--side) }
+dialog footer { justify-content: flex-end; margin-top: 20px }
+dialog footer button { padding: 8px 14px; border: 1px solid var(--edge) }
+dialog nav { max-height: 255px; margin-top: 14px }
+dialog nav svg, .themes button svg:nth-child(2) { margin-left: auto; color: var(--green) }
+.themes button { width: 100%; padding: 12px }
+dl { display: grid; grid-template-columns: 1fr auto; font-size: 14px; gap: 10px }
+dd { text-align: right; align-self: center }

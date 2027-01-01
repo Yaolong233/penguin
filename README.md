@@ -755,9 +755,11 @@ printf '%s\n' \
 - `approval.pending` 增加操作 ID、工具名、副作用标记和可选的 `file_diff`。行号从 1 开始，增删行保留引号、换行转义和不可见字符转义，按纯文本展示。追加要求或重连后重新查询审批，不能沿用旧授权。
 - 启动时加 `--workflow` 启用计划和提问工具。通过 `question.pending(run_id)` 查询问题、选项和到期时间，向 `question.answer` 提交 `run_id`、`code` 和 `text`（可填从 1 开始的选项编号）。`change=true` 表示调整要求。回答不授权工具，提交后重新读取执行链和队列。回答回执只在当前连接按可选的 `request_id` 去重，断线后先核对原问题。
 
-## macOS 桌面通信验证版
+## Penguin Desktop（macOS · Apple Silicon）
 
-`desktop/` 提供 Apple Silicon 上的 Tauri 2 验证窗口。它用离线脚本模型和真实 App Server 读取内置样例，数据保存在 `~/Library/Application Support/local.penguin.probe/`，不使用 CLI 会话或模型密钥。点击「运行验证」后可在审批时刷新页面或关闭窗口，从 Dock 重开。按 ⌘Q 退出宿主和 Python。
+`Penguin.app` 使用独立的本地 App Server v2，支持新建对话（⌘N）、按名称搜索（⌘K）、切换对话、查看运行状态和外观设置（⌘,）。当前仅提供本地草稿，尚未启用模型发送和文件操作。刷新保留各对话草稿，退出应用时清除草稿。关闭窗口后可从 Dock 重开，⌘Q 同时退出宿主和 Python。断线时点击「重新连接」。
+
+桌面会话和工作目录位于 `~/Library/Application Support/local.penguin.desktop/`，与 CLI 和验证版隔离。
 
 构建需要 Xcode 命令行工具、Rust stable、Node.js 22.12+ 和可迁移的 macOS arm64 CPython 3.11（含 `bin/python3.11` 和相对路径加载的 `lib/libpython3.11.dylib`）。将下方示例路径替换为解释器安装根目录。
 
@@ -765,7 +767,9 @@ printf '%s\n' \
 cd desktop
 npm ci
 PENGUIN_CPYTHON=/path/to/relocatable-python npm run desktop
-open "src-tauri/target/release/bundle/macos/Penguin Probe.app"
+open "src-tauri/target/release/bundle/macos/Penguin.app"
 ```
 
-构建脚本会执行本机临时签名、校验和包内子进程测试。此包仅用于本地验证，尚未完成 Developer ID 签名和公证。
+构建脚本会执行本机临时签名、校验和包内子进程测试。仅供本机使用，尚未完成 Developer ID 签名和公证。
+
+如需通信验证版，用相同的解释器路径执行 `PENGUIN_CPYTHON=/path/to/relocatable-python npm run probe`，再打开同目录的 `Penguin Probe.app`。点击「运行验证」即可用脚本模型测试读文件审批和结果交付。验证数据独立保存在 `~/Library/Application Support/local.penguin.probe/`。

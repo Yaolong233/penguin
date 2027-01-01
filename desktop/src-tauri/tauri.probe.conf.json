@@ -1,0 +1,19 @@
+{
+  "productName": "Penguin Probe",
+  "identifier": "local.penguin.probe",
+  "build": {
+    "beforeBuildCommand": "npm run build:probe"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Penguin · 通信验证",
+        "width": 900,
+        "height": 650,
+        "minWidth": 720,
+        "minHeight": 540
+      }
+    ]
+  }
+}

@@ -20,10 +20,11 @@ const modules = `
   run_commands run_manager tool_registry web_tools workflow workspace
 `.trim().split(/\s+/)
 for (const module of modules) cpSync(join('..', module+'.py'), join(out, module+'.py'))
-cpSync('probe.py', join(out, 'probe.py'))
+const entry = process.argv.includes('--probe') ? 'probe.py' : 'launch.py'
+cpSync(entry, join(out, entry))
 for (const part of ['bin/python3.11', 'lib/libpython3.11.dylib', 'lib/python3.11'])
   cpSync(join(root, part), join(out, part), {
     recursive: true,
     filter: (p) => !['site-packages', '__pycache__'].includes(basename(p)),
   })
-execFileSync(join(out, 'bin/python3.11'), ['-I', '-S', '-B', join(out, 'probe.py'), '--help'])
+execFileSync(join(out, 'bin/python3.11'), ['-I', '-S', '-B', join(out, entry), '--help'])

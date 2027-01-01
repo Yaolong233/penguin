@@ -1,34 +1,56 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Penguin Probe",
-  "identifier": "local.penguin.probe",
-  "build": { "frontendDist": "../dist", "beforeBuildCommand": "npm run build" },
+  "productName": "Penguin",
+  "identifier": "local.penguin.desktop",
+  "build": {
+    "frontendDist": "../dist",
+    "beforeBuildCommand": "npm run build"
+  },
   "app": {
     "windows": [
       {
         "label": "main",
-        "title": "Penguin · 通信验证",
-        "width": 900,
-        "height": 650,
-        "minWidth": 720,
-        "minHeight": 540
+        "title": "Penguin",
+        "width": 1240,
+        "height": 800,
+        "minWidth": 800,
+        "minHeight": 580,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 19,
+          "y": 24
+        }
       }
     ],
     "security": {
       "csp": "default-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'",
       "capabilities": [
         {
-          "identifier": "probe",
-          "windows": ["main"],
-          "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+          "identifier": "local-window",
+          "windows": [
+            "main"
+          ],
+          "permissions": [
+            "core:event:allow-listen",
+            "core:event:allow-unlisten",
+            "core:window:allow-start-dragging"
+          ]
         }
       ]
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["app"],
-    "resources": ["runtime/"],
-    "icon": ["icons/icon.icns", "icons/icon.png"]
+    "targets": [
+      "app"
+    ],
+    "resources": [
+      "runtime/"
+    ],
+    "icon": [
+      "icons/icon.icns",
+      "icons/icon.png"
+    ]
   }
 }
