@@ -14,7 +14,7 @@ import sys
 from uuid import uuid5, NAMESPACE_URL
 
 from channel_io import check_delivery
-from storage import transaction
+from storage import DEFAULT_DATABASE, transaction
 from agent import MessageSource, SessionManager
 from application import build_agent
 from gateway import Gateway, Incoming
@@ -212,7 +212,7 @@ async def run(options, config):
         .build()
     )
     ws = Workspace(options.workspace)
-    sessions = SessionManager(Path(__file__).resolve().with_name('.sessions.sqlite3'), ws)
+    sessions = SessionManager(DEFAULT_DATABASE, ws)
     with closing(sessions.db):
         agent = build_agent(sessions, ws, replace(config, skills=False, memory=False), [], lambda _: None)
         adapter = Feishu(app, peer, client, sessions.db)

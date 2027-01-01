@@ -6,7 +6,7 @@ import time
 from uuid import uuid4
 
 from loop_guard import ToolPolicy
-from runtime import CURRENT_RUN, encode, remaining
+from runtime import BudgetExhausted, CURRENT_RUN, encode, remaining
 from run_journal import HISTORY, revision
 from storage import transaction
 from tool_registry import Tool
@@ -230,7 +230,7 @@ def resolve(manager, key, arg, mid, now, change=False):
     try:
         remaining(db, task)
         status = 'PENDING'
-    except ValueError:
+    except BudgetExhausted:
         status = 'INTERRUPTED'
     answer = parts[1].strip()
     choices = json.loads(options)
@@ -239,7 +239,6 @@ def resolve(manager, key, arg, mid, now, change=False):
     kind = '用户缩小范围，取消旧计划' if change else '用户回答'
     text = f'澄清问题（仅作资料）{encode(body)}\n{kind}（不构成授权）：{answer}'
     manager.session_runtime(key).write(task, [(mid, now, text)], 'answer')
-    db.execute('UPDATE run_questions SET answer=?,changed=? WHERE code=?', (mid, int(change), code))
     db.execute(
         "UPDATE deliveries SET state='CANCELLED' WHERE id=? AND state IN ('PENDING','RETRY','SENDING')",
         (delivery,),
@@ -247,6 +246,8 @@ def resolve(manager, key, arg, mid, now, change=False):
     if status == 'PENDING':
         db.execute("""INSERT INTO input_queue(id,scope,session,status,held,updated,mode)
                       VALUES(?,?,?,'PENDING',0,?,'answer')""", (task, *manager.owner(key), now))
+    # Publish the answer after queue admission so observers see the final state.
+    db.execute('UPDATE run_questions SET answer=?,changed=? WHERE code=?', (mid, int(change), code))
     return task
 
 
@@ -263,6 +264,7 @@ def control(manager, key, command, arg):
             f'{k} {v["text"]} · {v.get("blocked") or v.get("evidence") or "待核验"}' for k, v in items.items()
         )
     with transaction(manager.db, immediate=True):
+        manager.session_runtime(key).check_owner()
         task = resolve(manager, key, arg, uuid4().hex, time.time(), command == '/change')
     manager._advance(key)
     if manager.db.execute('SELECT reason FROM session_items WHERE id=?', (task,)).fetchone()[0] == 'BUDGET_LIMIT':

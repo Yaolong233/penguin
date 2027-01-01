@@ -134,26 +134,28 @@ class SessionRuntime:
         return self.db.execute("""SELECT id,updated,mode FROM input_queue
             WHERE scope=? AND session=? AND status='BUFFERED'""", self.owner).fetchone()
 
-    def replay(self, request_id, mode, text):
-        row = self.db.execute("""SELECT i.batch_id,s.action,s.mode,i.text,t.kind
+    def replay(self, request_id, mode, text, expected_run_id):
+        row = self.db.execute("""SELECT i.batch_id,s.action,s.mode,i.text,t.kind,s.expected_run_id
             FROM local_submissions s JOIN inputs i ON i.id=s.input_id
             LEFT JOIN session_items t ON t.id=i.batch_id AND t.scope=s.scope AND t.session=s.session
             WHERE s.scope=? AND s.session=? AND s.request_id=?""", (*self.owner, request_id)).fetchone()
         if row:
-            if row[2:] != (mode, text, 'foreground'):
+            if row[2:] != (mode, text, 'foreground', expected_run_id):
                 raise SubmissionConflict('请求 ID 已使用')
             return Submission(*row[:2])
 
-    def route(self, parts, mode, request_id=None, *, strict=False):
-        run = self.active
+    def route(self, parts, mode, request_id=None, *, strict=False, expected_run_id=None):
         claimed = None
         with transaction(self.db, immediate=True):
             if request_id is not None:
-                old = self.replay(request_id, mode, parts[0][2])
+                old = self.replay(request_id, mode, parts[0][2], expected_run_id)
                 if old:
                     return old
             self.check_owner()
+            run = self.active
             steer = run and run.accepting and mode != 'queue'
+            if expected_run_id is not None and (not steer or run.id != expected_run_id):
+                raise ValueError('目标 Run 已失效或无法追加，请刷新后重试')
             if strict and mode == 'steer' and not steer:
                 raise ValueError('没有可补充的任务')
             if steer:
@@ -167,8 +169,9 @@ class SessionRuntime:
                     claimed = self.claim(batch)
                 result = Submission(batch, 'started' if claimed else 'queued')
             if request_id is not None:
-                self.db.execute('INSERT INTO local_submissions VALUES(?,?,?,?,?,?)',
-                                (*self.owner, request_id, parts[0][0], mode, result.action))
+                self.db.execute("""INSERT INTO local_submissions
+                    (scope,session,request_id,input_id,mode,action,expected_run_id) VALUES(?,?,?,?,?,?,?)""",
+                    (*self.owner, request_id, parts[0][0], mode, result.action, expected_run_id))
         # SQLite must commit before waking a model or starting a worker.
         if steer:
             for _, _, text in parts:
@@ -260,20 +263,7 @@ def install_run_views(db):
             SELECT run_id FROM run_questions WHERE batch_id=NEW.id AND answer IS NOT NULL);
         END""")
     db.execute("""CREATE INDEX run_heads ON runs(timeline_id,execution_seq) WHERE parent_run_id IS NULL""")
-    db.execute("""CREATE VIEW run_heads_view AS
-        SELECT r.execution_seq AS rowid,r.timeline_id AS id,r.id AS run_id,r.scope,r.session,r.mode AS kind,
-          CASE WHEN c.revoked THEN 'CANCELLED'
-               WHEN r.status='WAITING_USER' AND q.answer IS NOT NULL THEN 'INTERRUPTED'
-               ELSE r.status END AS status,r.phase,
-          CASE WHEN c.revoked THEN 'USER_STOP'
-               WHEN r.status='WAITING_USER' AND q.answer IS NOT NULL THEN 'BUDGET_LIMIT'
-               WHEN r.status='WAITING_USER' THEN q.code ELSE r.reason END AS reason,
-          coalesce(r.updated,r.ended,r.started) AS updated,r.retries,r.answer
-        FROM runs r LEFT JOIN run_checkpoints c ON c.run_id=r.id
-        LEFT JOIN run_questions q ON q.run_id=r.id
-        WHERE r.parent_run_id IS NULL AND r.archived=0 AND NOT EXISTS (
-            SELECT 1 FROM runs n WHERE n.timeline_id=r.timeline_id AND n.parent_run_id IS NULL
-              AND n.execution_seq>r.execution_seq)""")
+    install_run_heads(db)
     db.execute("""CREATE VIEW session_items AS
         SELECT id,scope,session,kind,status,phase,reason,0 AS held,updated,retries FROM run_heads_view h
         WHERE NOT EXISTS (SELECT 1 FROM input_queue WHERE id=h.id)
@@ -291,3 +281,25 @@ def install_run_views(db):
     db.execute("""CREATE VIEW task_ops AS SELECT o.rowid AS rowid,o.id,r.timeline_id AS task,o.run_id AS run,
         o.batch,o.call_id,o.name,o.args,o.state,o.result,o.model_text,o.ref
         FROM operations o JOIN runs r ON r.id=o.run_id""")
+
+
+def install_run_heads(db):
+    """Keep the original run outcome while projecting queued answers and revoked checkpoints."""
+    db.execute("""CREATE VIEW run_heads_view AS
+        SELECT r.execution_seq AS rowid,r.timeline_id AS id,r.id AS run_id,r.scope,r.session,r.mode AS kind,
+          CASE WHEN c.revoked THEN 'CANCELLED'
+               WHEN pending.id IS NOT NULL THEN 'PENDING'
+               WHEN r.status='WAITING_USER' AND q.answer IS NOT NULL THEN 'INTERRUPTED'
+               ELSE r.status END AS status,r.phase,
+          CASE WHEN c.revoked THEN 'USER_STOP'
+               WHEN pending.id IS NOT NULL THEN NULL
+               WHEN r.status='WAITING_USER' AND q.answer IS NOT NULL THEN 'BUDGET_LIMIT'
+               WHEN r.status='WAITING_USER' THEN q.code ELSE r.reason END AS reason,
+          coalesce(r.updated,r.ended,r.started) AS updated,r.retries,r.answer
+        FROM runs r LEFT JOIN run_checkpoints c ON c.run_id=r.id
+        LEFT JOIN run_questions q ON q.run_id=r.id
+        LEFT JOIN input_queue pending ON pending.id=q.batch_id AND pending.mode='answer'
+            AND pending.status='PENDING' AND q.answer IS NOT NULL
+        WHERE r.parent_run_id IS NULL AND r.archived=0 AND NOT EXISTS (
+            SELECT 1 FROM runs n WHERE n.timeline_id=r.timeline_id AND n.parent_run_id IS NULL
+              AND n.execution_seq>r.execution_seq)""")

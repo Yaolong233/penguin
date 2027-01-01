@@ -9,7 +9,7 @@ from agent import CLI, SessionManager
 from application import make_agent
 from gateway import Gateway, Incoming
 from sharing import Sharing
-from tasks import TaskManager, Channel
+from run_manager import RunManager, Channel
 from test_gateway import FakeAdapter, OWNER
 from test_delegation import answer
 from workspace import Workspace
@@ -31,7 +31,7 @@ class SharedMemory(unittest.IsolatedAsyncioTestCase):
         self.agent = make_agent(
             self.sessions, self.ws, self.model, skills_enabled=False, trace=lambda _: None
         )
-        self.manager = TaskManager(self.agent, lambda *_: None)
+        self.manager = RunManager(self.agent, lambda *_: None)
         self.addAsyncCleanup(self.manager.close)
         self.local = Sharing(self.manager)
         self.g = self.gateway(QQ)

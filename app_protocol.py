@@ -1,10 +1,10 @@
-"""Penguin local JSON-RPC v1. Methods require named parameters and a response ID.
+"""Penguin local JSON-RPC v1/v2. Methods require named parameters and a response ID.
 
 input.submit and task.submit use durable per-session request IDs. Other mutations can opt into
 connection-local replay with request_id. Notifications never authorize mutations.
 """
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 import sqlite3
@@ -13,7 +13,7 @@ from uuid import uuid4
 from services import SnapshotRequired
 from session_runtime import SubmissionConflict
 
-VERSION = 1
+VERSION = 2
 MAX_FRAME = 1024 * 1024
 MAX_RESULT = 4 * MAX_FRAME
 MAX_SUBSCRIPTIONS = 16
@@ -26,13 +26,13 @@ METHODS = {
     'initialize': ('protocol_version', ''),
     'shutdown': ('', ''),
     'runtime.status': ('', ''),
-    'runtime.snapshot': ('session', ''),
+    'runtime.snapshot': ('session', 'offset'),
     'session.list': ('', ''),
     'session.create': ('', 'name'),
     'session.switch': ('session', ''),
     'session.history': ('session', 'limit'),
-    'input.submit': ('session text request_id', 'mode'),
-    'input.withdraw': ('session input_id', ''),
+    'input.submit': ('session text request_id', 'mode expected_run_id'),
+    'input.withdraw': ('session input_id', 'whole_batch'),
     'run.get': ('session run_id', ''),
     'run.pause': ('session run_id', ''),
     'run.resume': ('session run_id', ''),
@@ -87,9 +87,9 @@ def validate(method, params):
     if not isinstance(params, dict) or not set(required.split()) <= params.keys() <= allowed:
         raise Fault(-32602, 'Invalid params')
     for field, value in params.items():
-        if field == 'allow':
+        if field in ('allow', 'whole_batch'):
             valid = type(value) is bool
-        elif field in ('limit', 'cursor', 'protocol_version'):
+        elif field in ('limit', 'offset', 'cursor', 'protocol_version'):
             valid = type(value) is int and 0 <= value <= 2**53 - 1
             if field == 'limit':
                 valid = valid and 1 <= value <= 100
@@ -105,6 +105,81 @@ def validate(method, params):
         raise Fault(-32602, 'Invalid submission mode')
 
 
+LEGACY_ONLY = {name for name in METHODS if name.startswith('task.')} | {'approval.resolve'}
+
+
+class LegacyProtocol:
+    """v1 only. A Run and its synthetic task notification have distinct resumable positions."""
+
+    def __init__(self, service):
+        self.service = service
+        self.boundary = service.legacy_event_boundary()
+        self.observed = {}
+
+    def cursor(self, seq):
+        return seq + max(0, seq - self.boundary)
+
+    def physical(self, cursor):
+        # Between the two notifications, replay the row and skip the first one.
+        return cursor - (max(0, cursor - self.boundary) + 1) // 2
+
+    def project(self, event, after):
+        data = asdict(event)
+        data['task_id'] = data.pop('timeline_id')
+        if event.seq <= self.boundary:
+            yield data
+            return
+        seq = self.cursor(event.seq)
+        if event.kind == 'run' and event.run_id != event.timeline_id:
+            if seq - 1 > after:
+                yield dict(data, seq=seq - 1)
+            data['kind'] = 'task'
+        elif event.kind == 'input':
+            data['kind'] = 'task'
+        yield dict(data, seq=seq)
+
+    def call(self, method, p):
+        s = self.service
+        if method == 'approval.resolve':
+            return s.resolve_approval(**p)
+        if method == 'runtime.snapshot':
+            if 'offset' in p:
+                raise Fault(-32602, 'Pagination requires protocol v2')
+            snap = s.snapshot(**p, legacy=True)
+            snap = replace(snap, cursor=self.cursor(snap.cursor))
+            if len(encode(snap)) > MAX_RESULT:
+                raise Fault(-32007, 'Result too large')
+            for item in snap.tasks:
+                self.observed[snap.session, item.task_id] = item.run_id
+            return snap
+        if method == 'task.submit':
+            receipt = s.submit(**p)
+            # Replaying an old input must never authorize a successor Run.
+            _, original = s.input_binding(p['session'], p['request_id'])
+            self.observed.setdefault((p['session'], receipt.task_id), original)
+            return receipt
+        return self._task(method, p['session'], p['task_id'])
+
+    def _task(self, method, session, task_id):
+        s = self.service
+        key = session, task_id
+        item = s.task(*key)
+        if method != 'task.get':
+            if key not in self.observed or self.observed[key] != item.run_id:
+                raise SnapshotRequired
+            if item.run_id:
+                control = {'task.pause': s.pause_run, 'task.resume': s.resume_run,
+                           'task.cancel': s.cancel_run}[method]
+                control(key[0], item.run_id)
+            elif method == 'task.cancel':
+                s.withdraw_batch(*key)
+            else:
+                raise SnapshotRequired
+            item = s.task(*key)
+        self.observed[key] = item.run_id
+        return item
+
+
 class Protocol:
     def __init__(self, service, send, *, online):
         self.service = service
@@ -113,7 +188,7 @@ class Protocol:
         self.ready = self.stopping = False
         self.subscriptions = {}
         self.receipts = {}
-        self.observed = {}  # v1 batch handles are valid only for the observed attempt
+        self.legacy = None
 
     async def close(self):
         self.stopping = True
@@ -125,42 +200,40 @@ class Protocol:
 
     async def _stream(self, uid, session, cursor):
         try:
-            async for event in self.service.watch(session, cursor):
-                await self.send(dict(jsonrpc='2.0', method='events.item',
-                                     params=dict(subscription_id=uid, session=session, event=event)))
-                await asyncio.sleep(0)
+            start = self.legacy.physical(cursor) if self.legacy else cursor
+            async for event in self.service.watch(session, start, legacy=bool(self.legacy)):
+                for item in self.legacy.project(event, cursor) if self.legacy else (event,):
+                    await self.send(dict(jsonrpc='2.0', method='events.item',
+                                         params=dict(subscription_id=uid, session=session, event=item)))
+                    await asyncio.sleep(0)
         except (SnapshotRequired, sqlite3.Error, ValueError):
             await self.send(dict(jsonrpc='2.0', method='events.reset',
                                  params=dict(subscription_id=uid, session=session)))
         finally:
             self.subscriptions.pop(uid, None)
 
-    def call(self, method, p):
+    def _initialize(self, version):
         s = self.service
-        if method == 'initialize':
-            if p['protocol_version'] != VERSION:
-                raise Fault(-32001, 'Unsupported protocol version')
-            if not self.ready:
-                s.recover()
-                s.current_session()
-                self.ready = True
-            return dict(protocol_version=VERSION, online=self.online, methods=sorted(METHODS),
-                        max_frame=MAX_FRAME, max_result=MAX_RESULT)
-        if not self.ready or self.stopping:
-            raise Fault(-32002, 'Runtime not ready')
-        if method == 'shutdown':
-            self.stopping = True
-            return None
-        if method == 'runtime.status':
-            return dict(online=self.online, subscriptions=len(self.subscriptions))
-        if method == 'session.list':
-            return dict(current=s.current_session(), sessions=s.list_sessions())
-        if method == 'session.switch':
-            return s.switch_session(p['session'])
+        if version not in (1, VERSION) or (self.ready and (version == 1) != bool(self.legacy)):
+            raise Fault(-32001, 'Unsupported protocol version')
+        if not self.ready:
+            s.recover()
+            s.current_session()
+            self.legacy = LegacyProtocol(s) if version == 1 else None
+            self.ready = True
+        methods = METHODS.keys() if self.legacy else METHODS.keys() - LEGACY_ONLY
+        return dict(protocol_version=version, online=self.online, methods=sorted(methods),
+                    max_frame=MAX_FRAME, max_result=MAX_RESULT)
+
+    def _subscription(self, method, p):
+        s = self.service
         if method == 'events.subscribe':
             if len(self.subscriptions) >= MAX_SUBSCRIPTIONS:
                 raise Fault(-32006, 'Subscription limit reached')
-            s.events_after(**p)  # Check scope and retention before accepting.
+            start = self.legacy.physical(p['cursor']) if self.legacy else p['cursor']
+            if self.legacy and p['cursor'] > self.legacy.cursor(s.event_cursor()):
+                raise SnapshotRequired
+            s.events_after(p['session'], start, legacy=bool(self.legacy))
             uid = uuid4().hex
             self.subscriptions[uid] = asyncio.create_task(self._stream(uid, **p))
             return dict(subscription_id=uid)
@@ -169,34 +242,9 @@ class Protocol:
             if worker:
                 worker.cancel()
             return bool(worker)
-        if method == 'runtime.snapshot':
-            snap = s.snapshot(**p)
-            for item in snap.tasks:
-                self.observed[snap.session, item.task_id] = item.run_id
-            return snap
-        if method == 'task.submit':
-            receipt = s.submit(**p)
-            # Replaying an old input must never authorize a successor Run.
-            _, original = s.input_binding(p['session'], p['request_id'])
-            self.observed.setdefault((p['session'], receipt.task_id), original)
-            return receipt
-        if method.startswith('task.'):
-            key = p['session'], p['task_id']
-            item = s.task(*key)
-            if method != 'task.get':
-                if key not in self.observed or self.observed[key] != item.run_id:
-                    raise SnapshotRequired
-                if item.run_id:
-                    control = {'task.pause': s.pause_run, 'task.resume': s.resume_run,
-                               'task.cancel': s.cancel_run}[method]
-                    control(key[0], item.run_id)
-                elif method == 'task.cancel':
-                    s.withdraw_batch(*key)
-                else:
-                    raise SnapshotRequired
-                item = s.task(*key)
-            self.observed[key] = item.run_id
-            return item
+
+    def _run(self, method, p):
+        s = self.service
         if method in ('run.pause', 'run.cancel', 'run.resume', 'run.retry'):
             control = {'run.pause': s.pause_run, 'run.cancel': s.cancel_run,
                        'run.resume': s.resume_run, 'run.retry': s.retry_run}[method]
@@ -207,11 +255,41 @@ class Protocol:
         if method == 'run.result':
             status, answer = s.background_result(**p)
             return dict(status=status, answer=answer)
+
+    def call(self, method, p):
+        s = self.service
+        if method == 'initialize':
+            return self._initialize(p['protocol_version'])
+        if not self.ready or self.stopping:
+            raise Fault(-32002, 'Runtime not ready')
+        if method == 'shutdown':
+            self.stopping = True
+            return None
+        if method == 'runtime.status':
+            return dict(online=self.online, subscriptions=len(self.subscriptions))
+        if method == 'session.list':
+            return dict(current=s.current_session(), sessions=s.list_sessions())
+        if method in ('events.subscribe', 'events.unsubscribe'):
+            return self._subscription(method, p)
+        if method in LEGACY_ONLY or method == 'runtime.snapshot' and self.legacy:
+            if not self.legacy:
+                raise Fault(-32601, 'Method not found')
+            return self.legacy.call(method, p)
+        if method in ('run.pause', 'run.cancel', 'run.resume', 'run.retry', 'run.background', 'run.result'):
+            return self._run(method, p)
+        return self._service_call(method, p)
+
+    def _service_call(self, method, p):
+        s = self.service
+        if method == 'session.switch':
+            return s.switch_session(p['session'])
+        if method == 'approval.pending':
+            return s.pending_approval(**p, legacy=bool(self.legacy))
         operations = {
+            'runtime.snapshot': s.snapshot,
             'session.create': s.create_session, 'session.history': s.history,
             'input.submit': s.submit_input, 'input.withdraw': s.withdraw_input,
             'run.get': s.run, 'run.decide': s.decide,
-            'approval.pending': s.pending_approval, 'approval.resolve': s.resolve_approval,
             'delivery.ack': s.acknowledge,
         }
         return operations[method](**p)

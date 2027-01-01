@@ -17,7 +17,7 @@ const modules = `
   command_tool compaction consolidation context_builder date_tools delegation diagnostics
   embeddings extensions extraction file_tools governance loop loop_guard memory memory_records
   preferences protection provider recall recovery reminders run_journal run_store runtime services session_runtime sharing skills storage
-  run_manager tool_registry web_tools workflow workspace
+  run_commands run_manager tool_registry web_tools workflow workspace
 `.trim().split(/\s+/)
 for (const module of modules) cpSync(join('..', module+'.py'), join(out, module+'.py'))
 cpSync('probe.py', join(out, 'probe.py'))

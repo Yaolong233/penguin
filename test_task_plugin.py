@@ -213,3 +213,17 @@ class TaskPluginTests(unittest.IsolatedAsyncioTestCase):
                 await self.task(f'run {goal}')
         self.assertFalse(self.db.execute('SELECT 1 FROM runs').fetchone())
         self.assertFalse(self.prompts)
+
+    async def test_read_only_commands_do_not_compete_with_another_writer(self):
+        self.open()
+        self.assertEqual(await self.task('list'), '暂无任务')
+        self.assertFalse(self.db.execute("SELECT 1 FROM sqlite_master WHERE name='local_task_goals'").fetchone())
+        parent = await self.new('report')
+        await self.task(f'split {parent} prepare')
+        other = sqlite3.connect(self.root / 'test.db')
+        self.addCleanup(other.close)
+        other.execute('BEGIN IMMEDIATE')
+        self.db.execute('PRAGMA busy_timeout=20')
+        self.assertIn('等待前置', await self.task('list'))
+        self.assertIn('前置 0/1', await self.task('show ' + parent))
+        self.assertEqual(await self.task('archive'), '暂无任务')

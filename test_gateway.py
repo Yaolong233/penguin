@@ -10,7 +10,7 @@ from agent import AgentRequest, CLI, MessageSource, SessionManager
 from application import make_agent
 from gateway import Gateway, Incoming
 from commands import LocalCommands
-from tasks import Channel, TaskManager
+from run_manager import Channel, RunManager
 from workspace import Workspace
 
 OWNER = MessageSource('feishu', 'me', 'private-chat', account='bot')
@@ -121,7 +121,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(again.duplicate)
         self.assertEqual(a.input_id, again.input_id)
         self.assertNotEqual(a.input_id, b.input_id)
-        self.assertEqual(self.rows('SELECT text FROM task_inputs ORDER BY rowid'), [('first',), ('second',)])
+        self.assertEqual(self.rows('SELECT text FROM inputs ORDER BY rowid'), [('first',), ('second',)])
         g.manager.flush(g.keys[OWNER])
         await self.drain(g)
         self.assertEqual(self.rows('SELECT q FROM turns'), [('first\n\nsecond',)])
@@ -143,7 +143,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await g.deliver(source))
             self.assertEqual(g.adapter.sent[0][0], source)
         self.assertEqual(self.rows('SELECT count(distinct root) FROM turns'), [(5,)])
-        self.assertEqual(self.rows('SELECT count(distinct id) FROM task_inputs'), [(5,)])
+        self.assertEqual(self.rows('SELECT count(distinct id) FROM inputs'), [(5,)])
 
     async def test_crash_before_flush_and_concurrent_recovery(self):
         g = self.gateway(quiet=60)
@@ -163,7 +163,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         await self.drain(a)
         await self.drain(b)
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.rows('SELECT status FROM tasks'), [('COMPLETED',)])
+        self.assertEqual(self.rows('SELECT status FROM run_heads_view'), [('COMPLETED',)])
 
     async def test_unauthenticated_events_have_no_side_effects(self):
         g = self.gateway()
@@ -199,7 +199,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         await g.receive(Incoming(OWNER, 'id', '/approve 123'))
         await self.drain(g)
         self.assertFalse(self.calls[-2][1])
-        self.assertEqual(self.rows('SELECT state FROM task_ops'), [('SKIPPED',)])
+        self.assertEqual(self.rows('SELECT state FROM operations'), [('SKIPPED',)])
         self.assertNotIn('private-marker', str(self.calls))
         self.assertIn('read_file', {t['function']['name'] for t in self.agent.loop.tools})
 
@@ -228,7 +228,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await h.deliver(OWNER))
         self.assertEqual(h.adapter.sent, g.adapter.sent)
         self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.rows('SELECT state FROM task_ops'), [('SUCCEEDED',)])
+        self.assertEqual(self.rows('SELECT state FROM operations'), [('SUCCEEDED',)])
         self.assertEqual(
             self.rows('SELECT state,receipt,attempts FROM deliveries'), [('ACKED', 'platform-ok', 2)]
         )
@@ -272,17 +272,17 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         def broken(*args):
             raise OSError('unavailable')
 
-        m = TaskManager(self.agent, broken)
+        m = RunManager(self.agent, broken)
         self.addAsyncCleanup(m.close)
         key = m.key(CLI)
         with self.assertLogs(level='WARNING'):
             m.submit(key, 'one')
             run = m.active[key]
             await run.worker
-        self.assertEqual(self.rows('SELECT status FROM tasks'), [('COMPLETED',)])
+        self.assertEqual(self.rows('SELECT status FROM run_heads_view'), [('COMPLETED',)])
         self.assertEqual(self.rows('SELECT state FROM deliveries'), [('RETRY',)])
         sent = []
-        m2 = TaskManager(self.agent, lambda _, msg: sent.append(msg))
+        m2 = RunManager(self.agent, lambda _, msg: sent.append(msg))
         self.addAsyncCleanup(m2.close)
         self.assertTrue(m2.retry_local(key, run.id))
         self.assertFalse(m2.retry_local(key, run.id))
@@ -296,7 +296,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 BEGIN SELECT RAISE(ABORT,'broken'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             await g.receive(Incoming(OWNER, 'id', 'hello'))
-        for table in ('channel_events', 'tasks', 'task_inputs'):
+        for table in ('channel_events', 'runs', 'inputs', 'input_queue'):
             self.assertFalse(self.rows('SELECT * FROM ' + table))
 
     async def test_service_delivers_without_manual_poll(self):
@@ -314,7 +314,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             await g.receive(Incoming(OWNER, 'id', 'hello'))
             await self.drain(g)
         self.assertFalse(self.rows('SELECT * FROM turns'))
-        self.assertEqual(self.rows('SELECT status,answer FROM tasks'), [('INTERRUPTED', None)])
+        self.assertEqual(self.rows('SELECT status,answer FROM run_heads_view'), [('INTERRUPTED', None)])
         self.assertTrue((await g.receive(Incoming(OWNER, 'id', 'hello'))).duplicate)
         self.assertEqual(len(self.calls), 1)
 
@@ -341,7 +341,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         g.recover()
         g.recover()
         self.assertTrue((await g.receive(item)).duplicate)
-        self.assertEqual(self.rows('SELECT status FROM tasks'), [('INTERRUPTED',)])
+        self.assertEqual(self.rows('SELECT status FROM run_heads_view'), [('INTERRUPTED',)])
         self.assertTrue(await g.deliver(OWNER))
         self.assertIn('中断', g.adapter.sent[0][1].text)
         self.assertEqual(len(self.calls), 1)
@@ -362,12 +362,12 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         await g.receive(Incoming(OWNER, 'b', 'second'))
         release.set()
         await self.drain(g)
-        self.assertEqual(self.rows('SELECT count(*) FROM tasks'), [(1,)])
+        self.assertEqual(self.rows('SELECT count(*) FROM run_heads_view'), [(1,)])
         self.assertEqual(self.rows('SELECT q FROM turns'), [('first\n\nsecond',)])
         self.assertEqual(self.rows('SELECT count(*) FROM deliveries'), [(1,)])
 
     async def test_local_retry_is_scoped_and_reset_discards_pending_replies(self):
-        m = TaskManager(self.agent, lambda *_: False)
+        m = RunManager(self.agent, lambda *_: False)
         self.addAsyncCleanup(m.close)
         key = m.key(CLI)
         m.submit(key, 'one')
@@ -403,17 +403,17 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         event = await g.receive(Incoming(OWNER, 'old', 'new'))
         await self.drain(g)
         self.assertNotEqual(event.input_id, 'old')
-        self.assertEqual(self.rows('SELECT text FROM task_inputs ORDER BY rowid'), [('hello',), ('new',)])
+        self.assertEqual(self.rows('SELECT text FROM inputs ORDER BY rowid'), [('hello',), ('new',)])
 
     async def test_direct_manager_reopens_only_unstarted_messages(self):
-        m = TaskManager(self.agent, lambda *_: None, {'feishu': Channel('steer', 60, 60)})
+        m = RunManager(self.agent, lambda *_: None, {'feishu': Channel('steer', 60, 60)})
         key = m.key(OWNER)
         a = m.submit(key, 'first', message_id='A')
         self.assertEqual(a, m.submit(key, 'second', message_id='A'))
         await m.close()
         with self.db:
             self.db.execute('UPDATE input_queue SET updated=0')
-        other = TaskManager(self.agent, lambda *_: None)
+        other = RunManager(self.agent, lambda *_: None)
         self.addAsyncCleanup(other.close)
         other.startup(key)
         await other.active[key].worker

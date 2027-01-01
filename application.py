@@ -8,7 +8,7 @@ from agent import Agent, CLI
 from extensions import Extensions
 from extraction import Extractor
 from memory import MemoryStore
-from budget import ContextBudget, Limits
+from budget import DEFAULT_CONTEXT, DEFAULT_LIMITS, ContextBudget, Limits
 from command_tool import command_tool
 from context_builder import ContextBuilder
 from embeddings import LocalEmbeddings
@@ -34,8 +34,8 @@ class ModelProfile:
 
 @dataclass(frozen=True)
 class RuntimeConfig:
-    limits: Limits = Limits()
-    context: ContextBudget = ContextBudget()
+    limits: Limits = DEFAULT_LIMITS
+    context: ContextBudget = DEFAULT_CONTEXT
     timeouts: Timeouts = Timeouts()
     profile: ModelProfile = ModelProfile()
     summary_model: str | None = None
@@ -125,9 +125,9 @@ def make_agent(
     sessions,
     workspace,
     model=chat,
-    limits=Limits(),
+    limits=DEFAULT_LIMITS,
     trace=print,
-    context=ContextBudget(),
+    context=DEFAULT_CONTEXT,
     *,
     config_dir=None,
     providers=(),

@@ -13,7 +13,7 @@ from agent import MessageSource, SessionManager
 from application import make_agent
 from channel_io import Reply
 from gateway import Gateway
-from tasks import Channel
+from run_manager import Channel
 from workspace import Workspace
 
 APP = 'cli_example'

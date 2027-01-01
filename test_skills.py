@@ -10,7 +10,7 @@ from agent import AgentRequest, CLI, MessageSource, SessionManager
 from assistant import Workspace, make_agent
 from budget import ContextBudget
 from skills import BUILTIN, DESCRIPTION, GUIDE, SkillLibrary
-from tasks import TaskManager
+from run_manager import RunManager
 
 
 def answer():
@@ -73,7 +73,7 @@ class Skills(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_selection_preview_and_rebuild(self):
         agent = self.agent()
-        manager = TaskManager(agent, lambda *_: None)
+        manager = RunManager(agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         key = manager.key(CLI)
         library = agent.builder.skills
@@ -98,7 +98,7 @@ class Skills(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('load_skill', self.sent[-1][1])
             self.assertNotIn(DESCRIPTION, str(self.sent[-1]))
             self.assertIn('工具失败', self.sent[-1][0][-1]['content'])
-        m = TaskManager(self.agent(), lambda *_: None)
+        m = RunManager(self.agent(), lambda *_: None)
         self.addAsyncCleanup(m.close)
         task = m.background(m.key(CLI), 'background').split()[-1]
         await asyncio.wait_for(m.jobs[task].worker, 2)

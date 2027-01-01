@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from agent import CLI, SessionManager
 from assistant import Workspace, make_agent
 from command_tool import plan, OUTPUT_LIMIT, stop_group
-from tasks import TaskManager
+from run_manager import RunManager
 
 
 class Commands(unittest.IsolatedAsyncioTestCase):
@@ -29,7 +29,7 @@ class Commands(unittest.IsolatedAsyncioTestCase):
             config_dir=self.root / 'config',
             allow_effects=['run_command'],
         )
-        self.manager = TaskManager(self.agent, lambda *_: None)
+        self.manager = RunManager(self.agent, lambda *_: None)
         self.addAsyncCleanup(self.manager.close)
         self.key = self.manager.key(CLI)
 
@@ -45,11 +45,7 @@ class Commands(unittest.IsolatedAsyncioTestCase):
         self.manager.submit(self.key, 'run')
         run = self.manager.active[self.key]
 
-        async def pending():
-            while not run.review and not run.worker.done():
-                await asyncio.sleep(0.005)
-
-        await asyncio.wait_for(pending(), 2)
+        await asyncio.wait_for(run.wait_for_review(), 2)
         return run
 
     async def approved(self, command, **params):
@@ -140,7 +136,7 @@ subprocess.run([sys.executable,'child.py'])
         self.manager.control(self.key, '/approve', run.review.code)
 
         async def started():
-            while not (self.root / 'ready').exists():
+            while not await asyncio.to_thread((self.root / 'ready').exists):  # noqa: ASYNC110 - child process marker
                 await asyncio.sleep(0.01)
 
         await asyncio.wait_for(started(), 3)

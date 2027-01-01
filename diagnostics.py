@@ -18,7 +18,7 @@ WAITING_USER PREPARING THINKING EXECUTING_TOOL WAITING_APPROVAL WAITING_AGENTS P
 SUCCEEDED SKIPPED UNKNOWN WAITING APPROVED REJECTED EXPIRED OVERSIZE SUPERSEDED BLOCKED INVALID AUTO DENIED
 UNAVAILABLE STALE TIMEOUT SENDING RETRY ACKED HELD MEASURED ESTIMATED ERROR CHANGED CHECKED SELECTED
 BEFORE AFTER NORMAL EMERGENCY_STOP USER_STOP USER_PAUSE MODEL_ERROR TOOL_ERROR CHILD_ERROR SYSTEM_SHUTDOWN
-MISSING_EVIDENCE PROCESS_CRASH ITERATION_LIMIT TOOL_LIMIT TOKEN_LIMIT TIME_LIMIT CONTEXT_LIMIT LOOP_GUARD POLL_TIMEOUT BUDGET_EXHAUSTED CHILD_TIMEOUT""".split()
+MISSING_EVIDENCE PROCESS_CRASH BUDGET_LIMIT ITERATION_LIMIT TOOL_LIMIT TOKEN_LIMIT TIME_LIMIT CONTEXT_LIMIT LOOP_GUARD POLL_TIMEOUT BUDGET_EXHAUSTED CHILD_TIMEOUT""".split()
 )
 TOOLS = set(
     """read_file search_text find_files create_file edit_file restore_file recall_history recall_tool_result
@@ -27,7 +27,8 @@ manage_reminder list_reminders""".split()
 )
 PURPOSES = {'main', 'branch', 'summary', 'extract', 'consolidate', 'final'}
 KINDS = {
-    'task',
+    'task',  # historical rows
+    'input',
     'phase',
     'run',
     'child',
@@ -82,9 +83,6 @@ def observe(db, *, retire=False, events_changed=None):
     def emit(*values):
         try:
             db.execute(insert, values)
-            if values[1] == 'run' and values[0] != values[4]:
-                # Keep v1 subscribers informed without maintaining a second lifecycle.
-                db.execute(insert, (values[0], 'task', *values[2:]))
             # Wake readers only. They read committed rows after this synchronous
             # transaction returns to the event loop, even if it rolls back.
             if events_changed:
@@ -100,6 +98,9 @@ def observe(db, *, retire=False, events_changed=None):
     def watch(table, kind, root, state, *, column=None, component='NULL', **fields):
         action = 'INSERT' if not column else 'UPDATE OF ' + column
         condition = '' if not column else f'WHEN NEW.{column} IS NOT OLD.{column}'
+        if table == 'input_queue':
+            # Answer admission and withdrawal already publish the affected Run.
+            condition = (condition + ' AND ' if condition else 'WHEN ') + "NEW.mode!='answer'"
         if table == 'runs':
             predicate = 'NEW.parent_run_id IS NOT NULL' if kind == 'child' else 'NEW.parent_run_id IS NULL'
             condition = (condition + ' AND ' if condition else 'WHEN ') + predicate
@@ -123,8 +124,18 @@ def observe(db, *, retire=False, events_changed=None):
             SELECT penguin_event({args}); END""")
 
     if not retire:
-        watch('input_queue', 'task', 'NEW.id', 'NEW.status')
-        watch('input_queue', 'task', 'NEW.id', 'NEW.status', column='status')
+        watch('input_queue', 'input', 'NEW.id', 'NEW.status')
+        watch('input_queue', 'input', 'NEW.id', 'NEW.status', column='status')
+        # These changes affect the public head without rewriting the historical Run.
+        for table, field, condition in (
+            ('run_checkpoints', 'revoked', 'NEW.revoked=1 AND OLD.revoked=0 AND NEW.consumed_by IS NULL'),
+            ('run_questions', 'answer', 'OLD.answer IS NULL AND NEW.answer IS NOT NULL'),
+        ):
+            db.execute(f"""CREATE TEMP TRIGGER event_{table}_{field} AFTER UPDATE OF {field} ON main.{table}
+                WHEN {condition} BEGIN
+                SELECT penguin_event(id,'run',status,NULL,run_id,NULL,NULL,NULL,NULL,NULL,NULL)
+                FROM run_heads_view WHERE run_id=NEW.run_id;
+                END""")
     names = ','.join(repr(x) for x in sorted(TOOLS))
     tool = f"CASE WHEN NEW.name IN ({names}) THEN NEW.name ELSE 'external' END"
     for update in (False, True):
@@ -258,11 +269,11 @@ def snapshot(manager, key, task):
             )
             if component:
                 event['component'] = component if component in TOOLS | PURPOSES else 'external'
-            for field, value in zip(IDS, rest):
+            for field, value in zip(IDS, rest[:-2], strict=True):
                 if value:
                     mapping = aliases[field]
                     event[field] = mapping.setdefault(value, len(mapping) + 1)
-            for field, value in zip(('amount', 'elapsed_ms'), rest[-2:]):
+            for field, value in zip(('amount', 'elapsed_ms'), rest[-2:], strict=True):
                 if type(value) is int:
                     event[field] = value
             events.append(event)
@@ -296,6 +307,8 @@ def timing(events):
         if kind == 'model':
             elapsed['模型累计'] = elapsed.get('模型累计', 0) + e.get('elapsed_ms', 0)
             continue
+        if kind in ('run', 'input'):
+            kind = 'task'  # one wait interval across input admission and Run start
         if kind not in ('approval', 'delivery', 'task', 'branch'):
             continue
         key = (kind, e.get('op_id'), e.get('delivery_id'), e.get('branch_id'))

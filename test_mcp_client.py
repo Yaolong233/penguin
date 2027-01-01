@@ -11,7 +11,7 @@ from unittest.mock import patch
 from agent import CLI, SessionManager
 from assistant import Workspace, make_agent
 from mcp_client import connect, configuration, MODERN, LEGACY
-from tasks import TaskManager
+from run_manager import RunManager
 
 
 # Run as a separate process to exercise actual JSON-RPC framing, cancellation and cleanup.
@@ -126,7 +126,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             extra_tools=self.server.tools,
             allow_effects=['mcp_local__math_sum'],
         )
-        self.m = TaskManager(agent, lambda *_: None)
+        self.m = RunManager(agent, lambda *_: None)
         self.key = self.m.key(CLI)
         self.addAsyncCleanup(self.m.close)
         self.registry = agent.loop.execute
@@ -136,11 +136,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.m.submit(self.key, 'test')
         run = self.m.active[self.key]
 
-        async def wait():
-            while not run.review and not run.worker.done():
-                await asyncio.sleep(0.005)
-
-        await asyncio.wait_for(wait(), 2)
+        await asyncio.wait_for(run.wait_for_review(), 2)
         return run
 
     async def approve(self):
@@ -200,7 +196,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
 
     async def wait_event(self, event):
         async def wait():
-            while event not in self.events.read_text():
+            while event not in await asyncio.to_thread(self.events.read_text):  # noqa: ASYNC110 - external server log
                 await asyncio.sleep(0.01)
 
         await asyncio.wait_for(wait(), 2)

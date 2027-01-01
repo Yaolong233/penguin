@@ -38,7 +38,7 @@ def get(db, owner, uid):
                      (*owner, uid)).fetchone()
     if row is None:
         return None
-    values = dict(zip(RunRecord.__dataclass_fields__, row))
+    values = dict(zip(RunRecord.__dataclass_fields__, row, strict=True))
     values['incomplete'] = bool(values['incomplete'])
     return RunRecord(**values)
 

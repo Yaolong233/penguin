@@ -525,7 +525,7 @@ class MemoryStore:
         now = time.time()
         return [e for e in self.entries() if not e.expires or e.expires > now]
 
-    async def search(self, question, limit, trace, timeout=3):
+    async def search(self, question, limit, trace, timeout=3):  # noqa: ASYNC109 - Public search API bounds optional embedding lookup.
         if limit <= 0:
             return []
         items = self.active()
@@ -617,9 +617,9 @@ class MemoryView:
         self.changed = False
         self.matched = set()
 
-    async def attach(self, store, question, limit, trace, timeout):
+    async def attach(self, store, question, limit, trace, seconds):
         self.store = store
-        hits = await store.search(question, min(MAX_TOKENS, limit), trace, timeout)
+        hits = await store.search(question, min(MAX_TOKENS, limit), trace, seconds)
         self.selected = [h.item for h in hits]
         self.matched = {h.item.id for h in hits if h.direct}
 

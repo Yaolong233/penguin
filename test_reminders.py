@@ -10,7 +10,7 @@ import unittest
 from agent import CLI, SessionManager
 from application import RuntimeConfig, build_agent
 from reminders import ReminderCommands, Reminders
-from tasks import TaskManager
+from run_manager import RunManager
 from test_delegation import calls, answer
 from workspace import Workspace
 
@@ -184,15 +184,14 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
 
         config = RuntimeConfig(reminders=True, skills=False, memory=False)
         agent = build_agent(self.sessions, self.ws, config, [], lambda _: None, model_factory=lambda _: model)
-        manager = TaskManager(agent, lambda *_: None)
+        manager = RunManager(agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         key = manager.key(CLI)
         manager.submit(key, '提醒我投递')
         run = manager.active[key]
 
         async def approve():
-            while not run.review and not run.worker.done():
-                await asyncio.sleep(0.001)
+            await run.wait_for_review()
             self.assertIsNotNone(run.review)
             self.assertIn('Asia/Shanghai', run.review.preview)
             self.assertNotIn('投递', self.store.status())

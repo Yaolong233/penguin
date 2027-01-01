@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 import unittest
+from unittest.mock import AsyncMock
 
 from embeddings import LocalEmbeddings
 from memory import MemoryStore
@@ -108,11 +109,10 @@ class Hybrid(unittest.IsolatedAsyncioTestCase):
     async def test_malformed_unavailable_timeout_and_cancellation(self):
         mid = self.save('事实 路线=乘地铁')
 
-        async def malformed(texts):
-            return [dict(index=0, embedding=[1, 2]), dict(index=1, embedding=bad)]
-
-        self.encoder.request = malformed
-        for bad in ([0, 0], [1, 2, 3], [True, 1], [float('nan'), 2], ['abc', 2]):
+        for vector in ([0, 0], [1, 2, 3], [True, 1], [float('nan'), 2], ['abc', 2]):
+            self.encoder.request = AsyncMock(return_value=[
+                dict(index=0, embedding=[1, 2]), dict(index=1, embedding=vector)
+            ])
             self.assertEqual((await self.search('路线'))[0].item.id, mid)
             self.assertFalse(self.indexed())
 

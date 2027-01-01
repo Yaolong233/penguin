@@ -6,7 +6,7 @@ import unittest
 
 from agent import AgentRequest, CLI, MessageSource, SessionManager
 from assistant import Workspace, make_agent
-from budget import ContextBudget, Limits
+from budget import DEFAULT_LIMITS, ContextBudget, Limits
 from compaction import FIELDS, load_checkpoint, validate
 
 
@@ -47,7 +47,7 @@ class Compression(unittest.IsolatedAsyncioTestCase):
         self.requests.append(messages.copy())
         return reply('done')
 
-    def agent(self, summary=None, model=None, limits=Limits()):
+    def agent(self, summary=None, model=None, limits=DEFAULT_LIMITS):
         return make_agent(self.store, self.ws, model or self.respond, limits=limits, trace=lambda _: None,
                           context=ContextBudget(28000), config_dir=self.root/'empty',
                           summary_model=summary or self.summarize)

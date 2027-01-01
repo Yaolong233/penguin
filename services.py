@@ -31,11 +31,15 @@ class TaskState:
 
 @dataclass(frozen=True)
 class PendingApproval:
-    task_id: str
     run_id: str
     code: str
     preview: str
     remaining_seconds: float
+
+
+@dataclass(frozen=True)
+class LegacyApproval(PendingApproval):
+    task_id: str
 
 
 @dataclass(frozen=True)
@@ -59,18 +63,23 @@ class RunState:
 class Snapshot:
     session: str
     cursor: int
-    tasks: tuple[TaskState, ...]
     approval: PendingApproval | None
     pending_deliveries: tuple[str, ...] = ()
     foreground: RunState | None = None
     runs: tuple[RunState, ...] = ()
     pending_inputs: tuple[str, ...] = ()
+    next_offset: int | None = None
+
+
+@dataclass(frozen=True)
+class LegacySnapshot(Snapshot):
+    tasks: tuple[TaskState, ...] = ()
 
 
 @dataclass(frozen=True)
 class PublicEvent:
     seq: int
-    task_id: str
+    timeline_id: str
     kind: str
     state: str
     component: str | None
@@ -94,7 +103,7 @@ class LocalService:
         self._online = online
 
     def recover(self):
-        from runtime import recover
+        from recovery import recover
         recover(self._manager.db, self._sessions.scope(LOCAL_USER))
 
     def acknowledge(self, session, delivery_id):
@@ -130,8 +139,12 @@ class LocalService:
         self._require_online()
         return self._manager.submit_local(self._key(session), text, mode, request_id)
 
-    def submit_input(self, session, text, request_id, mode='interrupt'):
-        admission = self.submit(session, text, mode=mode, request_id=request_id)
+    def submit_input(self, session, text, request_id, mode='interrupt', *, expected_run_id=None):
+        self._require_online()
+        if mode == 'steer' and not expected_run_id:
+            raise ValueError('定向追加需要指定 expected_run_id')
+        admission = self._manager.submit_local(self._key(session), text, mode, request_id,
+                                               expected_run_id=expected_run_id)
         uid, run = self.input_binding(session, request_id)
         return dict(input_id=uid, action=admission.action, run_id=run)
 
@@ -144,35 +157,49 @@ class LocalService:
     def withdraw_batch(self, session, task_id):
         runtime = self._manager.session_runtime(self._key(session))
         with transaction(self._manager.db, immediate=True):
-            if not runtime.withdraw(task_id):
+            runtime.check_owner()
+            if not task_id or not runtime.withdraw(task_id):
                 raise SnapshotRequired('输入已被领取或撤回')
 
-    def withdraw_input(self, session, input_id):
-        key = self._key(session)
-        db = self._manager.db
-        with transaction(db, immediate=True):
-            row = db.execute("""SELECT batch_id FROM inputs WHERE id=? AND scope=? AND session=?
-                                AND run_id IS NULL""", (input_id, *self._manager.owner(key))).fetchone()
-            if not row or not self._manager.session_runtime(key).withdraw(row[0]):
+    def withdraw_input(self, session, input_id, *, whole_batch=False):
+        runtime = self._manager.session_runtime(self._key(session))
+        with transaction(runtime.db, immediate=True):
+            runtime.check_owner()
+            row = runtime.db.execute("""SELECT i.batch_id, EXISTS(
+                    SELECT 1 FROM inputs other WHERE other.batch_id=i.batch_id AND other.id!=i.id
+                    AND other.run_id IS NULL AND other.mode IS NOT NULL)
+                FROM inputs i JOIN input_queue q ON q.id=i.batch_id
+                WHERE i.id=? AND i.scope=? AND i.session=? AND i.run_id IS NULL
+                AND i.mode IS NOT NULL AND q.status='PENDING'""",
+                (input_id, *runtime.owner)).fetchone()
+            if row and row[1] and whole_batch is not True:
+                raise ValueError('合并输入只能整批撤回')
+            if not row or not runtime.withdraw(row[0]):
                 raise ValueError('输入已被领取或撤回')
         return True
 
-    def _runs(self, key, uid=None, *, foreground=False):
+    def _runs(self, key, uid=None, *, foreground=False, limit=100, offset=0):
         manager = self._manager
-        sql = """SELECT r.id,r.mode,coalesce(h.status,r.status),
-            r.phase,coalesce(h.reason,r.reason),r.parent_run_id,r.branch_id,r.resumed_from,r.retry_of,
-            r.calls,r.tokens,r.incomplete
-            FROM runs r LEFT JOIN run_heads_view h ON h.run_id=r.id
-            WHERE r.scope=? AND r.session=? AND r.archived=0"""
+        # Page first. Otherwise SQLite materializes every historical head for both lookups.
+        sql = """WITH page AS (
+            SELECT id,mode,status,phase,reason,parent_run_id,branch_id,resumed_from,retry_of,
+                   calls,tokens,incomplete,execution_seq,status IN ('RUNNING','PAUSING','CANCELLING') AS live
+            FROM runs r WHERE r.scope=? AND r.session=? AND r.archived=0"""
         args = manager.owner(key)
         if uid is not None:
             sql += ' AND r.id=?'
             args += (uid,)
         if foreground:
             sql += " AND r.mode='foreground' AND r.parent_run_id IS NULL"
-        sql += """ ORDER BY r.status IN ('RUNNING','PAUSING','CANCELLING') DESC,
-                   r.execution_seq DESC LIMIT ?"""
-        for row in manager.db.execute(sql, (*args, 1 if foreground else 100)):
+        sql += """ ORDER BY live DESC,execution_seq DESC LIMIT ? OFFSET ?),
+            heads AS MATERIALIZED (
+                SELECT run_id,status,reason FROM run_heads_view WHERE run_id IN (SELECT id FROM page)
+            )
+            SELECT r.id,r.mode,coalesce(h.status,r.status),r.phase,
+                   CASE WHEN h.run_id IS NULL THEN r.reason ELSE h.reason END,
+                   r.parent_run_id,r.branch_id,r.resumed_from,r.retry_of,r.calls,r.tokens,r.incomplete
+            FROM page r LEFT JOIN heads h ON h.run_id=r.id ORDER BY r.live DESC,r.execution_seq DESC"""
+        for row in manager.db.execute(sql, (*args, 1 if foreground else limit, offset)):
             worker = manager.jobs.get(row[0]) if row[1] == 'background' else manager.active.get(key)
             owned = worker is not None and worker.id == (row[5] or row[0])
             safe = [v if v in STATES else None for v in row[3:5]]
@@ -249,51 +276,63 @@ class LocalService:
             raise ValueError('本会话没有该任务')
         return state
 
-    def pending_approval(self, session):
+    def pending_approval(self, session, *, legacy=False):
         run = self._manager.active.get(self._key(session))
         review = run.review if run and not run.requested else None
         if review and not review.response.done():
             remaining = review.deadline - time.monotonic()
             if remaining > 0:
-                return PendingApproval(run.timeline_id, run.id, review.code, review.preview, remaining)
+                args = (run.id, review.code, review.preview, remaining)
+                return LegacyApproval(*args, run.timeline_id) if legacy else PendingApproval(*args)
         return None
 
     def decide(self, session, run_id, code, allow):
         run = self._manager.active.get(self._key(session))
-        if not run or run.id != run_id:
-            raise ValueError('审批对应的执行已失效')
-        self.resolve_approval(session, run.timeline_id, run_id, code, allow=allow)
-
-    def resolve_approval(self, session, task_id, run_id, code, *, allow):
-        run = self._manager.active.get(self._key(session))
-        if (type(allow) is not bool or not run or run.requested or not run.review
-                or run.timeline_id != task_id or run.id != run_id):
+        if type(allow) is not bool or not run or run.id != run_id or run.requested or not run.review:
             raise ValueError('无效的审批请求')
         run.review.resolve(code, 'APPROVED' if allow else 'REJECTED')
 
-    def _cursor(self):
+    def resolve_approval(self, session, task_id, run_id, code, *, allow):
+        run = self._manager.active.get(self._key(session))
+        if not run or run.timeline_id != task_id:
+            raise ValueError('无效的审批请求')
+        self.decide(session, run_id, code, allow)
+
+    def event_cursor(self):
         # sqlite_sequence survives pruning even when no events remain.
         row = self._manager.db.execute("SELECT seq FROM sqlite_sequence WHERE name='run_events'").fetchone()
         return row[0] if row else 0
 
-    def snapshot(self, session):
+    def legacy_event_boundary(self):
+        return self._manager.db.execute('SELECT seq FROM v1_event_boundary').fetchone()[0]
+
+    def snapshot(self, session, *, offset=0, legacy=False):
         key = self._key(session)
+        owner = self._manager.owner(key)
+        size = 100
+        limit = -1 if legacy else size + 1
         with transaction(self._manager.db):
-            pending = self._manager.outbox.outstanding(self._manager.owner(key))
+            pending = self._manager.outbox.outstanding(owner, limit=limit, offset=offset, newest=not legacy)
             inputs = self._manager.db.execute("""SELECT i.id FROM inputs i
                 JOIN input_queue q ON q.id=i.batch_id WHERE q.scope=? AND q.session=?
-                AND q.status='PENDING' ORDER BY i.rowid""", self._manager.owner(key))
-            return Snapshot(session, self._cursor(), tuple(self._states(key)),
-                            self.pending_approval(session), tuple(row[0] for row in pending),
-                            next(self._runs(key, foreground=True), None), tuple(self._runs(key)),
-                            tuple(row[0] for row in inputs))
+                AND q.status='PENDING' AND i.run_id IS NULL AND i.mode IS NOT NULL
+                ORDER BY i.rowid LIMIT ? OFFSET ?""", (*owner, limit, offset)).fetchall()
+            runs = tuple(self._runs(key, limit=size if legacy else limit, offset=offset))
+            foreground = next(self._runs(key, foreground=True), None)
+            common = (session, self.event_cursor(), self.pending_approval(session, legacy=legacy))
+            if legacy:
+                return LegacySnapshot(*common, tuple(row[0] for row in pending), foreground, runs,
+                                      tuple(row[0] for row in inputs), tasks=tuple(self._states(key)))
+            more = max(len(inputs), len(pending), len(runs)) > size
+            return Snapshot(*common, tuple(row[0] for row in pending[:size]), foreground, runs[:size],
+                            tuple(row[0] for row in inputs[:size]), offset + size if more else None)
 
-    def events_after(self, session, cursor):
+    def events_after(self, session, cursor, *, legacy=False):
         """Read one bounded page. Return its next cursor even if all events were filtered."""
         key = self._key(session)
         db = self._manager.db
         with transaction(db):
-            high = self._cursor()
+            high = self.event_cursor()
             first = db.execute('SELECT min(seq) FROM run_events').fetchone()[0]
             floor = first - 1 if first is not None else high
             if type(cursor) is not int or not floor <= cursor <= high:
@@ -302,15 +341,20 @@ class LocalService:
                 SELECT e.seq,e.root,e.kind,e.state,e.component,e.run_id,e.op_id,
                        e.branch_id,e.delivery_id,e.amount
                 FROM run_events e LEFT JOIN runs r ON r.id=e.run_id
-                LEFT JOIN session_items t ON e.run_id IS NULL AND t.id=e.root
                 WHERE e.seq>? AND (
                     (r.scope=? AND r.session=? AND r.archived=0 AND r.timeline_id=e.root)
-                    OR (e.run_id IS NULL AND t.scope=? AND t.session=? AND t.kind IN ('foreground','background')))
+                    OR (e.run_id IS NULL AND EXISTS (
+                        SELECT 1 FROM session_items t WHERE t.id=e.root AND t.scope=? AND t.session=?
+                        AND t.kind IN ('foreground','background'))))
                 ORDER BY e.seq LIMIT 256
             """, (cursor, *self._manager.owner(key), *self._manager.owner(key)))
             page = rows.fetchall()
             events = []
             for seq, task, kind, state, component, run, op, branch, delivery, amount in page:
+                if kind == 'task' and not legacy:
+                    if run is not None:
+                        continue  # pre-upgrade mirror
+                    kind = 'input'
                 if kind not in KINDS:
                     continue
                 if component and component not in TOOLS | PURPOSES:
@@ -320,12 +364,12 @@ class LocalService:
                                           amount if type(amount) is int else None))
             return (page[-1][0] if len(page) == 256 else high), tuple(events)
 
-    async def watch(self, session, cursor):
+    async def watch(self, session, cursor, *, legacy=False):
         """Local writes wake subscribers. Periodic catch-up covers other connections."""
         while not self._manager.closing:
             changed = self._sessions.event_signal()
-            cursor, events = self.events_after(session, cursor)
-            if events:
+            cursor, events = self.events_after(session, cursor, legacy=legacy)
+            if events or cursor < self.event_cursor():
                 for event in events:
                     yield event
                 continue

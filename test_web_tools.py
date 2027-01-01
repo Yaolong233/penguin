@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from agent import CLI, SessionManager
 from assistant import make_agent, Workspace
-from tasks import TaskManager
+from run_manager import RunManager
 from web_tools import PAGE, PublicResolver, WebError, page, public_url, read_body, results
 
 try:
@@ -104,7 +104,7 @@ class WebIntegration(unittest.IsolatedAsyncioTestCase):
             trace=lambda _: None,
             allow_effects=['web_search', 'web_fetch'],
         )
-        self.m = TaskManager(self.agent, lambda *_: None)
+        self.m = RunManager(self.agent, lambda *_: None)
         self.addAsyncCleanup(self.m.close)
         self.key = self.m.key(CLI)
 
@@ -120,11 +120,7 @@ class WebIntegration(unittest.IsolatedAsyncioTestCase):
         self.m.submit(self.key, 'research')
         run = self.m.active[self.key]
 
-        async def pending():
-            while not run.review and not run.worker.done():
-                await asyncio.sleep(0.002)
-
-        await asyncio.wait_for(pending(), 2)
+        await asyncio.wait_for(run.wait_for_review(), 2)
         return run
 
     def test_url_and_results(self):

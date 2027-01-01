@@ -7,7 +7,7 @@ from unittest.mock import patch
 from agent import AgentRequest, CLI, SessionManager
 from assistant import Workspace, make_agent
 from loop_guard import ToolPolicy
-from tasks import TaskManager
+from run_manager import RunManager
 from tool_registry import Tool, ToolResult, ToolRegistry, load_plugins
 
 
@@ -52,12 +52,12 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         agent = self.agent(
             ('response', '{"n":0}'), ('response', '{"n":1}'), ('response', '{"n":2}'), extra_tools=[tool]
         )
-        manager = TaskManager(agent, lambda *_: None)
+        manager = RunManager(agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         key = manager.key(CLI)
         manager.submit(key, 'test')
         await manager.active[key].worker
-        rows = manager.db.execute('SELECT state,result FROM task_ops ORDER BY rowid').fetchall()
+        rows = manager.db.execute('SELECT state,result FROM operations ORDER BY rowid').fetchall()
         self.assertEqual(
             rows,
             [
@@ -69,7 +69,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.results(), [text for _, text in rows])
 
     async def test_real_plugin_and_strict_parameters(self):
-        path = Path(__file__).resolve().with_name('date_tools.py')
+        path = Path(__file__).with_name('date_tools.py')
         agent = self.agent(
             *[
                 ('shift_date', v)
@@ -116,7 +116,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
             await agent.process(AgentRequest('前台', CLI))
             self.assertEqual('send' in self.requests[-1][1], bool(allow))
             self.assertEqual(self.calls, [])  # No interactive approval channel.
-        manager = TaskManager(agent, lambda *_: None)
+        manager = RunManager(agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         key = manager.key(CLI)
         task = manager.background(key, '后台').split()[-1]
@@ -132,7 +132,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
 
         tool = Tool('send', 'test', send, {}, policy=ToolPolicy(side_effect=True, safe_retry=True))
         agent = self.agent(('send', '{}'), ('send', '{}'), extra_tools=[tool], allow_effects=['send'])
-        manager = TaskManager(agent, lambda *_: None)
+        manager = RunManager(agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         key = manager.key(CLI)
         manager.submit(key, 'send')
@@ -193,7 +193,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         tool = Tool('send', 'mock', send, {'text': 'string'}, ('text',))
         agent = self.agent(*[('send', v) for v in args], extra_tools=[tool], allow_effects=['send'])
         self.events = []
-        manager = TaskManager(agent, lambda _, text: self.events.append(text))
+        manager = RunManager(agent, lambda _, text: self.events.append(text))
         self.addAsyncCleanup(manager.close)
         key = manager.key(CLI)
         manager.submit(key, 'test')
@@ -291,7 +291,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
     async def test_sensitive_read_requires_approval(self):
         (self.root / 'a.md').write_text('abc')
         agent = self.agent(('read_file', '{"path":"a.md"}'), require_approval=['read_file'])
-        m = TaskManager(agent, lambda *_: None)
+        m = RunManager(agent, lambda *_: None)
         self.addAsyncCleanup(m.close)
         key = m.key(CLI)
         m.submit(key, 'read')

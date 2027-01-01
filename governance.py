@@ -6,6 +6,7 @@ import diagnostics
 from contextlib import closing
 from contextvars import ContextVar
 from datetime import datetime
+import json
 import math
 import time
 from uuid import uuid4
@@ -89,6 +90,23 @@ def sync_run(db, run):
         db.execute('UPDATE runs SET tokens=?,calls=? WHERE id=?', (tokens, calls, run))
 
 
+def reconcile_budget(run):
+    """Rebuild an incomplete live budget from this attempt only, including unsettled requests."""
+    if not run or not run.budget or not run.budget.usage.incomplete:
+        return
+    rows = run.db.execute("""SELECT r.id,r.status,r.limits_json,coalesce(sum(h.tokens),0)
+        FROM runs r LEFT JOIN budget_holds h ON h.run_id=? AND h.actor_run_id=r.id
+        WHERE r.id=? OR r.parent_run_id=? GROUP BY r.id""", (run.id, run.id, run.id))
+    # Running branches already occupy their entire slice. Replace it with ledger
+    # charges only after completion, never add the two together.
+    total = 0
+    for actor, status, limits, tokens in rows:
+        if actor != run.id and status == 'RUNNING':
+            tokens = json.loads(limits).get('tokens') or 0
+        total += tokens
+    run.budget.usage.total = total
+
+
 def reserve(db, purpose, amount, model=None):
     uid = uuid4().hex
     root, epoch = ROOT.get() or (uid, None)
@@ -97,11 +115,19 @@ def reserve(db, purpose, amount, model=None):
         require_active(db, epoch)
         owner = None
         if actor:
-            row = db.execute('SELECT coalesce(parent_run_id,id) FROM runs WHERE id=? AND archived=0',
-                             (actor,)).fetchone()
+            row = db.execute("""SELECT owner.id,owner.limits_json FROM runs r
+                JOIN runs owner ON owner.id=coalesce(r.parent_run_id,r.id)
+                WHERE r.id=? AND r.archived=0 AND owner.archived=0""", (actor,)).fetchone()
             if not row or row[0] != root:
                 raise ValueError('模型请求与预算归属不一致')
             owner = root
+            # limits_json is the remaining allowance at claim time, not the full chain ceiling.
+            cap = json.loads(row[1] or '{}').get('tokens')
+            if cap is not None:
+                spent, = db.execute('SELECT coalesce(sum(tokens),0) FROM budget_holds WHERE run_id=?',
+                                    (owner,)).fetchone()
+                if spent + amount > cap:
+                    raise ValueError('本次执行 Token 额度不足，未发送模型请求')
         _, _, limit, zone = policy(db)
         date = day(zone)
         if limit and sum(usage(db, date)[1:]) + amount > limit:
@@ -129,11 +155,16 @@ def settle(db, uid, choice, estimated, elapsed=None):
         if changed:
             owner, state = db.execute('SELECT run_id,state FROM budget_holds WHERE id=?', (uid,)).fetchone()
             sync_run(db, owner)
+            # Late settlement may arrive after the child has closed its local budget.
+            db.execute("""UPDATE runs SET tokens=(SELECT sum(tokens) FROM budget_holds
+                    WHERE run_id=? AND actor_run_id=runs.id)
+                WHERE id=(SELECT actor_run_id FROM budget_holds WHERE id=?)
+                AND parent_run_id=? AND status!='RUNNING'""", (owner, uid, owner))
             diagnostics.model(db, uid, state, cost.total, elapsed)
         return changed
 
 
-async def generate(loop, purpose, model, messages, *, tools, max_tokens, timeout, estimate=None):
+async def generate(loop, purpose, model, messages, *, tools, max_tokens, timeout, estimate=None):  # noqa: ASYNC109 - Forward the provider deadline unchanged.
     from functools import partial
     from loop import invoke
     from provider import chat, configuration

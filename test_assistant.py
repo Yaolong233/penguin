@@ -11,7 +11,7 @@ from unittest.mock import patch
 import assistant as app
 
 
-def run_loop(question, history, workspace, model, trace=lambda _: None, limits=app.Limits()):
+def run_loop(question, history, workspace, model, trace=lambda _: None, limits=app.DEFAULT_LIMITS):
     context = [dict(role='system', content=app.SYSTEM), *history,
                dict(role='user', content=question)]
     loop = app.AgentLoop(model, workspace.call, app.TOOLS, limits, trace)

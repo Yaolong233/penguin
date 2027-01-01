@@ -123,7 +123,7 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         for _ in range(3):
             self.assertEqual((await self.read())['error']['code'], -32700)
         await self.call('session.list', fault=-32002)
-        await self.call('initialize', protocol_version=2, fault=-32001)
+        await self.call('initialize', protocol_version=3, fault=-32001)
         await self.call('initialize', protocol_version=1)
         await self.call('manager.control', fault=-32601)
         await self.call('task.submit', session='main', text='x', request_id='q', source='cli', fault=-32602)
@@ -190,8 +190,8 @@ class AppServer(unittest.IsolatedAsyncioTestCase):
         await self.exited()
         db = sqlite3.connect(self.db)
         self.addCleanup(db.close)
-        self.assertEqual(db.execute('SELECT count(*) FROM task_inputs').fetchone(), (2,))
-        self.assertEqual(db.execute('SELECT status,reason FROM tasks').fetchone(),
+        self.assertEqual(db.execute('SELECT count(*) FROM inputs').fetchone(), (2,))
+        self.assertEqual(db.execute('SELECT status,reason FROM run_heads_view').fetchone(),
                          ('INTERRUPTED', 'SYSTEM_SHUTDOWN'))
 
     async def test_lost_response_and_crash_recovery(self):

@@ -9,7 +9,7 @@ import unittest
 from agent import CLI, SessionManager
 from assistant import Workspace, make_agent
 from file_tools import backups, search
-from tasks import TaskManager
+from run_manager import RunManager
 
 
 class FileTests(unittest.IsolatedAsyncioTestCase):
@@ -31,7 +31,7 @@ class FileTests(unittest.IsolatedAsyncioTestCase):
             config_dir=self.root / 'config',
             allow_effects=['create_file', 'edit_file', 'restore_file'],
         )
-        self.m = TaskManager(self.agent, lambda k, msg: self.logs.append(msg))
+        self.m = RunManager(self.agent, lambda k, msg: self.logs.append(msg))
         self.addAsyncCleanup(self.m.close)
         self.key = self.m.key(CLI)
 
@@ -48,8 +48,7 @@ class FileTests(unittest.IsolatedAsyncioTestCase):
         run = self.m.active[self.key]
 
         async def finish():
-            while not run.worker.done() and not run.review:
-                await asyncio.sleep(0.001)
+            await run.wait_for_review()
             if approve is None:
                 self.assertIsNone(run.review)
             else:

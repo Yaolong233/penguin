@@ -5,12 +5,11 @@ from contextlib import closing
 from dataclasses import replace
 import json
 import os
-from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
 from channel_io import check_delivery
-from storage import transaction
+from storage import DEFAULT_DATABASE, transaction
 from agent import MessageSource, SessionManager
 from application import build_agent
 from gateway import Gateway
@@ -22,7 +21,7 @@ class Offline(Exception):
     """Temporary failure. Do not log URLs, response bodies or credentials."""
 
 
-async def request(http, url, body=None, *, headers=None, params=None, timeout=15):
+async def request(http, url, body=None, *, headers=None, params=None, timeout=15):  # noqa: ASYNC109 - Pass per-request timeouts to aiohttp.
     import aiohttp
     async with http.request(
         'GET' if body is None else 'POST',
@@ -143,7 +142,7 @@ async def run(options, config):
             ):
                 raise ValueError('请先配置模型名称与密钥')
             ws = Workspace(options.workspace)
-            sessions = SessionManager(Path(__file__).resolve().with_name('.sessions.sqlite3'), ws)
+            sessions = SessionManager(DEFAULT_DATABASE, ws)
             with closing(sessions.db):
                 adapter = cls(http, json.loads(saved), sessions)
                 adapter.attachments = getattr(options, 'attachments', False)

@@ -178,7 +178,7 @@ def configuration(model=None):
     return model, key, base, url, aiohttp
 
 
-async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), model=None):
+async def chat(messages, *, tools, timeout, max_tokens, settings=Timeouts(), model=None):  # noqa: ASYNC109 - Provider API accepts a per-call deadline.
     model, key, base, url, aiohttp = configuration(model)
     headers = {'Authorization': 'Bearer ' + key} if key else {}
     body = dict(model=model, messages=messages, max_tokens=max_tokens,

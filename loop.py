@@ -7,7 +7,7 @@ import inspect
 import math
 from typing import Protocol, runtime_checkable
 
-from budget import ContextBudget, ExecutionBudget, Limits, estimate_tokens
+from budget import DEFAULT_CONTEXT, DEFAULT_LIMITS, ExecutionBudget, estimate_tokens
 from loop_guard import LoopGuard, DEFAULT
 from provider import validate_choice
 from run_journal import HISTORY
@@ -37,8 +37,8 @@ class Result:
 
 async def invoke(callback, /, *args, **kwargs):
     """Await async providers directly. Only blocking adapters need a worker."""
-    if inspect.iscoroutinefunction(callback) or inspect.iscoroutinefunction(
-        getattr(callback, '__call__', None)
+    if inspect.iscoroutinefunction(callback) or (
+        callable(callback) and inspect.iscoroutinefunction(callback.__call__)
     ):
         return await callback(*args, **kwargs)
 
@@ -66,9 +66,9 @@ class AgentLoop:
         model,
         execute,
         tools,
-        limits=Limits(),
+        limits=DEFAULT_LIMITS,
         trace=print,
-        context=ContextBudget(),
+        context=DEFAULT_CONTEXT,
         summary_model=None,
         policies=None,
     ):
@@ -96,22 +96,27 @@ class AgentLoop:
             self.trace(warning)
             messages = [*messages, dict(role='user', content=warning)]
         if recall is not None:
-            suffix = messages[len(recall.context.messages) :]
-            messages = recall.project(messages, tools, self.context.window, budget.input_scale, self.trace)
-            if not final and recall.compactor:
-                if run:
-                    run.at('COMPACTING')
-                messages = await recall.compactor.prepare(self, recall.context, messages, suffix, budget)
-                if reason := budget.reason(before_model=True):
-                    raise CapacityExceeded(reason)
-            if recall.context.memory.refresh():
-                messages = recall.context.render() + suffix
+            messages = await self._project_context(messages, tools, budget, final, recall, run)
         if run and run.team:
             messages = run.team.annotate(messages)
         if run and self.workflow and run.key == run.context_key:
             from workflow import annotate
             messages = annotate(run, messages)
         return messages, tools
+
+    async def _project_context(self, messages, tools, budget, final, recall, run):
+        suffix = messages[len(recall.context.messages) :]
+        messages = recall.project(messages, tools, self.context.window, budget.input_scale, self.trace)
+        if not final and recall.compactor:
+            if run:
+                run.at('COMPACTING')
+            messages = await recall.compactor.prepare(self, recall.context, messages, suffix, budget)
+            governance.reconcile_budget(run)
+            if reason := budget.reason(before_model=True):
+                raise CapacityExceeded(reason)
+        if recall.context.memory.refresh():
+            messages = recall.context.render() + suffix
+        return messages
 
     def _capacity(self, messages, tools, budget, final):
         body = dict(messages=messages)
@@ -132,6 +137,15 @@ class AgentLoop:
             raise TimeoutError()
         return estimate, adjusted, cap, timeout
 
+    async def _generate(self, run, final, messages, **options):
+        if run and run.team:
+            request = invoke(run.team.generate, messages, **options)
+        else:
+            request = governance.generate(self, 'final' if final else 'main', self.model, messages, **options)
+        if run and run.shared:
+            request = guarded(run, request)
+        return await run.generate(request) if run else await request
+
     async def request(self, messages, budget, final=False, recall=None, run=None):
         messages, tools = await self._prepare(messages, budget, final, recall, run)
         if run:
@@ -150,21 +164,15 @@ class AgentLoop:
         try:
             if run:
                 run.at('FINALIZING' if final else 'THINKING')
-            model = run.team.generate if run and run.team else self.model
-            if run and run.team:
-                request = invoke(model, messages, tools=tools, timeout=timeout, max_tokens=cap)
-            else:
-                request = governance.generate(self, 'final' if final else 'main', model, messages,
-                                              tools=tools, timeout=timeout, max_tokens=cap, estimate=adjusted)
-            if run and run.shared:
-                request = guarded(run, request)
-            choice = await run.generate(request) if run else await request
+            choice = await self._generate(run, final, messages, tools=tools, timeout=timeout,
+                                          max_tokens=cap, estimate=adjusted)
             if run:
                 run.check()
                 if choice is None:
                     return None
         except (Exception, asyncio.CancelledError):
             budget.usage.incomplete = True
+            governance.reconcile_budget(run)
             raise
         incoming = budget.usage.record(choice, adjusted)
         if incoming:
@@ -247,77 +255,89 @@ class AgentLoop:
             raise CapacityExceeded('时间')
         return choice
 
+    @staticmethod
+    async def _attachments(run):
+        if not run or not run.attachments:
+            return [], None
+        from attachments import PLACEHOLDER
+        from workflow import ask_user
+        errors = [f"附件 {i}：{item['失败']}" for i, item in enumerate(run.attachments, 1) if '失败' in item]
+        if len(errors) == len(run.attachments):
+            return errors, Result('\n'.join(errors), 'partial')
+        if all(part == PLACEHOLDER for part in run.inputs().split('\n\n')):
+            await ask_user('已收到附件，你希望我怎样处理？')
+            return errors, Result(run.prompt, 'waiting_user')
+        return errors, None
+
+    @staticmethod
+    async def _sync_inputs(run, messages, budget):
+        governance.reconcile_budget(run)
+        run.inject(messages)
+        if run.team:
+            run.team.advance()
+            if not run.team.defer or budget.reason(before_model=True):
+                await run.team.collect()
+            run.team.defer = False
+
+    def _answer_result(self, choice, messages, run, errors):
+        """Return None when new input, a branch or a verification issue needs another round."""
+        if run and run.waiting:
+            messages.append(dict(role='assistant', content=self.answer(choice)))
+            return None
+        if run and run.team and run.team.pending():
+            return None
+        if run and (self.workflow or run.db.execute(
+            HISTORY + 'SELECT 1 FROM plans WHERE run_id IN history', (run.id,)
+        ).fetchone()):
+            from workflow import verify
+            issue = verify(run)
+            if issue:
+                retry, detail = issue
+                if not retry:
+                    return Result('任务未完成。' + detail, 'partial')
+                messages.append(dict(role='user', content=detail))
+                return None
+        answer = self.answer(choice)
+        if errors:
+            return Result('\n'.join(errors) + '\n以下仅基于已读取的材料。\n' + answer, 'partial')
+        return Result(answer)
+
+    async def _step(self, batch, errors):
+        run = batch.run
+        if run:
+            await self._sync_inputs(run, batch.messages, batch.budget)
+            if run.waiting:
+                return None
+        reason = batch.budget.reason(before_model=True)
+        if reason:
+            raise CapacityExceeded(reason)
+        try:
+            choice = await self._next_choice(batch.messages, batch.budget, batch.recall, run, batch.guard)
+        except ShareChanged:
+            run.shared = {}
+            return None
+        if run and choice is None:
+            return None
+        msg = validate_choice(choice)['message']
+        if not msg.get('tool_calls'):
+            return self._answer_result(choice, batch.messages, run, errors)
+        if run and run.shared:
+            raise ValueError('共享回答不可调用工具')
+        return await batch.apply_tools(msg)
+
     async def _run(self, messages, budget, recall, raw, run):
-        if run and run.attachments:
-            from attachments import PLACEHOLDER
-            from workflow import ask_user
-            errors = [f"附件 {i}：{item['失败']}" for i, item in enumerate(run.attachments, 1) if '失败' in item]
-            if len(errors) == len(run.attachments):
-                return Result('\n'.join(errors), 'partial')
-            if all(part == PLACEHOLDER for part in run.inputs().split('\n\n')):
-                await ask_user('已收到附件，你希望我怎样处理？')
-                return Result(run.prompt, 'waiting_user')
+        errors, result = await self._attachments(run)
+        if result is not None:
+            return result
         batch = ToolBatch(self, self._guard(run), messages, raw, budget, recall, run)
         while True:
-            if run:
-                run.inject(messages)
-                if run.team:
-                    run.team.advance()
-                    if not run.team.defer or budget.reason(before_model=True):
-                        await run.team.collect()
-                    run.team.defer = False
-                    if run.waiting:
-                        continue
-            reason = budget.reason(before_model=True)
-            if reason:
-                break
             try:
-                choice = await self._next_choice(messages, budget, recall, run, batch.guard)
-            except ShareChanged:
-                # Retry without any shared context or tools under the original budget.
-                run.shared = {}
-                continue
+                result = await self._step(batch, errors)
             except CapacityExceeded as exc:
                 reason = str(exc)
                 break
-            if run and choice is None:
-                continue
-            # Injected model callables may not use the built-in HTTP transport.
-            msg = validate_choice(choice)['message']
-            calls = msg.get('tool_calls') or []
-            if calls and run and run.shared:
-                raise ValueError('共享回答不可调用工具')
-            if not calls:
-                if run and run.waiting:
-                    messages.append(dict(role='assistant', content=self.answer(choice)))
-                    continue
-                if run and run.team and run.team.pending():
-                    continue
-                if run and (self.workflow or run.db.execute(
-                    HISTORY + 'SELECT 1 FROM plans WHERE run_id IN history', (run.id,)
-                ).fetchone()):
-                    from workflow import verify
-                    issue = verify(run)
-                    if issue:
-                        retry, detail = issue
-                        if not retry:
-                            return Result('任务未完成。' + detail, 'partial')
-                        messages.append(dict(role='user', content=detail))
-                        continue
-                answer = self.answer(choice)
-                if run and run.attachments and errors:
-                    return Result('\n'.join(errors) + '\n以下仅基于已读取的材料。\n' + answer, 'partial')
-                return Result(answer)
-            reason = await batch.execute(msg)
-            if run and run.question:
-                if run.team:
-                    await run.team.collect()
-                if not run.waiting:
-                    return Result(run.prompt, 'waiting_user')
-                run.question = None
-                continue
-            if reason:
-                break
+            if result is not None:
+                return result
         if run and run.team and run.team.pending():
             await run.team.collect()
         return await self.finish(messages, budget, reason, batch.failures, recall, run)
@@ -348,6 +368,18 @@ class ToolBatch:
     recall: object
     run: object
     failures: int = 0
+
+    async def apply_tools(self, msg):
+        reason = await self.execute(msg)
+        if self.run and self.run.question:
+            if self.run.team:
+                await self.run.team.collect()
+            if not self.run.waiting:
+                return Result(self.run.prompt, 'waiting_user')
+            self.run.question = None
+        elif reason:
+            raise CapacityExceeded(reason)
+        return None
 
     async def execute(self, msg):
         calls = msg['tool_calls']
@@ -381,7 +413,7 @@ class ToolBatch:
             self.run.save_guard()
         return '循环保护' if stalled else None
 
-    async def _read_pair(self, calls, ops):
+    def _parallel_reads(self, calls):
         # Only the built-in reader can opt in. Never cross an approval or a write.
         if not self.run or self.run.waiting or self.run.question or self.budget.reason():
             return False
@@ -399,6 +431,12 @@ class ToolBatch:
             return False
         limit = self.budget.limits.tools
         if limit is not None and self.budget.tools + 2 > limit:
+            return False
+        return tool
+
+    async def _read_pair(self, calls, ops):
+        tool = self._parallel_reads(calls)
+        if not tool:
             return False
         args = [c['function']['arguments'] for c in calls]
         try:

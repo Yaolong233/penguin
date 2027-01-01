@@ -8,7 +8,7 @@ from agent import CLI, SessionManager
 from application import make_agent
 from attachments import attach, extract, local, collect, cleanup
 from gateway import Incoming, Gateway
-from tasks import TaskManager, Channel
+from run_manager import RunManager, Channel
 from test_gateway import FakeAdapter, OWNER, OTHER
 from test_delegation import answer
 from workspace import Workspace
@@ -66,7 +66,7 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         await self.g.receive(Incoming(OWNER, 'one', '', attachments=('attachment',)))
         await self.finish()
         self.model.assert_not_awaited()
-        code = self.db.execute('SELECT code FROM task_questions').fetchone()[0]
+        code = self.db.execute('SELECT code FROM run_questions').fetchone()[0]
         await self.g.receive(Incoming(OWNER, 'two', '答 ' + code + ' 总结'))
         await self.finish()
         self.assertIn('secret sample', str(self.model.await_args))
@@ -84,14 +84,14 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
     async def test_expired(self):
         await self.g.receive(Incoming(OWNER, 'one', '', attachments=('a',)))
         await self.finish()
-        code = self.db.execute('SELECT code FROM task_questions').fetchone()[0]
+        code = self.db.execute('SELECT code FROM run_questions').fetchone()[0]
         with self.db:
             self.db.execute('UPDATE attachment_evidence SET expires=0')
         cleanup(self.db)
         await self.g.receive(Incoming(OWNER, 'two', '答 ' + code + ' 总结'))
         await self.finish()
         self.model.assert_not_awaited()
-        self.assertIn('过期', self.db.execute('SELECT answer FROM tasks').fetchone()[0])
+        self.assertIn('过期', self.db.execute('SELECT answer FROM run_heads_view').fetchone()[0])
 
     async def test_download_failure(self):
         self.adapter.fetch_media.side_effect = ValueError('do-not-store-secret')
@@ -99,10 +99,10 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         await self.finish()
         self.model.assert_not_awaited()
         self.assertNotIn('do-not-store-secret', ''.join(self.db.iterdump()))
-        self.assertIn('重', self.db.execute('SELECT answer FROM tasks').fetchone()[0])
+        self.assertIn('重', self.db.execute('SELECT answer FROM run_heads_view').fetchone()[0])
 
     async def test_cli(self):
-        m = TaskManager(self.agent, lambda *_: None)
+        m = RunManager(self.agent, lambda *_: None)
         self.addAsyncCleanup(m.close)
         key = m.key(CLI)
         (self.root / 'a b.md').write_text('first')

@@ -189,7 +189,8 @@ async def scenario(case, metrics):
             synthetic_tokens=tokens,
             incomplete=bool(incomplete),
             branches=len(branches),
-            task_status=status,
+            run_status=status,
+            task_status=status,  # historical report format
         )
         metrics['trace'] = [
             f'{k}.{s}' for k, s in db.execute('SELECT kind,state FROM run_events ORDER BY seq DESC LIMIT 16')

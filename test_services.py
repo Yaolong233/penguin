@@ -9,7 +9,8 @@ from agent import CLI, SessionManager
 from application import make_agent
 from services import LocalService, SnapshotRequired
 from storage import transaction
-from tasks import SubmissionConflict, TaskManager
+from session_runtime import SubmissionConflict
+from run_manager import RunManager
 from workspace import Workspace
 
 
@@ -30,7 +31,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(sessions.db.close)
         agent = make_agent(sessions, ws, self.model, config_dir=self.root, trace=lambda _: None,
                            require_approval=['read_file'])
-        manager = TaskManager(agent, lambda *_: True, **options)
+        manager = RunManager(agent, lambda *_: True, **options)
         self.addAsyncCleanup(manager.close)
         return manager, LocalService(manager, online=True)
 
@@ -56,7 +57,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             LocalService(self.manager, online=False).submit('main', 'no')
         with self.assertRaises(PermissionError):
             self.open(remote=True)
-        self.assertFalse(s.snapshot('main').tasks)
+        self.assertFalse(s.snapshot('main').runs)
 
     async def test_controls_target_one_task_and_keep_cli_compatible(self):
         s = self.service
@@ -92,7 +93,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             peer.submit('main', 'conflict')
         s.create_session('other')
         self.assertFalse(s.events_after('other', 0)[1])
-        self.assertFalse(s.snapshot('other').tasks)
+        self.assertFalse(s.snapshot('other').runs)
         with self.assertRaises(ValueError):
             s.task('other', task)
         with self.assertRaises(ValueError):
@@ -120,13 +121,13 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
                            BEGIN SELECT RAISE(ABORT, 'reject'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             self.service.start_background('main', 'work')
-        for table in ('inputs', 'runs', 'tasks', 'background_runs'):
+        for table in ('inputs', 'runs', 'input_queue', 'background_runs'):
             self.assertIsNone(self.db.execute(f'SELECT 1 FROM {table}').fetchone())
         self.assertFalse(self.manager.jobs)
 
     async def test_background_task_from_cli(self):
         self.manager.control(self.key, '/bg', 'work')
-        job, = self.service.snapshot('main').tasks
+        job, = self.service.snapshot('main', legacy=True).tasks
         self.assertEqual(job.kind, 'background')
         record = run_store.get(self.db, self.manager.owner(self.key), job.run_id)
         self.assertEqual(record.mode, 'background')
@@ -150,7 +151,9 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
 
         review = await asyncio.wait_for(pending(), 1)
         self.assertIn('a.md', review.preview)
-        self.assertEqual(review.task_id, task)
+        self.assertEqual(review.run_id, run.id)
+        self.assertFalse(hasattr(review, 'task_id'))
+        self.assertEqual(s.pending_approval('main', legacy=True).task_id, task)
         for uid, code, allow in [('wrong', review.code, True), (run.id, 'wrong', True),
                                  (run.id, review.code, 'false')]:
             with self.assertRaises(ValueError):
@@ -169,7 +172,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, repr(events))
         self.manager.reset(self.key)
         self.assertFalse(s.events_after('main', cursor)[1])
-        self.assertFalse(s.snapshot('main').tasks)
+        self.assertFalse(s.snapshot('main').runs)
 
     async def test_rollback_paging_and_pruning(self):
         s = self.service
@@ -228,7 +231,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             self.db.execute('UPDATE governance SET stopped=1')
         with self.assertRaises(ValueError):
             s.submit('main', 'test')
-        self.assertFalse(s.snapshot('main').tasks)
+        self.assertFalse(s.snapshot('main').runs)
 
     async def test_submission_receipt_rolls_back_with_claim_and_steer(self):
         s = self.service
@@ -236,7 +239,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             BEGIN SELECT RAISE(ABORT,'test failure'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             s.submit('main', 'work', request_id='first')
-        self.assertFalse(s.snapshot('main').tasks)
+        self.assertFalse(s.snapshot('main').runs)
         self.assertFalse(self.manager.active)
         self.assertFalse(self.db.execute('SELECT 1 FROM runs').fetchone())
         self.manager.submit(self.key, 'cli')
@@ -256,14 +259,15 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             peer.submit(**params, mode='queue')
         queued = s.submit('main', 'next', mode='queue', request_id='next')
         self.assertEqual(peer.submit('main', 'next', mode='queue', request_id='next'), queued)
-        self.assertEqual(len(s.snapshot('main').tasks), 2)
+        self.assertEqual(len(s.snapshot('main').runs), 1)
+        self.assertEqual(len(s.snapshot('main').pending_inputs), 1)
         self.release.set()
         while self.manager.active:
             await asyncio.wait_for(self.manager.active[self.key].worker, 2)
         self.manager.reset(self.key)
         with self.assertRaises(SubmissionConflict):
             s.submit(**params)
-        self.assertFalse(s.snapshot('main').tasks)
+        self.assertFalse(s.snapshot('main').runs)
 
     async def test_queue_claim_and_replay_commit_one_turn_per_input(self):
         s = self.service
@@ -334,7 +338,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(record.ended)
             self.assertIsNone(record.pid)
             self.assertEqual((record.elapsed, record.calls, record.tokens, record.result_key),
-                             self.db.execute('SELECT elapsed,calls,tokens,result_key FROM task_runs WHERE id=?',
+                             self.db.execute('SELECT elapsed,calls,tokens,result_key FROM runs WHERE id=?',
                                              (record.id,)).fetchone())
 
     async def test_withdraw_and_replay_queued_input_without_execution(self):
@@ -344,14 +348,14 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         cursor = s.snapshot('main').cursor
         params = dict(session='main', text='later', mode='queue', request_id='q')
         queued = s.submit(**params)
-        self.assertEqual(self.db.execute('SELECT count(*) FROM tasks').fetchone()[0], 1)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM run_heads_view').fetchone()[0], 1)
         self.assertEqual(self.db.execute('SELECT count(*) FROM runs').fetchone()[0], 1)
         self.assertEqual(self.db.execute('SELECT mode,run_id FROM inputs WHERE batch_id=?',
                                          (queued.task_id,)).fetchone(), ('queue', None))
         self.assertEqual(s.cancel('main', queued.task_id).status, 'CANCELLED')
         self.assertEqual(s.submit(**params), queued)
         self.assertEqual([e.state for e in s.events_after('main', cursor)[1]
-                          if e.task_id == queued.task_id], ['PENDING', 'CANCELLED'])
+                          if e.timeline_id == queued.task_id], ['PENDING', 'CANCELLED'])
         self.release.set()
         await asyncio.wait_for(run.worker, 2)
         self.assertFalse(self.manager.active)
@@ -437,7 +441,21 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         s.create_session('elsewhere')
         with self.assertRaises(ValueError):
             s.cancel_run('elsewhere', uid)
+        cursor = s.snapshot('main').cursor
+        with self.assertRaisesRegex(RuntimeError, 'rollback'):
+            with transaction(self.db, immediate=True):
+                self.db.execute('UPDATE run_checkpoints SET revoked=1 WHERE run_id=?', (uid,))
+                raise RuntimeError('rollback')
+        self.assertEqual(s.events_after('main', cursor), (cursor, ()))
         s.cancel_run('main', uid)
+        with self.assertRaises(ValueError):
+            s.cancel_run('main', uid)
+        high, events = s.events_after('main', cursor)
+        self.assertEqual([(e.kind, e.run_id, e.state) for e in events],
+                         [('run', uid, 'CANCELLED')])
+        self.assertEqual(s.snapshot('main').cursor, high)
+        self.assertEqual(s.run('main', uid).status, 'CANCELLED')
+        self.assertFalse(s.events_after('elsewhere', cursor)[1])
         self.assertEqual(self.db.execute('SELECT revoked FROM run_checkpoints').fetchone(), (1,))
         self.assertEqual(self.db.execute('SELECT status FROM runs').fetchone(), ('PAUSED',))
         with self.assertRaises(ValueError):
@@ -539,7 +557,7 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
             run_store.start(self.db, self.manager.owner(self.key), 'solo', started=1,
                             mode='foreground', limits={}, pid=None)
             self.db.execute("UPDATE runs SET phase='PRIVATE',reason='SECRET' WHERE id='solo'")
-        self.assertFalse(s.snapshot('main').tasks)
+        self.assertFalse(s.snapshot('main', legacy=True).tasks)
         self.assertEqual(s.snapshot('main').foreground.run_id, 'solo')
         self.assertNotIn('SECRET', repr(s.run('main', 'solo')))
         events = s.events_after('main', cursor)[1]
@@ -548,7 +566,6 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(s.events_after('other', cursor)[1])
 
     async def test_core_execution_without_legacy_views(self):
-        from run_manager import RunManager
         self.assertIsInstance(self.manager, RunManager)
         with self.db:
             for view in ('tasks', 'task_runs', 'task_inputs', 'task_ops', 'task_questions'):
@@ -570,3 +587,225 @@ class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('COMPLETED', self.manager.control(self.key, '/status', resumed))
         self.manager.reset(self.key)
         self.assertFalse(service.snapshot('main').runs)
+
+    async def test_peer_cannot_withdraw_by_input_or_batch(self):
+        s = self.service
+        s.submit_input('main', 'working', 'a')
+        await self.started.wait()
+        uid = s.submit_input('main', 'later', 'b', 'queue')['input_id']
+        batch = self.manager.session_runtime(self.key).pending()[0][0]
+        _, peer = self.open()
+        for withdraw, target in ((peer.withdraw_input, uid), (peer.withdraw_batch, batch)):
+            with self.assertRaisesRegex(ValueError, '其他终端'):
+                withdraw('main', target)
+        self.assertEqual(s.snapshot('main').pending_inputs, (uid,))
+        self.assertTrue(s.withdraw_input('main', uid))
+        with self.assertRaises(ValueError):
+            s.withdraw_input('main', uid)
+        self.release.set()
+        await self.manager.active[self.key].worker
+        self.assertEqual(self.db.execute('SELECT count(*) FROM runs').fetchone(), (1,))
+
+    async def test_single_withdraw_preserves_group_until_explicit_batch_cancel(self):
+        runtime = self.manager.session_runtime(self.key)
+        with transaction(self.db, immediate=True):
+            batch = runtime.enqueue([('x', 1, 'first'), ('y', 2, 'second')], held=True)
+        s = self.service
+        with self.assertRaisesRegex(ValueError, '整批'):
+            s.withdraw_input('main', 'x')
+        self.assertEqual(s.snapshot('main').pending_inputs, ('x', 'y'))
+        self.assertTrue(s.withdraw_input('main', 'y', whole_batch=True))
+        self.assertFalse(s.snapshot('main').pending_inputs)
+        with transaction(self.db, immediate=True), self.assertRaises(ValueError):
+            runtime.claim(batch)
+
+    async def test_claim_prevents_late_withdraw(self):
+        runtime = self.manager.session_runtime(self.key)
+        with transaction(self.db, immediate=True):
+            runtime.enqueue([('x', 1, 'first')])
+        runtime.advance()
+        run = runtime.active
+        with self.assertRaises(ValueError):
+            self.service.withdraw_input('main', 'x', whole_batch=True)
+        self.assertEqual(run.inputs(), 'first')
+        self.release.set()
+        await run.worker
+
+    async def test_targeted_input_is_never_reassigned_or_queued(self):
+        from app_protocol import Protocol
+        s = self.service
+        client = Protocol(s, None, online=True)
+        client.call('initialize', {'protocol_version': 1})
+        def send(**params):
+            return client.request(dict(jsonrpc='2.0', id=1, method='input.submit',
+                                       params=dict(session='main', text='only A', **params)))
+        a = s.submit_input('main', 'first', 'a')['run_id']
+        run = self.manager.active[self.key]
+        params = dict(request_id='extra', mode='steer', expected_run_id=a)
+        receipt = send(**params)['result']
+        self.assertEqual(receipt['run_id'], a)
+        self.assertEqual(send(**params)['result'], receipt)
+        self.assertEqual(run.waiting, ['only A'])
+        s.pause_run('main', a)
+        self.assertIn('error', send(request_id='late', expected_run_id=a))
+        await run.worker
+        self.assertIn('error', send(request_id='late', expected_run_id=a))
+        b = s.submit_input('main', 'other', 'b')['run_id']
+        for mode in ('interrupt', 'steer', 'queue'):
+            self.assertIn('error', send(mode=mode, request_id='late', expected_run_id=a))
+        self.assertIn('error', send(request_id='missing', mode='steer'))
+        self.assertIn('error', send(request_id='queue', mode='queue', expected_run_id=b))
+        self.assertEqual(send(**dict(params, expected_run_id=b))['error']['code'], -32003)
+        _, peer = self.open()
+        self.assertEqual(peer.submit_input('main', 'only A', **params), receipt)
+        self.assertFalse(self.manager.active[self.key].waiting)
+        self.assertFalse(s.snapshot('main').pending_inputs)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM inputs').fetchone(), (3,))
+        self.assertEqual(send(request_id='late', expected_run_id=b)['result']['run_id'], b)
+        self.release.set()
+        await self.manager.active[self.key].worker
+
+    async def test_redirects_include_unsettled_requests_in_next_output_cap(self):
+        from budget import Limits
+        self.manager.agent.loop.limits = Limits(tokens=12000)
+        s = self.service
+        s.submit_input('main', 'start', 'a')
+        run = self.manager.active[self.key]
+        for i in range(3):
+            await asyncio.wait_for(self.started.wait(), 2)
+            self.started.clear()
+            s.submit_input('main', 'redirect', str(i), expected_run_id=run.id)
+        self.release.set()
+        await asyncio.wait_for(run.worker, 2)
+        amounts = self.db.execute('SELECT state,tokens FROM budget_holds ORDER BY rowid').fetchall()
+        self.assertEqual([state for state, _ in amounts], ['HELD'] * 3)
+        self.assertEqual(sum(tokens for _, tokens in amounts), 12000)
+        self.assertEqual(run.budget.usage.total, 12000)
+        self.assertTrue(run.budget.usage.incomplete)
+        self.assertEqual(s.run('main', run.id).tokens, 12000)
+
+    async def test_resume_deducts_previous_hold_only_once(self):
+        from budget import Limits
+        self.manager.agent.loop.limits = Limits(tokens=15000)
+        uid = await self.paused_run()
+        held = self.service.run('main', uid).tokens
+        self.assertGreater(held, 0)
+        self.started.clear()
+        self.service.resume_run('main', uid)
+        run = self.manager.active[self.key]
+        await asyncio.wait_for(self.started.wait(), 2)
+        self.assertEqual(run.limits.tokens, 15000 - held)
+        self.release.set()
+        await run.worker
+        self.assertEqual(run.budget.usage.total, self.service.run('main', run.id).tokens)
+        self.assertLess(run.budget.usage.total, held)
+
+    async def test_v2_pages_all_lists_without_reading_legacy_tasks(self):
+        from app_protocol import Protocol, encode
+        from dataclasses import asdict
+        from unittest.mock import patch
+        client = Protocol(self.service, None, online=True)
+        hello = client.call('initialize', {'protocol_version': 2})
+        self.assertNotIn('task.get', hello['methods'])
+        with transaction(self.db, immediate=True):
+            runtime = self.manager.session_runtime(self.key)
+            for i in range(101):
+                self.db.execute("""INSERT INTO runs(id,timeline_id,scope,session,mode,status,started)
+                    VALUES(?,?,?,?,'foreground','COMPLETED',1)""", (f'r{i}', f't{i}', *runtime.owner))
+                runtime.enqueue([(f'i{i}', i, 'queued')], held=True)
+                self.db.execute("INSERT INTO deliveries(id,task,scope,session,body) VALUES(?,?,?,?,?)",
+                                (f'r{i}', f't{i}', *runtime.owner, 'private'))
+        with patch.object(self.service, '_states', side_effect=AssertionError('legacy scan')):
+            page = asdict(client.call('runtime.snapshot', {'session': 'main'}))
+            tail = asdict(client.call('runtime.snapshot', {'session': 'main', 'offset': page['next_offset']}))
+        self.assertNotIn('tasks', page)
+        self.assertEqual(page['pending_deliveries'][0], 'r100')
+        self.assertNotIn(b'private', encode(page))
+        self.assertIsNone(tail['next_offset'])
+        self.assertEqual(page['foreground']['run_id'], tail['foreground']['run_id'])
+        self.assertEqual(page['cursor'], tail['cursor'])
+        for name in ('pending_inputs', 'pending_deliveries', 'runs'):
+            self.assertEqual((len(page[name]), len(tail[name])), (100, 1))
+            self.assertTrue(set(map(repr, page[name])).isdisjoint(map(repr, tail[name])))
+        for method, params, code in [('task.get', dict(session='main', task_id='t1'), -32601),
+                                     ('initialize', dict(protocol_version=1), -32001),
+                                     ('runtime.snapshot', dict(session='main', offset=-1), -32602)]:
+            reply = client.request(dict(jsonrpc='2.0', id=1, method=method, params=params))
+            self.assertEqual(reply['error']['code'], code)
+
+    async def test_v1_disconnect_between_run_and_task_replays_only_mirror(self):
+        from app_protocol import Protocol
+        from unittest.mock import patch
+        received = asyncio.Queue()
+        client = Protocol(self.service, received.put, online=True)
+        self.addAsyncCleanup(client.close)
+        client.call('initialize', {'protocol_version': 1})
+        s = self.service
+        uid = await self.paused_run()
+        with patch('app_protocol.MAX_RESULT', 10):
+            reply = client.request(dict(jsonrpc='2.0', id=1, method='runtime.snapshot', params={'session': 'main'}))
+            self.assertEqual(reply['error']['code'], -32007)
+            self.assertFalse(client.legacy.observed)
+        before = client.call('runtime.snapshot', {'session': 'main'}).cursor
+        s.cancel_run('main', uid)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM run_events WHERE kind='task'").fetchone(), (0,))
+        after = client.call('runtime.snapshot', {'session': 'main'}).cursor
+        self.assertEqual(after, before + 2)
+        for cursor, expected in ((before, 'run'), (before + 1, 'task')):
+            sub = client.call('events.subscribe', dict(session='main', cursor=cursor))
+            event = (await asyncio.wait_for(received.get(), 2))['params']['event']
+            self.assertEqual((event['kind'], event['state'], event['seq']), (expected, 'CANCELLED', cursor + 1))
+            self.assertEqual(event['run_id'], uid)
+            client.call('events.unsubscribe', sub)
+            while not received.empty():
+                received.get_nowait()
+
+    async def test_v1_boundary_preserves_old_event_ids_across_upgrade_and_pruning(self):
+        from app_protocol import Protocol
+        s = self.service
+        uid = await self.paused_run()
+        with self.db:
+            self.db.execute("""INSERT INTO run_events(root,kind,state,run_id)
+                SELECT timeline_id,'task','PAUSED',id FROM runs WHERE id=?""", (uid,))
+            self.db.execute('UPDATE v1_event_boundary SET seq=(SELECT max(seq) FROM run_events)')
+        last = s.event_cursor()
+        client = Protocol(s, None, online=True)
+        client.call('initialize', {'protocol_version': 1})
+        self.assertEqual(client.call('runtime.snapshot', {'session': 'main'}).cursor, last)
+        self.assertEqual(s.events_after('main', last-1), (last, ()))
+        old = s.events_after('main', last-1, legacy=True)[1][0]
+        self.assertEqual([e['seq'] for e in client.legacy.project(old, last-1)], [last])
+        with self.db:
+            self.db.execute('DELETE FROM run_events')
+        s.cancel_run('main', uid)
+        self.assertEqual(client.call('runtime.snapshot', {'session': 'main'}).cursor, last+2)
+        self.assertEqual(s.snapshot('main').cursor, last+1)
+
+    async def test_cancelled_review_waiter_leaves_worker_and_approval_intact(self):
+        (self.root / 'a.md').write_text('sample')
+        uid = self.service.submit_input('main', 'read', 'approval')['run_id']
+        run = self.manager.active[self.key]
+        await asyncio.wait_for(self.started.wait(), 2)
+        watcher = asyncio.create_task(run.wait_for_review())
+        await asyncio.sleep(0)
+        watcher.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await watcher
+        self.assertFalse(run.worker.done())
+        self.release.set()
+        await asyncio.wait_for(run.wait_for_review(), 2)
+        self.service.decide('main', uid, run.review.code, True)
+        await asyncio.wait_for(run.worker, 2)
+        self.assertFalse(run.review_ready.is_set())
+        self.assertEqual(self.service.run('main', uid).status, 'COMPLETED')
+
+    async def test_protocol_session_switch_uses_session_parameter_in_both_versions(self):
+        from app_protocol import Protocol
+        self.service.create_session('other')
+        for version in (1, 2):
+            client = Protocol(self.service, None, online=True)
+            client.call('initialize', dict(protocol_version=version))
+            for name in ('main', 'other'):
+                reply = client.request(dict(jsonrpc='2.0', id=1, method='session.switch', params=dict(session=name)))
+                self.assertEqual(reply['result'], name)
+                self.assertEqual(self.service.current_session(), name)

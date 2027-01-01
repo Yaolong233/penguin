@@ -12,7 +12,7 @@ from application import make_agent
 from gateway import Gateway, Incoming
 from reminders import Reminders
 from sharing import Sharing
-from tasks import Channel, TaskManager
+from run_manager import Channel, RunManager
 from test_delegation import answer
 from test_gateway import FakeAdapter
 from test_reminders import utc
@@ -35,7 +35,7 @@ class PersonalAssistant(unittest.IsolatedAsyncioTestCase):
             stack.callback(sessions.db.close)
             agent = make_agent(sessions, self.ws, self.model, workflow=True, skills_enabled=False,
                                trace=lambda _: None)
-            manager = TaskManager(agent, lambda *_: None)
+            manager = RunManager(agent, lambda *_: None)
             stack.push_async_callback(manager.close)
             self.local = Sharing(manager)
             self.key = manager.key(CLI)
@@ -64,7 +64,7 @@ class PersonalAssistant(unittest.IsolatedAsyncioTestCase):
             with patch('attachments.native', AsyncMock(return_value='第1页 文本层：private-job-detail')):
                 await self.send(WX, 'upload', '', ('ref',))
             self.model.assert_not_awaited()
-            code = db.execute('SELECT code FROM task_questions').fetchone()[0]
+            code = db.execute('SELECT code FROM run_questions').fetchone()[0]
             self.assertTrue(await self.chats[WX].deliver(WX))
             change = self.scheduler.prepare('create', '', 'once', '2030-01-07T09:00', 'UTC', '投递简历')
             await change.commit()

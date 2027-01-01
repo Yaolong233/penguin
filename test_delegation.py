@@ -10,7 +10,7 @@ from unittest.mock import patch
 from agent import CLI, SessionManager
 from application import make_agent, build_agent, RuntimeConfig
 from budget import Limits
-from tasks import TaskManager
+from run_manager import RunManager
 from tool_registry import load_plugins
 from workspace import Workspace
 
@@ -72,7 +72,7 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
             trace=lambda _: None,
             **opts,
         )
-        self.m = TaskManager(self.agent, lambda *_: None)
+        self.m = RunManager(self.agent, lambda *_: None)
         self.addAsyncCleanup(self.m.close)
         self.key = self.m.key(CLI)
 
@@ -127,11 +127,11 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
             FROM runs c JOIN delegations d ON d.id=c.branch_id AND d.parent=c.parent_run_id
             JOIN runs p ON p.id=c.parent_run_id WHERE c.status='COMPLETED'
             AND p.scope=c.scope AND p.session=c.session AND p.parent_run_id IS NULL""").fetchone(), (3, 3, 6))
-        self.assertEqual(self.db.execute("SELECT count(*) FROM task_runs").fetchone(), (1,))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM runs WHERE parent_run_id IS NULL").fetchone(), (1,))
         self.assertEqual(self.db.execute(
             "SELECT count(DISTINCT branch_id),count(*) FROM run_events WHERE kind='model' AND component='branch' AND state='MEASURED'"
         ).fetchone(), (3, 6))
-        task = self.db.execute('SELECT id FROM tasks').fetchone()[0]
+        task = self.db.execute('SELECT id FROM run_heads_view').fetchone()[0]
         self.assertIn('并行分支峰值 2', self.m.control(self.key, '/trace', task + ' --timing'))
         content = self.parents[-1][0][-1]['content']
         self.assertLess(content.index('document-a'), content.index('document-b'))
@@ -139,7 +139,7 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             all(names == {'read_file'} and 'parent only' not in str(m) for m, names in self.children)
         )
-        self.assertEqual(self.db.execute('SELECT calls,tokens,tools FROM task_runs').fetchone(), (8, 120, 6))
+        self.assertEqual(self.db.execute('SELECT calls,tokens,tools FROM runs WHERE parent_run_id IS NULL').fetchone(), (8, 120, 6))
         self.assertEqual(self.db.execute(
             "SELECT count(DISTINCT root),sum(tokens),sum(purpose='branch') FROM budget_holds"
         ).fetchone(), (1, 120, 6))
@@ -224,7 +224,7 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
 
         async def wait_for_first():
             while ('COMPLETED',) not in self.rows():
-                await asyncio.sleep(0.005)
+                await self.sessions.event_signal().wait()
 
         await asyncio.wait_for(wait_for_first(), 2)
         self.m.control(self.key, '/pause', '')
@@ -332,7 +332,7 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
 
     async def test_crash_recovery(self):
         # Simulate process death with a real committed report and an unfinished sibling.
-        from runtime import recover
+        from recovery import recover
 
         self.open()
         self.entries = self.entries[:2]
@@ -346,7 +346,7 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.execute('SELECT status FROM runs WHERE parent_run_id IS NOT NULL ORDER BY rowid')
                          .fetchall(), [('COMPLETED',), ('INTERRUPTED',)])
         plain = make_agent(self.sessions, self.ws, self.model, trace=lambda _: None)
-        manager = TaskManager(plain, lambda *_: None)
+        manager = RunManager(plain, lambda *_: None)
         with self.assertRaisesRegex(ValueError, 'multi-agent'):
             manager.resume(self.key, '')
         await manager.close()
@@ -369,7 +369,7 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.entries = []
         await self.start()
         baseline = make_agent(self.sessions, self.ws, self.model, trace=lambda _: None)
-        m = TaskManager(baseline, lambda *_: None)
+        m = RunManager(baseline, lambda *_: None)
         self.addAsyncCleanup(m.close)
         key = m.key(CLI)
         m.submit(key, 'simple')
@@ -401,7 +401,7 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.open()
         self.entries = []
         peer = MessageSource('qq', 'me', 'me', account='bot')
-        manager = TaskManager(
+        manager = RunManager(
             self.agent, lambda *_: None, remote=True, grants={peer: frozenset({'spawn_agent', 'read_file'})}
         )
         self.addAsyncCleanup(manager.close)
@@ -416,7 +416,7 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         await self.start()
         self.assertEqual(self.rows(), [('COMPLETED',)])
         self.assertEqual(
-            self.db.execute("SELECT count(*) FROM task_ops WHERE state='SUCCEEDED'").fetchone(), (3,)
+            self.db.execute("SELECT count(*) FROM operations WHERE state='SUCCEEDED'").fetchone(), (3,)
         )
         self.assertEqual(self.db.execute('SELECT calls FROM delegations').fetchone(), (2,))
 
@@ -453,4 +453,18 @@ class Delegation(unittest.IsolatedAsyncioTestCase):
         self.open(limits=Limits(tokens=50000))
         await self.start()
         self.assertEqual(self.rows(), [('COMPLETED',)] * 3)
-        self.assertEqual(self.db.execute('SELECT tokens FROM task_runs').fetchone(), (120,))
+        self.assertEqual(self.db.execute('SELECT tokens FROM runs WHERE parent_run_id IS NULL').fetchone(), (120,))
+
+    async def test_failed_branch_charges_its_hold_not_the_whole_slice(self):
+        self.open(limits=Limits(tokens=50000))
+        self.branch_failure = True
+        self.m.submit(self.key, 'check')
+        run = self.m.active[self.key]
+        await self.drain()
+        cost, held = self.db.execute("SELECT sum(tokens),sum(state='HELD') FROM budget_holds").fetchone()
+        self.assertEqual(held, 1)
+        self.assertEqual(run.budget.usage.total, cost)
+        self.assertEqual(self.db.execute('SELECT tokens FROM runs WHERE id=?', (run.id,)).fetchone(), (cost,))
+        for actual, recorded in self.db.execute('''SELECT r.tokens,sum(h.tokens) FROM runs r
+                JOIN budget_holds h ON h.actor_run_id=r.id WHERE r.parent_run_id=? GROUP BY r.id''', (run.id,)):
+            self.assertEqual(actual, recorded)

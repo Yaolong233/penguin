@@ -48,11 +48,11 @@ class LocalEmbeddings:
                         raise ValueError
                 return json.loads(raw)['data']
 
-    async def scores(self, store, question, items, timeout, trace):
-        if not items or not question.strip() or timeout <= 0:
+    async def scores(self, store, question, items, seconds, trace):
+        if not items or not question.strip() or seconds <= 0:
             return {}
         try:
-            return await asyncio.wait_for(self._scores(store, question, items, trace), min(timeout, TIMEOUT))
+            return await asyncio.wait_for(self._scores(store, question, items, trace), min(seconds, TIMEOUT))
         except Exception:
             # Do not echo request text or errors from an untrusted provider.
             trace('本机向量检索不可用，已使用本地文字匹配。')
@@ -107,7 +107,7 @@ class LocalEmbeddings:
             trace(f'向量索引已覆盖 {len(cached)}/{len(items)} 条，其余仍参与文字匹配。')
         scores = {}
         for mid, vector in cached.items():
-            score = min(1.0, math.fsum(a * b for a, b in zip(query, vector)))
+            score = min(1.0, math.fsum(a * b for a, b in zip(query, vector, strict=True)))
             if score >= self.threshold:
                 scores[mid] = score
         return dict(sorted(scores.items(), key=lambda p: p[1], reverse=True)[:4])

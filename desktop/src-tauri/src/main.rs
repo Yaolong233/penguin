@@ -106,8 +106,8 @@ impl Server {
             next: 0,
             disconnected,
         };
-        let version = server.call("initialize", json!({"protocol_version":1}))?;
-        if version["protocol_version"] != 1
+        let version = server.call("initialize", json!({"protocol_version":2}))?;
+        if version["protocol_version"] != 2
             || !version["methods"].as_array().is_some_and(|methods| {
                 ["input.submit", "run.pause", "run.resume", "run.cancel", "run.decide"]
                     .iter()

@@ -152,8 +152,7 @@ class Lab:
         self.manager.submit(self.key, question)
         run = self.manager.active[self.key]
         if review:
-            while not run.review and not run.worker.done():
-                await asyncio.sleep(0.001)
+            await run.wait_for_review()
             check(run.review is not None, 'missing_review')
             code = run.review.code
             if review == 'conflict':
@@ -197,7 +196,8 @@ class Lab:
             synthetic_tokens=tokens,
             incomplete=bool(incomplete),
             branches=self.one('SELECT count(*) FROM delegations'),
-            task_status=status[0] if status else 'NO_TASK',
+            run_status=status[0] if status else 'NO_RUN',
+            task_status=status[0] if status else 'NO_TASK',  # historical report format
         )
         self.row['trace'] = [
             f'{k}.{s}'
@@ -219,7 +219,7 @@ class Lab:
                 'budget',
             )
             if self.case not in ('F04', 'P01', 'P03'):
-                check(self.row['task_status'] == 'COMPLETED', 'commit')
+                check(self.row['run_status'] == 'COMPLETED', 'commit')
 
 
 async def documents(lab):
@@ -491,7 +491,7 @@ async def recovery(lab):
         check(lab.one('SELECT count(*) FROM turns') == 1 and len(lab.requests) == 2, 'manual_resume')
     elif lab.case == 'F03':
         await lab.ask('选版本', action('ask_user', question='版本？', options='稳定|实验'))
-        code = lab.one('SELECT code FROM task_questions')
+        code = lab.one('SELECT code FROM run_questions')
         await lab.reopen()
         lab.script.append(response('稳定'))
         lab.manager.control(lab.key, '/answer', code + ' 1')
@@ -615,4 +615,4 @@ HANDLERS = dict(
 
 async def run_case(case, limits, row):
     with TemporaryDirectory() as folder:
-        await Lab(case, Path(folder).resolve(), limits, row).run()
+        await Lab(case, await asyncio.to_thread(Path(folder).resolve), limits, row).run()

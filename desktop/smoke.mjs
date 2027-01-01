@@ -54,8 +54,12 @@ async function waitFor(kind, state) {
 }
 try {
   const session = 'main'
-  await call('initialize', { protocol_version: 1 })
-  const { cursor } = await call('runtime.snapshot', { session })
+  const hello = await call('initialize', { protocol_version: 2 })
+  assert.equal(hello.protocol_version, 2)
+  assert(!hello.methods.includes('task.submit'))
+  const initial = await call('runtime.snapshot', { session })
+  assert(!('tasks' in initial))
+  const { cursor } = initial
   await call('events.subscribe', { session, cursor })
   const { input_id, run_id } = await call('input.submit', { session, text: 'verify', request_id: 'one' })
   await waitFor('approval', 'WAITING')
@@ -63,12 +67,15 @@ try {
   assert(input_id && run_id)
   assert.equal(foreground.run_id, run_id)
   assert.equal(approval.run_id, run_id)
+  assert(!('task_id' in approval))
   await call('run.decide', { session, code: approval.code, run_id, allow: true })
   await waitFor('delivery', 'PENDING')
   assert.match((await call('session.history', { session })).at(-1).content, /PENGUIN-42/)
   assert.equal((await call('run.get', { session, run_id })).status, 'COMPLETED')
   assert(await call('delivery.ack', { session, delivery_id: run_id }))
   await waitFor('delivery', 'ACKED')
+  assert(events.some(e => e.kind === 'run'))
+  assert(events.every(e => e.kind !== 'task' && !('task_id' in e)))
   await call('shutdown')
   assert.equal((await exit)[0], 0)
   console.log('Bundled Python · read approved · result acknowledged · clean shutdown')

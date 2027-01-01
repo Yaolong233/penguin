@@ -190,11 +190,12 @@ class Outbox:
             LEFT JOIN run_checkpoints c ON c.run_id=t.id
             WHERE q.expires<=? OR q.answer IS NOT NULL OR t.status!='WAITING_USER' OR c.revoked=1 OR t.archived=1)''', (now,))
 
-    def outstanding(self, owner):
+    def outstanding(self, owner, *, limit=-1, offset=0, newest=False):
         return self.db.execute(
-            """SELECT id,state,attempts FROM deliveries WHERE scope=? AND session=?
-            AND state IN ('PENDING','RETRY','SENDING','FAILED') ORDER BY rowid""",
-            owner,
+            f"""SELECT id,state,attempts FROM deliveries WHERE scope=? AND session=?
+            AND state IN ('PENDING','RETRY','SENDING','FAILED')
+            ORDER BY rowid {'DESC' if newest else 'ASC'} LIMIT ? OFFSET ?""",
+            (*owner, limit, offset),
         ).fetchall()
 
     def local(self, owner, delivery, notify):

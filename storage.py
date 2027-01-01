@@ -2,6 +2,10 @@
 
 from contextlib import contextmanager
 import sqlite3
+from pathlib import Path
+
+
+DEFAULT_DATABASE = Path(__file__).resolve().with_name('.sessions.sqlite3')
 
 
 @contextmanager
@@ -362,7 +366,27 @@ def _version_twenty(db):
     install_run_views(db)
 
 
-MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen, _version_sixteen, _version_seventeen, _version_eighteen, _version_nineteen, _version_twenty)
+def _version_twenty_one(db):
+    # Distinguish a targeted request from an ordinary input routed to the same Run.
+    db.execute('ALTER TABLE local_submissions ADD COLUMN expected_run_id TEXT')
+
+
+def _version_twenty_two(db):
+    from session_runtime import install_run_heads
+    db.execute('DROP VIEW run_heads_view')
+    install_run_heads(db)
+
+
+def _version_twenty_three(db):
+    # Old cursors already refer to physical rows. Reserve virtual v1 mirror
+    # positions only after the last pre-upgrade event, even across pruning.
+    db.execute("""CREATE INDEX runs_page ON runs(scope,session,
+        (status IN ('RUNNING','PAUSING','CANCELLING')) DESC, execution_seq DESC) WHERE archived=0""")
+    db.execute('CREATE TABLE v1_event_boundary AS SELECT coalesce('
+               "(SELECT seq FROM sqlite_sequence WHERE name='run_events'),0) AS seq")
+
+
+MIGRATIONS = (_version_one, _version_two, _version_three, _version_four, _version_five, _version_six, _version_seven, _version_eight, _version_nine, _version_ten, _version_eleven, _version_twelve, _version_thirteen, _version_fourteen, _version_fifteen, _version_sixteen, _version_seventeen, _version_eighteen, _version_nineteen, _version_twenty, _version_twenty_one, _version_twenty_two, _version_twenty_three)
 
 
 def open_database(path, *, events_changed=None):

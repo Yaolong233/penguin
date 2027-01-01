@@ -8,7 +8,7 @@ from agent import CLI, SessionManager
 from application import make_agent
 from commands import LocalCommands
 import diagnostics
-from tasks import TaskManager
+from run_manager import RunManager
 from test_delegation import answer, calls
 from test_gateway import OWNER
 from workspace import Workspace
@@ -42,7 +42,7 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
             config_dir=self.root,
             allow_effects=['create_file'],
         )
-        self.manager = TaskManager(agent, lambda k, text: '待审批' in text)
+        self.manager = RunManager(agent, lambda k, text: '待审批' in text)
         self.addAsyncCleanup(self.manager.close)
         self.key = self.manager.key(CLI)
         self.console = LocalCommands(self.manager, self.ws, [], False, self.sent.append)
@@ -52,8 +52,7 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
         run = self.manager.active[self.key]
 
         async def approve():
-            while not run.review and not run.worker.done():
-                await asyncio.sleep(0.001)
+            await run.wait_for_review()
             code = run.review.code
             self.manager.control(self.key, '/approve', code)
             await run.worker
@@ -84,12 +83,12 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
         await self.console.execute('/retry ' + run.id)
         self.assertEqual(self.count, 2)
         self.assertEqual(self.target.read_text(), 'changed')
-        await self.console.execute('/trace ' + run.task + ' --export')
+        await self.console.execute('/trace ' + run.timeline_id + ' --export')
         path = Path(self.sent[-1].split(' ', 1)[1])
         self.addCleanup(path.unlink)
-        self.assertEqual(path.stat().st_mode & 0o077, 0)
-        raw = path.read_text()
-        for secret in (self.marker, str(self.root), run.id, run.task, code):
+        self.assertEqual((await asyncio.to_thread(path.stat)).st_mode & 0o077, 0)
+        raw = await asyncio.to_thread(path.read_text)
+        for secret in (self.marker, str(self.root), run.id, run.timeline_id, code):
             self.assertNotIn(secret, raw)
         events = json.loads(raw)['events']
         self.assertEqual([e['seq'] for e in events], list(range(1, len(events) + 1)))
@@ -108,17 +107,17 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
         run, _ = await self.execute()
         for cmd in ('/usage', '/trace', '/capabilities'):
             with self.assertRaises(PermissionError):
-                self.manager.control((OWNER, 'main'), cmd, run.task)
+                self.manager.control((OWNER, 'main'), cmd, run.timeline_id)
         self.sessions.create(CLI, 'other')
         with self.assertRaises(ValueError):
-            self.manager.control(self.manager.key(CLI), '/trace', run.task + ' --export')
+            self.manager.control(self.manager.key(CLI), '/trace', run.timeline_id + ' --export')
         with self.db:
             self.db.execute('UPDATE run_events SET component=?,state=?', (self.marker, self.marker))
-        self.assertNotIn(self.marker, self.manager.control(self.key, '/trace', run.task))
+        self.assertNotIn(self.marker, self.manager.control(self.key, '/trace', run.timeline_id))
         with self.db:
             self.db.execute('UPDATE run_events SET stamp=1')
             diagnostics.prune(self.db)
-        self.assertIn('无可用', self.manager.control(self.key, '/trace', run.task))
+        self.assertIn('无可用', self.manager.control(self.key, '/trace', run.timeline_id))
         self.assertEqual(self.db.execute('SELECT state FROM deliveries').fetchone(), ('RETRY',))
         self.assertEqual(self.db.execute('SELECT count(*) FROM budget_holds').fetchone(), (2,))
         self.assertEqual(self.db.execute('SELECT decision FROM tool_decisions').fetchone(), ('APPROVED',))
@@ -131,7 +130,7 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.target.exists())
         self.assertEqual(self.db.execute('SELECT count(*) FROM run_events').fetchone(), (0,))
         self.assertEqual(self.db.execute('SELECT decision FROM tool_decisions').fetchone(), ('APPROVED',))
-        self.assertEqual(self.db.execute('SELECT calls,tokens FROM task_runs').fetchone(), (2, 30))
+        self.assertEqual(self.db.execute('SELECT calls,tokens FROM runs WHERE parent_run_id IS NULL').fetchone(), (2, 30))
 
     async def test_failed_model_has_no_raw_exception(self):
         async def fail(*args, **kwargs):
@@ -141,7 +140,7 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
         self.manager.submit(self.key, 'hello')
         run = self.manager.active[self.key]
         await run.worker
-        text = self.manager.control(self.key, '/trace', run.task)
+        text = self.manager.control(self.key, '/trace', run.timeline_id)
         self.assertIn('model ERROR', text)
         self.assertNotIn(self.marker, text)
         self.assertIn('未知预留', diagnostics.today(self.db))

@@ -119,29 +119,52 @@ class Board:
         self.db.execute('INSERT INTO local_task_links VALUES(?,?,?)', (timeline, uid, run_id))
         return '已关联 ' + run_id
 
-    def describe(self, uid, detail=False):
+    @staticmethod
+    def headline(uid, title, result, done, total, status):
+        if result is not None:
+            state = '已归档'
+        elif done < total:
+            state = '等待前置'
+        elif status == 'COMPLETED':
+            state = '待验收'
+        else:
+            state = status or '可开始'
+        progress = f' · 前置 {done}/{total}' if total else ''
+        return f'{uid} · {state}{progress} · {title}'
+
+    def listing(self, archived):
+        # Resolve only current heads, in execution order. Load history only for /task show.
+        states = {}
+        for uid, status in self.db.execute("""SELECT l.goal,h.status FROM local_task_links l
+                JOIN local_task_goals g ON g.id=l.goal JOIN run_heads_view h ON h.id=l.timeline
+                WHERE g.scope=? AND h.scope=g.scope AND (g.completed IS NOT NULL)=?
+                ORDER BY h.rowid""", (self.scope, archived)):
+            if states.get(uid) not in BUSY:
+                states[uid] = status
+        lines = []
+        for uid, title, result, done, total in self.db.execute("""SELECT g.id,g.title,g.result,
+                count(p.completed),count(p.id) FROM local_task_goals g
+                LEFT JOIN local_task_edges e ON e.goal=g.id
+                LEFT JOIN local_task_goals p ON p.id=e.prerequisite AND p.scope=g.scope
+                WHERE g.scope=? AND (g.completed IS NOT NULL)=?
+                GROUP BY g.rowid ORDER BY g.rowid DESC""", (self.scope, archived)):
+            lines.append(self.headline(uid, title, result, done, total, states.get(uid)))
+            if result is not None:
+                lines.append('  成果 · ' + result)
+        return '\n'.join(lines) or '暂无任务'
+
+    def describe(self, uid):
         title, result = self.goal(uid)
         deps = self.dependencies(uid)
         count = sum(ended is not None for _, _, ended, _ in deps)
         attempts = self.attempts(uid)
-        if result is not None:
-            state = '已归档'
-        elif count < len(deps):
-            state = '等待前置'
-        elif busy := self.active(attempts):
-            state = busy.status
-        elif attempts:
-            state = '待验收' if attempts[-1].status == 'COMPLETED' else attempts[-1].status
-        else:
-            state = '可开始'
-        progress = f' · 前置 {count}/{len(deps)}' if deps else ''
-        lines = [f'{uid} · {state}{progress} · {title}']
-        if detail:
-            lines.extend(f'  {kind} {i} · {"已完成" if ended is not None else "未完成"} · {name}'
-                         for i, name, ended, kind in deps)
-            lines.extend(f'  Run {r.id} · {r.session} · {r.mode} · {r.status}' for r in attempts)
-            lines.extend('  进展 · ' + body for (body,) in self.db.execute(
-                'SELECT body FROM local_task_notes WHERE goal=? ORDER BY rowid', (uid,)))
+        current = self.active(attempts) or (attempts[-1] if attempts else None)
+        lines = [self.headline(uid, title, result, count, len(deps), current.status if current else None)]
+        lines.extend(f'  {kind} {i} · {"已完成" if ended is not None else "未完成"} · {name}'
+                     for i, name, ended, kind in deps)
+        lines.extend(f'  Run {r.id} · {r.session} · {r.mode} · {r.status}' for r in attempts)
+        lines.extend('  进展 · ' + body for (body,) in self.db.execute(
+            'SELECT body FROM local_task_notes WHERE goal=? ORDER BY rowid', (uid,)))
         if result is not None:
             lines.append('  成果 · ' + result)
         return '\n'.join(lines)
@@ -153,19 +176,22 @@ class Board:
         rest = rest.strip()
         if verb in ('', 'help'):
             return HELP
-        with transaction(self.db, immediate=True):
-            install(self.db)
+        readonly = verb in ('list', 'archive', 'show')
+        with transaction(self.db, immediate=not readonly):
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_task_goals'").fetchone():
+                if readonly:
+                    if verb in ('list', 'archive') and not args:
+                        return '暂无任务'
+                    raise ValueError('当前工作区没有该任务')
+                install(self.db)
             if verb in ('list', 'archive') and not args:
-                rows = self.db.execute("""SELECT id FROM local_task_goals
-                    WHERE scope=? AND (completed IS NOT NULL)=? ORDER BY rowid DESC""",
-                    (self.scope, int(verb == 'archive'))).fetchall()
-                return '\n'.join(self.describe(i) for (i,) in rows) or '暂无任务'
+                return self.listing(verb == 'archive')
             if verb == 'new':
                 return self.create(args)
             if verb == 'split' and uid:
                 return self.create(rest, uid)
             if verb == 'show' and not rest:
-                return self.describe(uid, True)
+                return self.describe(uid)
             if verb in ('depend', 'undepend'):
                 return self.edge(uid, rest, verb == 'undepend')
             if verb == 'link':

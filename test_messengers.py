@@ -10,7 +10,7 @@ from unittest.mock import patch, AsyncMock
 from agent import SessionManager
 from application import make_agent
 from gateway import Gateway
-from tasks import Channel
+from run_manager import Channel
 from workspace import Workspace
 
 if find_spec('aiohttp'):
@@ -144,7 +144,7 @@ class Chats(unittest.IsolatedAsyncioTestCase):
             await g.receive(wx() if adapter == self.wx else qq())
             await self.finish(g)
             self.assertTrue(await g.deliver(adapter.peer))
-            code = self.db.execute('SELECT code FROM task_questions WHERE answer IS NULL').fetchone()[0]
+            code = self.db.execute('SELECT code FROM run_questions WHERE answer IS NULL').fetchone()[0]
             text = f'答 {code} 版本一'
             event = wx(2, 'next') if adapter == self.wx else qq()
             if adapter == self.wx:

@@ -23,7 +23,7 @@ class Baseline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['case'] for r in rows[:6]], [r['case'] for r in rows[6:][::-1]])
         self.assertEqual([r['evidence'] for r in rows[:3]], [2, 2, 1])
         self.assertEqual([r['model_calls'] for r in rows[:2]], [2, 6])
-        self.assertEqual(rows[3]['task_status'], 'CANCELLED')
+        self.assertEqual(rows[3]['run_status'], 'CANCELLED')
         self.assertEqual(rows[4]['model_calls'], 1)
 
     async def test_failure_exit_and_reporting(self):

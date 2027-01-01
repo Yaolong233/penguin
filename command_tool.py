@@ -200,7 +200,7 @@ def execute(directory, argv, deadline, cancel):
 
 
 def command_tool(root):
-    async def prepare(command, cwd='.', timeout=30):
+    async def prepare(command, cwd='.', timeout=30):  # noqa: ASYNC109 - Public tool schema names this argument timeout.
         if not 1 <= timeout <= 300:
             raise ValueError('timeout 需在 1 到 300 秒之间')
         original = plan(root, command, cwd)

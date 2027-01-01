@@ -14,9 +14,10 @@ from contextlib import closing
 from dataclasses import replace
 from extensions import Catalog
 
+from storage import DEFAULT_DATABASE
 from agent import AgentRequest, CLI, SessionManager
 from application import RuntimeConfig, ModelProfile, build_agent, make_agent as assemble
-from budget import ContextBudget, Limits
+from budget import DEFAULT_CONTEXT, DEFAULT_LIMITS, ContextBudget, Limits
 from commands import LocalCommands, show_history as render_history
 from provider import Timeouts
 from runtime import CURRENT_RUN
@@ -60,7 +61,7 @@ def show_history(sessions, detail):
 
 
 def make_agent(
-    sessions, workspace, model=chat, limits=Limits(), trace=show, context=ContextBudget(), **kwargs
+    sessions, workspace, model=chat, limits=DEFAULT_LIMITS, trace=show, context=DEFAULT_CONTEXT, **kwargs
 ):
     return assemble(sessions, workspace, model, limits, trace, context, **kwargs)
 
@@ -93,7 +94,7 @@ def show_usage(response):
 
 def main():
     if sys.argv[1:2] == ['--governance']:
-        return governance.admin(Path(__file__).resolve().with_name('.sessions.sqlite3'), sys.argv[2:])
+        return governance.admin(DEFAULT_DATABASE, sys.argv[2:])
     if sys.argv[1:2] == ['--eval']:
         from baseline import main as evaluate
         raise SystemExit(asyncio.run(evaluate(sys.argv[2:])))
@@ -328,7 +329,7 @@ async def run_configured(parser, options, config):
     if options.scheduler:
         from reminders import Reminders, serve
         try:
-            sessions = SessionManager(Path(__file__).resolve().with_name('.sessions.sqlite3'), Workspace(options.workspace))
+            sessions = SessionManager(DEFAULT_DATABASE, Workspace(options.workspace))
             with closing(sessions.db):
                 await serve(Reminders(sessions.db, sessions.root))
         except (ValueError, OSError, sqlite3.Error) as exc:
@@ -415,7 +416,7 @@ def welcome(agent, ws, servers, online):
 
 async def interactive(options, config, servers):
     ws = Workspace(options.workspace)
-    path = Path(__file__).resolve().with_name('.sessions.sqlite3')
+    path = DEFAULT_DATABASE
 
     def trace(text):
         run = CURRENT_RUN.get()

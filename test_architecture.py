@@ -14,7 +14,7 @@ from application import ModelProfile, RuntimeConfig, build_agent, make_agent
 from budget import ContextBudget
 from commands import LocalCommands
 import storage
-from tasks import TaskManager
+from run_manager import RunManager
 from tool_registry import Tool
 from workspace import Workspace
 
@@ -67,6 +67,16 @@ class StorageTests(unittest.TestCase):
                           VALUES('id','root','scope','main','body')""")
             self.assertEqual(db.execute('SELECT count(*) FROM run_events').fetchone(), (1,))
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+
+    def test_v20_submission_keeps_its_original_untargeted_receipt(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for migration in storage.MIGRATIONS[:20]:
+                migration(db)
+            db.execute('PRAGMA user_version=20')
+            db.execute("INSERT INTO local_submissions VALUES('s','main','req','i','interrupt','started')")
+        with closing(storage.open_database(self.path)) as db:
+            self.assertEqual(db.execute('SELECT * FROM local_submissions').fetchone(),
+                             ('s', 'main', 'req', 'i', 'interrupt', 'started', None))
 
     def test_future_database_is_left_untouched(self):
         with closing(sqlite3.connect(self.path)) as db:
@@ -145,7 +155,7 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         agent = build_agent(
             self.sessions, self.ws, RuntimeConfig(skills=False, memory=False), [], self.output.append
         )
-        manager = TaskManager(agent, lambda *_: None)
+        manager = RunManager(agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         commands = LocalCommands(manager, self.ws, [], False, self.output.append)
         self.addAsyncCleanup(commands.close)

@@ -41,6 +41,9 @@ async def serve(options, output, *, model_factory=None):
     async def send(message):
         data = encode(message)
         if len(data) > MAX_RESULT:
+            # A rejected batch must not authorize a successor that was never shown.
+            if rpc.legacy:
+                rpc.legacy.observed.clear()
             def too_large(item):
                 return error(item.get('id'), -32007, 'Result too large')
             data = encode([too_large(m) for m in message] if isinstance(message, list) else too_large(message))

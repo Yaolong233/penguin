@@ -13,7 +13,7 @@ from application import RuntimeConfig, build_agent
 from attachments import collect
 from extensions import Catalog
 from gateway import Incoming, Gateway
-from tasks import Channel
+from run_manager import Channel
 from test_delegation import answer
 from test_gateway import FakeAdapter, OWNER
 from tool_registry import load_plugins

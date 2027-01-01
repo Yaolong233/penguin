@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 from agent import CLI, AgentRequest, SessionManager
 from application import make_agent
 import governance
-from tasks import TaskManager
+from run_manager import RunManager
 from test_delegation import answer
 from workspace import Workspace
 
@@ -102,7 +102,7 @@ finally:
             await asyncio.Event().wait()
 
         self.model.side_effect = wait
-        manager = TaskManager(self.agent, lambda *_: None)
+        manager = RunManager(self.agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         key = manager.key(CLI)
         manager.submit(key, 'test')
@@ -111,7 +111,7 @@ finally:
         self.admin('stop')
         await asyncio.wait_for(run.worker, 2)
         self.assertEqual(self.db.execute('SELECT state FROM budget_holds').fetchone(), ('HELD',))
-        self.assertEqual(self.db.execute('SELECT reason FROM tasks').fetchone(), ('EMERGENCY_STOP',))
+        self.assertEqual(self.db.execute('SELECT reason FROM run_heads_view').fetchone(), ('EMERGENCY_STOP',))
         with self.assertRaises(ValueError):
             manager.submit(key, 'second')
         self.admin('resume')
@@ -146,7 +146,43 @@ finally:
         self.assertFalse(governance.settle(db, request, answer('duplicate'), 100))
         self.assertEqual(db.execute('SELECT root,run_id,actor_run_id,tokens FROM budget_holds').fetchall(),
                          [('one', 'one', 'child', 15)])
+        self.assertEqual(db.execute("SELECT tokens FROM runs WHERE id='child'").fetchone(), (15,))
         self.assertEqual(db.execute('SELECT id,tokens FROM runs WHERE parent_run_id IS NULL ORDER BY rowid')
                          .fetchall(), [('one', 15), ('next', 0)])
         self.assertEqual(db.execute("SELECT run_id,state FROM run_events WHERE kind='model' ORDER BY seq")
                          .fetchall(), [('child', 'HELD'), ('child', 'MEASURED')])
+
+    def test_one_shared_limit_includes_live_slices_and_late_settlement(self):
+        import diagnostics
+        import run_store
+        from budget import ExecutionBudget, Limits
+        from types import SimpleNamespace
+        db = self.db
+        with db:
+            for uid, parent, cap in [('root', None, 100), ('child', 'root', 60)]:
+                run_store.start(db, ('here', 'main'), uid, parent_run_id=parent, started=1,
+                                mode='foreground', limits={'tokens': cap}, pid=None)
+        run = SimpleNamespace(db=db, id='root', budget=ExecutionBudget(Limits(tokens=100)))
+        run.budget.usage.incomplete = True
+        root = governance.ROOT.set(('root', governance.require_active(db)))
+        actor = diagnostics.RUN.set('child')
+        try:
+            request = governance.reserve(db, 'branch', 50)
+            diagnostics.RUN.set('root')
+            governance.reserve(db, 'main', 40)
+            governance.reconcile_budget(run)
+            self.assertEqual(run.budget.usage.total, 100)
+            with self.assertRaisesRegex(ValueError, '本次执行'):
+                governance.reserve(db, 'main', 11)
+            with db:
+                db.execute("UPDATE runs SET status='FAILED' WHERE id='child'")
+            governance.reconcile_budget(run)
+            self.assertEqual(run.budget.usage.total, 90)
+            self.assertTrue(governance.settle(db, request, answer('ok'), 10))
+            governance.reconcile_budget(run)
+            self.assertEqual(run.budget.usage.total, 55)
+            governance.reserve(db, 'main', 45)
+            self.assertEqual(db.execute('SELECT sum(tokens) FROM budget_holds').fetchone(), (100,))
+        finally:
+            diagnostics.RUN.reset(actor)
+            governance.ROOT.reset(root)

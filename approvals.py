@@ -73,6 +73,7 @@ async def request(run, op, tool, params, change=''):
     run.at('WAITING_APPROVAL')
     record(run, op, 'WAITING', review.code)
     run.review = review
+    run.review_ready.set()
     decision = 'CANCELLED'
     try:
         if run.manager.notify(run.key, review.describe()) is False:
@@ -95,6 +96,7 @@ async def request(run, op, tool, params, change=''):
         return decision
     finally:
         run.review = None
+        run.review_ready.clear()
         record(run, op, decision)
 
 

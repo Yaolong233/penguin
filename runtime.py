@@ -6,7 +6,7 @@ from contextvars import ContextVar
 import json
 import logging
 import recovery
-from recovery import recover
+from recovery import recover as recover  # Compatibility for existing local integrations.
 import sqlite3
 import time
 from uuid import uuid4
@@ -70,6 +70,10 @@ def usage(db, task):
     ).fetchone()
 
 
+class BudgetExhausted(ValueError):
+    """A valid checkpoint needs extra allowance before it can be resumed."""
+
+
 def remaining(db, task, extra=None):
     previous = recovery.latest(db, task)
     if previous:
@@ -89,11 +93,11 @@ def remaining(db, task, extra=None):
             raise ValueError('只能给已有上限追加正整数额度')
         stored[k] += v
     available = stored.copy()
-    for k, used in zip(('iterations', 'tools', 'tokens', 'seconds'), spent):
+    for k, used in zip(('iterations', 'tools', 'tokens', 'seconds'), spent, strict=True):
         if stored[k] is not None:
             available[k] -= used
             if available[k] <= 0:
-                raise ValueError(f'{k} 额度不足，请显式追加，例如 /continue {task} {k}=10')
+                raise BudgetExhausted(f'{k} 额度不足，请显式追加，例如 /continue {task} {k}=10')
     return Limits(**available), stored
 
 
@@ -120,6 +124,7 @@ class Run:
         self.file_versions = {}
         self.current_op = None
         self.review = None
+        self.review_ready = asyncio.Event()
         self.approved = None
         self.review_blocked = False
         self.waiting = []
@@ -145,6 +150,17 @@ class Run:
     @property
     def accepting(self):
         return not self.shared and not self.attachments and not self.requested and not self.children_closed and self.phase != 'FINALIZING'
+
+    async def wait_for_review(self):
+        """Wait until approval is requested or this worker exits without asking."""
+        if self.worker.done() or self.review:
+            return
+        ready = asyncio.create_task(self.review_ready.wait())
+        try:
+            await asyncio.wait((self.worker, ready), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ready.cancel()
+            await asyncio.gather(ready, return_exceptions=True)
 
     def _collect_children(self):
         for child in list(self.children):

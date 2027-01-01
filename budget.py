@@ -42,6 +42,11 @@ class ContextBudget:
         return cap
 
 
+# Frozen defaults are safe to share across agents and adapters.
+DEFAULT_LIMITS = Limits()
+DEFAULT_CONTEXT = ContextBudget()
+
+
 def count(value):
     return value if type(value) is int and value >= 0 else None
 

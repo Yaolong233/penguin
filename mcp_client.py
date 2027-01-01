@@ -125,7 +125,7 @@ class Server:
                 if not future.done():
                     future.set_exception(ConnectionError('MCP 已断开'))
 
-    async def request(self, method, params, timeout):
+    async def request(self, method, params, seconds):
         if self.reader.done():
             raise ConnectionError('MCP 已断开')
         self.serial += 1
@@ -139,7 +139,7 @@ class Server:
             return await future
 
         try:
-            return await asyncio.wait_for(exchange(), timeout)
+            return await asyncio.wait_for(exchange(), seconds)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             if method == 'tools/call':
                 try:
@@ -175,7 +175,7 @@ class Server:
             )
             self.version = discovery.get('protocolVersion')
             if self.version not in LEGACY:
-                raise ValueError('不支持服务返回的 MCP 协议版本')
+                raise ValueError('不支持服务返回的 MCP 协议版本') from exc
             await self.send(method='notifications/initialized')
         else:
             if MODERN not in discovery.get('supportedVersions', []):

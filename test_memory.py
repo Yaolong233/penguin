@@ -9,7 +9,7 @@ import extraction
 from agent import AgentRequest, CLI, MessageSource, SessionManager
 from assistant import Workspace, make_agent
 from budget import ContextBudget, ExecutionBudget, Limits
-from tasks import TaskManager
+from run_manager import RunManager
 
 
 class Memories(unittest.IsolatedAsyncioTestCase):
@@ -36,7 +36,7 @@ class Memories(unittest.IsolatedAsyncioTestCase):
             config_dir=self.root / 'config',
             **options,
         )
-        manager = TaskManager(agent, lambda *_: None)
+        manager = RunManager(agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         return manager
 

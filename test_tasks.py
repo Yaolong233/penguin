@@ -8,7 +8,7 @@ from assistant import make_agent, Workspace
 from budget import Limits
 from loop_guard import ToolPolicy
 from runtime import usage
-from tasks import TaskManager, Channel
+from run_manager import RunManager, Channel
 
 
 def answer(text='完成'):
@@ -48,7 +48,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.agent = make_agent(
             self.sessions, self.ws, model, config_dir=self.root / 'none', trace=lambda _: None, **options
         )
-        self.m = TaskManager(self.agent, lambda k, t: self.log.append(t), channels)
+        self.m = RunManager(self.agent, lambda k, t: self.log.append(t), channels)
         self.addAsyncCleanup(self.m.close)
         self.key = self.m.key(CLI)
 
@@ -79,7 +79,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
 
         say('总结目录')
         await self.wait_for(self.signal)
-        task = self.m.active[self.key].task
+        task = self.m.active[self.key].timeline_id
         self.assertIn(task, say('做到哪了？'))
         self.assertIn('仍在处理', say('继续'))
         say('请暂停一下！')
@@ -93,7 +93,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertIn('CANCELLED', say('查看任务进度'))
         self.assertEqual(len(self.requests), 2)
-        self.assertEqual(self.db.execute('SELECT text FROM task_inputs').fetchall(), [('总结目录',)])
+        self.assertEqual(self.db.execute('SELECT text FROM inputs').fetchall(), [('总结目录',)])
 
     async def test_control_terms_inside_messages_are_literal(self):
         self.open(self.busy)
@@ -107,7 +107,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.open(self.busy)
         self.m.submit(self.key, '旧任务')
         await self.wait_for(self.signal)
-        task = self.m.active[self.key].task
+        task = self.m.active[self.key].timeline_id
         self.m.user_text(self.key, '暂停')
         await self.settle()
         self.wait.set()
@@ -145,7 +145,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(self.signal)
         self.m.submit(self.key, '不用查了')
         await self.settle()
-        self.assertEqual(self.db.execute('SELECT count(*) FROM task_ops').fetchone()[0], 0)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM operations').fetchone()[0], 0)
         self.assertIn('COMPLETED', self.command('/status'))
 
     async def test_steer_and_redirect(self):
@@ -182,7 +182,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.m.submit(self.key, 'hello')
         await self.wait_for(done)
         await self.m.close()
-        self.assertEqual(self.db.execute('SELECT status,reason FROM tasks').fetchone(), ('COMPLETED', 'NORMAL'))
+        self.assertEqual(self.db.execute('SELECT status,reason FROM run_heads_view').fetchone(), ('COMPLETED', 'NORMAL'))
         self.assertEqual(self.db.execute('SELECT count(*) FROM turns').fetchone(), (1,))
 
     async def test_extraction_accounted_once_after_completion(self):
@@ -191,7 +191,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.m.submit(self.key, '企鹅是本地运行的个人助手。请介绍这个项目。')
         await self.settle()
         await asyncio.gather(*self.agent.extractor.running)
-        self.assertEqual(self.db.execute('SELECT calls,tokens FROM task_runs').fetchone(), (2, 160))
+        self.assertEqual(self.db.execute('SELECT calls,tokens FROM runs WHERE parent_run_id IS NULL').fetchone(), (2, 160))
 
     async def test_pause_resume_restart(self):
         async def model(messages, **opts):
@@ -203,7 +203,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.open(model)
         self.m.submit(self.key, '找文件')
         await self.wait_for(self.signal)
-        task = self.m.active[self.key].task
+        task = self.m.active[self.key].timeline_id
         self.command('/pause')
         await self.settle()
         self.assertEqual(self.m.rows(self.key)[0][1], 'PAUSED')
@@ -220,7 +220,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.assertIn('SUCCEEDED', str(self.requests[-1]))
         self.assertNotIn('DO_NOT_STORE', str(self.requests[-1]))
         self.assertEqual(usage(self.db, task)[:3], (3, 1, 110 + held))
-        self.assertEqual(self.db.execute('SELECT count(*) FROM task_runs').fetchone()[0], 2)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM runs WHERE parent_run_id IS NULL').fetchone()[0], 2)
 
     async def test_stop_and_fifo(self):
         self.open(self.busy)
@@ -261,7 +261,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertNotIn('second', self.log)
         self.assertEqual(
-            list(self.db.execute('SELECT state FROM task_ops ORDER BY rowid')),
+            list(self.db.execute('SELECT state FROM operations ORDER BY rowid')),
             [('SUCCEEDED',), ('CANCELLED',)],
         )
 
@@ -291,7 +291,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.m.submit(other, 'b', mode='queue')
         await self.wait_for(self.signal)
         with self.assertRaises(ValueError):
-            self.command('/stop', self.m.active[other].task)
+            self.command('/stop', self.m.active[other].timeline_id)
         self.command('/stop', 'all')
         self.assertIsNone(self.m.active[other].requested)
         self.wait.set()
@@ -336,7 +336,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(self.signal)
         self.assertIn('a\n\nb', self.requests[0][-1]['content'])
         self.assertEqual(
-            list(self.db.execute('SELECT id FROM task_inputs ORDER BY rowid')), [('one',), ('two',)]
+            list(self.db.execute('SELECT id FROM inputs ORDER BY rowid')), [('one',), ('two',)]
         )
         self.command('/stop')
         await self.settle()
@@ -396,9 +396,9 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.command('/pause')
         await self.settle()
         self.assertTrue(finished.is_set())
-        self.assertEqual(self.db.execute('SELECT count(distinct id) FROM task_ops').fetchone()[0], 2)
+        self.assertEqual(self.db.execute('SELECT count(distinct id) FROM operations').fetchone()[0], 2)
         self.assertEqual(
-            [s for (s,) in self.db.execute('SELECT state FROM task_ops ORDER BY rowid')],
+            [s for (s,) in self.db.execute('SELECT state FROM operations ORDER BY rowid')],
             ['UNKNOWN', 'CANCELLED'],
         )
 
@@ -420,7 +420,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.command('/continue')
         await self.settle()
         self.assertIn('blocked', str(self.requests[-1]))
-        self.assertEqual(self.db.execute('SELECT sum(tools) FROM task_runs').fetchone()[0], 4)
+        self.assertEqual(self.db.execute('SELECT sum(tools) FROM runs WHERE parent_run_id IS NULL').fetchone()[0], 4)
 
     async def test_queue_persisted_until_explicit_resume(self):
         self.open(self.busy)
@@ -537,7 +537,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         sessions = SessionManager(self.root / 'db', self.ws)
         self.addCleanup(sessions.db.close)
         agent = make_agent(sessions, self.ws, self.busy, config_dir=self.root / 'none', trace=lambda _: None)
-        manager = TaskManager(agent, lambda *_: None)
+        manager = RunManager(agent, lambda *_: None)
         self.addAsyncCleanup(manager.close)
         return manager
 
@@ -566,7 +566,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
                 other.control(self.key, cmd, arg)
         self.assertEqual(len(self.m.pending(self.key)), 1)
         self.assertEqual(
-            self.db.execute('SELECT text FROM task_inputs').fetchall(), [('running',), ('next',)]
+            self.db.execute('SELECT text FROM inputs').fetchall(), [('running',), ('next',)]
         )
         self.wait.set()
         await self.settle()
@@ -637,7 +637,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.open(model)
         self.m.submit(self.key, 'broken')
         await self.settle()
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM task_ops').fetchone()[0], 0)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM operations').fetchone()[0], 0)
         self.assertFalse(self.sessions.recent(CLI))
 
     async def test_child_timeout_cancels_work_and_does_not_commit(self):
@@ -708,7 +708,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.open(model)
         self.m.submit(self.key, 'check')
         await self.settle()
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM task_ops').fetchone()[0], 0)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM operations').fetchone()[0], 0)
         self.assertEqual(self.m.rows(self.key)[0][3], 'CHILD_ERROR')
 
     async def test_failed_claim_rolls_back_input_and_task(self):
@@ -722,7 +722,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
             self.m.submit(self.key, 'not accepted')
         self.assertFalse(self.m.active)
         self.assertFalse(self.m.rows(self.key))
-        self.assertFalse(self.db.execute('SELECT * FROM task_inputs').fetchall())
+        self.assertFalse(self.db.execute('SELECT * FROM inputs').fetchall())
 
     async def test_reset_rolls_back_history_boundary_if_archive_fails(self):
         import sqlite3
@@ -744,7 +744,7 @@ class Tasks(unittest.IsolatedAsyncioTestCase):
         self.m.submit(self.key, 'first', message_id='one')
         self.m.submit(self.key, 'second', message_id='two')
         self.m.inbox.cancel_timer(self.key)  # simulate loss of the in-process timer
-        self.assertFalse(self.db.execute('SELECT 1 FROM tasks').fetchone())
+        self.assertFalse(self.db.execute('SELECT 1 FROM run_heads_view').fetchone())
         self.assertFalse(self.db.execute('SELECT 1 FROM runs').fetchone())
         self.open(self.busy)
         self.m.startup(self.key, automatic=True)

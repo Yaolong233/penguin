@@ -90,7 +90,7 @@ class RunStoreTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT id FROM task_runs').fetchone(), ('r',))
 
     def test_crash_and_late_accounting_keep_original_attempt(self):
-        from runtime import recover
+        from recovery import recover
 
         with closing(self.legacy()) as db, db:
             db.execute("""INSERT INTO tasks(id,scope,session,status,limits_json,updated)

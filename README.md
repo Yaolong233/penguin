@@ -96,7 +96,7 @@ unset ASSISTANT_API_KEY
 
 暂停、中断或失败后，检查点会保留历史边界和循环保护状态，并引用原有输入、计划和工具记录。恢复和重试都会生成新的 Run ID。检查点只能成功领取一次，旧执行 ID 不能控制新执行。对暂停的执行使用 `/stop 执行ID` 会放弃继续执行的机会。取消不会撤销已经完成的操作。
 
-继续执行会沿用剩余预算，暂停时间不计入用时。可用 `/continue iterations=10` 追加 10 轮，也可给已设上限的 `tools`、`tokens`、`seconds` 追加正整数额度。中断时 Token 统计可能不完整。
+继续执行会沿用剩余预算，暂停时间不计入用时。可用 `/continue iterations=10` 追加 10 轮，也可给已设上限的 `tools`、`tokens`、`seconds` 追加正整数额度。如果模型请求被中断且用量未知，后续请求会计入这笔预留。收到实际用量后按结算值替换预留。子助手结束后释放未使用的分配额度。默认不设置累计 Token 上限。
 
 恢复任务时，助手会按当前目标和权限筛选操作记录，并核对已读取文件的内容指纹。修改文件、禁用读取工具或使用 `/change` 更改目标后，原读取结果不能继续作为完成证据。旧版中无法验证的操作需要重新核实。已保存的会话历史和摘要仍会保留。
 
@@ -609,7 +609,7 @@ unset BRAVE_SEARCH_API_KEY
 |---|---|
 | `--max-iterations 20` | 限制普通推理轮数，收尾请求另计 |
 | `--max-tools 10` | 限制整个任务的工具执行次数 |
-| `--max-total-tokens 100000` | 限制整个任务累计输入和输出，包含收尾请求 |
+| `--max-total-tokens 100000` | 限制执行链累计输入和输出，包含恢复、子助手和收尾请求。按估算预留，实际用量可能有偏差 |
 | `--run-timeout 180` | 设置任务时间预算，单位为秒。同时约束在线模型请求，无法强制中断同步工具 |
 | `--context-window 1000000` | 指定每次模型请求的上下文容量，包含输入和输出。除 `deepseek-flash` 外，省略时由模型服务检查窗口，不自动收起结果 |
 
@@ -718,23 +718,29 @@ async with Gateway(agent, adapter, peers=[peer]) as gateway:
 
 ## 本地 App Server
 
-宿主通过独占的标准输入、输出管道启动 `python app_server.py --workspace 目录`。仅供受信任的本地宿主使用，不监听网络端口。默认离线，指定 `--online` 后读取与 CLI 相同的模型环境变量，可追加 `--require-approval read_file`。默认与 CLI 共用数据库，首次打开会迁移到版本 20，旧版程序无法再打开升级后的库。试用时可用 `--database :memory:` 隔离数据，退出后不保留历史或幂等记录。
+宿主通过独占的标准输入、输出管道启动 `python app_server.py --workspace 目录`。仅供受信任的本地宿主使用，不监听网络端口。默认离线，指定 `--online` 后读取与 CLI 相同的模型环境变量，可追加 `--require-approval read_file`。默认与 CLI 共用数据库，首次打开会迁移到版本 23，旧版程序无法再打开升级后的库。试用时可用 `--database :memory:` 隔离数据，退出后不保留历史或幂等记录。
 
 协议为 UTF-8 单行 JSON-RPC 2.0，使用具名参数。每个调用带 `id`，无 ID 的客户端通知不会执行操作。以下示例在仓库根目录运行，握手返回协议版本、可用方法和大小限制。
 
 ```sh
 printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1}}' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":2}}' \
   '{"jsonrpc":"2.0","id":2,"method":"runtime.snapshot","params":{"session":"main"}}' \
   '{"jsonrpc":"2.0","id":3,"method":"shutdown"}' |
   python app_server.py --workspace . --database :memory: | cat
 ```
 
+- 新客户端使用协议 v2。每个连接在初始化时选定版本，切换版本需要重新连接。v2 使用 `input.*` 和 `run.*`，审批通过 `approval.pending` 查询并用 `run.decide` 处理。
+- `runtime.snapshot` 的 `runs`、`pending_inputs`、`pending_deliveries` 各最多返回 100 项。待交付结果按最新优先排列。把 `next_offset` 作为下次请求的 `offset`，直到其值为 `null`。分页期间若 `cursor` 变化，请从第一页刷新。前台和审批信息不随分页偏移。
 - 用快照的 `session` 和 `cursor` 调用 `events.subscribe`，按 `events.item` 的事件序号增量处理。收到 `events.reset` 或错误 `-32004` 时重新读取快照并订阅。用 `subscription_id` 取消订阅。
 - `runtime.snapshot.foreground` 给出正在运行的前台执行，空闲时返回最近一次前台执行。没有前台记录时为 `null`。`runs` 最多列出 100 次执行，优先列出活动执行，包含后台执行和子助手。用 `run.get` 按 ID 查询单次执行。
 - `input.submit` 返回 `input_id`、`action`、`run_id`。排队期间 `run_id` 为空，可通过 `input.withdraw` 撤回。重复提交原请求可以查询输入绑定的执行，恢复后仍指向原执行。
+- `input.submit` 使用 `mode=steer` 时必须传 `expected_run_id`，指定要追加的前台 Run。`interrupt` 也可指定目标，省略时按当前会话路由。`queue` 不接受目标。目标已切换、已结束或停止接收输入时返回 `-32005`，不会自动转交或排队。重试须保持目标不变。旧版 `task.submit` 仍按当前会话路由。
+- `input.withdraw` 传 `session` 和 `input_id`。有前台执行时，仅持有它的终端可以撤回。多条输入合并排队时，默认拒绝撤回单条。确认要撤回该输入所在的整批时再传布尔值 `whole_batch=true`。已领取或已撤回的输入不能再次撤回。
+- 等待澄清的 Run 收到回答后，排队期间显示 `PENDING`。剩余额度耗尽时显示 `INTERRUPTED` 和 `BUDGET_LIMIT`。撤回回答或取消暂停的执行后，订阅端会收到 `CANCELLED`，原执行记录保留历史终态。
 - `run.pause`、`run.cancel`、`run.resume`、`run.retry` 使用 `session` 和 `run_id`，恢复和重试返回新执行。用 `run.decide` 额外传入 `code` 和布尔值 `allow` 来审批。`run.background` 使用 `session` 和 `text`，用 `run.result` 查询后台结果。
-- 保留 v1 的 `task.*` 和 `snapshot.tasks`。旧客户端必须先观察目标执行，若已由其他连接恢复，控制请求返回 `-32004`。请刷新并重新确认。
+- v2 订阅使用 `run` 和 `input` 事件，按 `run_id` 和 `timeline_id` 关联。游标只适用于同一协议版本，切换版本须重新获取快照。
+- 兼容协议 v1 保留 `task.*`、`approval.resolve` 和未分页的 `snapshot.tasks`。若旧版快照超出 4 MiB 返回 `-32007`，请改用 v2 分页。旧客户端必须先观察目标执行，若已由其他连接恢复，控制请求返回 `-32004`。请刷新并重新确认。
 - `input.submit` 和 `task.submit` 必传 `session`、`text` 和唯一 `request_id`。可选 `mode` 为 `interrupt`（默认）、`steer` 或 `queue`。同工作区同会话重试须沿用原请求 ID 和内容，冲突返回 `-32003`。其他会话、任务控制、审批和投递写操作可传 `request_id`，成功结果仅在本连接内去重。
 - 用 `session.history` 读取已提交问答，确认收到对应回复后通过 `delivery.ack` 提交 `session` 和 `delivery_id`。退出时发送 `shutdown` 并等待进程结束。断开输入会中断活动任务，重连后先检查快照，再决定是否调用 `run.resume`。
 

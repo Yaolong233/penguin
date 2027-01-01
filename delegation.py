@@ -343,10 +343,10 @@ class Team:
             root.iterations += local.iterations - limits.iterations
             root.models += local.models
             root.tools += local.tools - limits.tools
-            # A cancelled provider request can have consumed its entire reserved slice.
-            charge = local.usage.total
-            if local.usage.incomplete and limits.tokens is not None:
-                charge = max(charge, limits.tokens)
+            # Release unused capacity. Failed requests retain their actual ledger holds.
+            charge, = self.db.execute("""SELECT coalesce(sum(tokens),0) FROM budget_holds
+                WHERE run_id=? AND actor_run_id=?""", (self.run.id, child)).fetchone()
+            if local.usage.incomplete and charge:
                 root.usage.estimated = True
             root.usage.total += charge - (limits.tokens or 0)
             root.usage.estimated |= local.usage.estimated
